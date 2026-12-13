@@ -33,6 +33,22 @@ enum class Slot : int {
     VehCustomsV2,
     UiRender,
     Sequencer,
+    LuaScripts,
+    Phone,
+    Customizer,
+    BodyShaper,
+    BoneScaler,
+    HashOverride,
+    BodyRig,
+    HeatClear,
+    FirstPersonGame,
+    VehPolice,
+    AsPlayer,
+    Animals,
+    WearLook,
+    Wardrobe2,
+    TpLanding,
+    Addons,
     Count
 };
 

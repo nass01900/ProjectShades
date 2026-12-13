@@ -1,0 +1,3 @@
+# Scenarios: one line per scenario, Label|0xHASH (or Label|scenario_name if you know the name).
+# Example (made-up hash, replace it):
+# Lean on Wall|0x12345678

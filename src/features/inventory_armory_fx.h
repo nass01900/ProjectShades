@@ -8,7 +8,6 @@
 namespace shades::features::inventory_armory {
 
 // Live UI dropdown label vectors (updated automatically when catalog loads or filters change)
-extern std::vector<std::string> g_wepCatalogLabels;
 extern std::vector<std::string> g_wepCompLabels;
 extern std::vector<std::string> g_invCatLabels;
 extern std::vector<std::string> g_invItemLabels;

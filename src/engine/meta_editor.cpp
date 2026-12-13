@@ -82,6 +82,7 @@ static int sehReadVeh(uintptr_t fnPhys, uintptr_t fnTrans, uint32_t entId, VehLi
         out->physComp = reinterpret_cast<uintptr_t>(phys);
         out->gripMult = *reinterpret_cast<float*>(out->physComp + 0x444);
         out->topSpeedMod = *reinterpret_cast<float*>(out->physComp + 0x460);
+        out->gravity = *reinterpret_cast<float*>(out->physComp + 0x448);
         if (validPtr(reinterpret_cast<uintptr_t>(trans))) {
             out->transComp = reinterpret_cast<uintptr_t>(trans);
             out->transSpeedMult = *reinterpret_cast<float*>(out->transComp + 0x8C);
@@ -116,6 +117,29 @@ static int sehWriteVeh(uintptr_t physComp, uintptr_t transComp, uintptr_t handli
         if (writeFlatVel && validPtr(handlingData)) {
             *reinterpret_cast<float*>(handlingData + 0x9C) = flatVel;
         }
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static int sehWritePhysRaw(uintptr_t physComp, float friction, float gravity, float topPct) {
+    __try {
+        if (!validPtr(physComp)) return 0;
+        *reinterpret_cast<float*>(physComp + 0x444) = friction;
+        *reinterpret_cast<float*>(physComp + 0x448) = gravity;
+        *reinterpret_cast<float*>(physComp + 0x460) = topPct;
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static int sehSetGravity(uintptr_t physComp, uintptr_t fnSetGrav, float gravity) {
+    __try {
+        if (!validPtr(physComp) || !fnSetGrav) return 0;
+        using FnGrav = void(__fastcall*)(void*, float);
+        reinterpret_cast<FnGrav>(fnSetGrav)(reinterpret_cast<void*>(physComp), gravity);
         return 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
@@ -233,6 +257,19 @@ bool resetVehHandlingToStock(void* vehPtr) {
     uintptr_t fnGrav = fnAddr(rva::kSetVehGravity);
     return sehWriteVeh(cur.physComp, cur.transComp, cur.handlingData, fnGrav,
                        grip, topMod, transSpd, flatVel, restoreFlat, 9.8f) != 0;
+}
+
+bool writeVehPhysRaw(void* vehPtr, float friction, float gravity, float topSpeedPct) {
+    VehLiveHandling cur{};
+    if (!readVehLiveHandling(vehPtr, cur) || !cur.physComp) return false;
+    if (!std::isfinite(friction) || !std::isfinite(gravity) || !std::isfinite(topSpeedPct)) return false;
+    return sehWritePhysRaw(cur.physComp, friction, gravity, topSpeedPct) != 0;
+}
+
+bool setVehGravityGame(void* vehPtr, float gravity) {
+    VehLiveHandling cur{};
+    if (!readVehLiveHandling(vehPtr, cur) || !cur.physComp || !std::isfinite(gravity)) return false;
+    return sehSetGravity(cur.physComp, fnAddr(rva::kSetVehGravity), std::clamp(gravity, -50.0f, 100.0f)) != 0;
 }
 
 bool readActiveWeaponInfo(void* pedPtr, WepLiveInfo& out) {

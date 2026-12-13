@@ -1,5 +1,8 @@
 #include "ui/shades_ui.h"
 #include "ui/scene_studio_ui.h"
+#include "ui/ui_core.h"
+#include "ui/pad_pointer.h"
+#include "ui/draw_budget.h"
 #include "engine/scene_log.h"
 #include "state.h"
 #include "features/spawner_fx.h"
@@ -17,8 +20,19 @@
 #include "features/shades_features.h"
 #include "features/charswap_economy_fx.h"
 #include "features/inventory_armory_fx.h"
+#include "features/give_weapons_fx.h"
 #include "features/wardrobe_morphs_fx.h"
+#include "features/body_sculptor_fx.h"
+#include "features/body_shaper_fx.h"
+#include "features/body_rig_fx.h"
+#include "features/police_vehicles_fx.h"
+#include "features/tp_landing_fx.h"
+#include "features/wear_look_fx.h"
+#include "features/addon_host_fx.h"
+#include "features/wardrobe2_fx.h"
 #include "features/world_missions_fx.h"
+#include "features/lua_scripts_fx.h"
+#include "features/terrain_sculpt_fx.h"
 #include "features/vehicle_customs_v2_fx.h"
 #include "features/meta_tuning_fx.h"
 #include "features/rage_extras_fx.h"
@@ -120,6 +134,8 @@ struct MenuItem {
     bool isNew = false;
     bool advanced = false;              // hidden in Simple mode
     bool mergedHidden = false;          // "Apply" row folded into the dropdown above it (still bindable/searchable)
+    const bool* hidePtr = nullptr;      // live "hidden now" flag (addon rows the addon shows and hides)
+    bool noLink = false;                // a dropdown that must never fold the action below it into itself
     MenuItem* linkedAct = nullptr;      // dropdown -> its Apply action (fires on pick or inline button)
     const char* simpleDesc = nullptr;   // plain-English help shown in Simple mode (desc keeps the technical text)
 
@@ -638,7 +654,7 @@ static void linkApplyPairs(std::vector<MenuItem>& v) {
     for (size_t i = 0; i + 1 < v.size(); ++i) {
         MenuItem& c = v[i];
         MenuItem& a = v[i + 1];
-        if (c.type != ItemType::Cycler || a.type != ItemType::Action || a.action == ActionId::None) continue;
+        if (c.type != ItemType::Cycler || a.type != ItemType::Action || a.action == ActionId::None || c.noLink) continue;
         bool skip = false;
         for (const char* k : kNoLink) if (c.label && std::strncmp(c.label, k, std::strlen(k)) == 0) { skip = true; break; }
         if (skip) continue;
@@ -993,6 +1009,9 @@ static void organizeMenuTree() {
     // Options renamed by hand (old label -> new label) so saved stars / hotkeys follow them.
     static const char* const kRenamed[][2] = {
         { "Reset Quarantined Modules", "Allow Crashed Options Again" },
+        { "Live Top Speed Mod (+0x460)", "Top Speed Boost (%)" },
+        { "Live Grip Multiplier (+0x444)", "Tyre Grip" },
+        { "True Vehicle Gravity (m/s^2)", "Vehicle Gravity (m/s^2)" },
     };
     for (const auto& r : kRenamed) g_labelAliases.emplace_back(r[0], r[1]);
 
@@ -1014,6 +1033,7 @@ static int visibleChildCount(const MenuItem& f) {
 }
 static bool itemVisible(const MenuItem& m) {
     if (m.mergedHidden) return false;
+    if (m.hidePtr && *m.hidePtr) return false;
     if (m.advanced && !g_state.menuAdvancedMode) return false;
     if (m.type == ItemType::Folder) return visibleChildCount(m) > 0;
     return true;
@@ -1038,8 +1058,38 @@ static std::string crashedOptionsSummary() {
 // ============================================================================
 // Build Complete 100%-Functional Menu Tree (Zero Placeholders)
 // ============================================================================
+// One row (or page) of a hosted addon as a menu item. Labels and values live in the addon host and never move.
+static MenuItem addonRowToItem(const features::addon_host::UiRow& r) {
+    using K = features::addon_host::UiKind;
+    MenuItem m;
+    switch (r.kind) {
+        case K::Header: m = makeSec(r.label); break;
+        case K::Toggle: m = makeTog(r.label, r.desc, r.b); break;
+        case K::Float:  m = makeSldF(r.label, r.desc, r.f, r.fMin, r.fMax, r.fStep, r.fmt); break;
+        case K::Int:    m = makeSldI(r.label, r.desc, r.i, r.iMin, r.iMax, r.iStep, r.fmt); break;
+        case K::List:   m = makeDynCyc(r.label, r.desc, r.i, r.options); m.noLink = true; break;
+        case K::Action: m = makeAct(r.label, r.desc, r.action, "Run"); break;
+        case K::Folder: {
+            std::vector<MenuItem> kids;
+            for (const auto& c : r.children) kids.push_back(addonRowToItem(c));
+            m = makeFld(r.label, r.desc, NOD_ICON_STAR, std::move(kids));
+            break;
+        }
+        default: {
+            const int id = r.infoId;
+            m = makeInf(r.label, r.desc, [id](const HudSnapshot&) { return features::addon_host::infoText(id); });
+            break;
+        }
+    }
+    m.hidePtr = r.hidden;
+    return m;
+}
+
+static uint32_t g_addonTreeVersion = 0;   // features::addon_host::version() the tree was built from
+
 void buildMenuTreeLocked() {
     g_tabs.clear();
+    g_addonTreeVersion = features::addon_host::version();
     auto& s = g_state;
 
     // Build preset label vectors from world_presets.h & nod_presets_extra.h
@@ -1078,8 +1128,6 @@ void buildMenuTreeLocked() {
     std::vector<const char*> ps5SecretLabels;
     ps5SecretLabels.reserve(data::kPs5AllSecretsCount);
     for (const auto& x : data::kPs5AllSecrets)          ps5SecretLabels.push_back(x.label);
-    std::vector<const char*> paintSwatchLabels;
-    for (const auto& x : data::kChopshopPaintSwatches)  paintSwatchLabels.push_back(x.label);
 
     const std::vector<const char*> kRgbNames = { "Off","Rainbow Cycle","Neon Cyan","Vice Magenta","Sunset Gold","Crimson Red","Toxic Lime","Pure White" };
     const std::vector<const char*> kUnderglowNames = { "Rainbow Cycle","Neon Cyan","Vice Magenta","Sunset Gold","Crimson Red","Toxic Lime","Pure White" };
@@ -1105,7 +1153,14 @@ void buildMenuTreeLocked() {
         "Revive & Heal Gun",
         "Rocket Cannon (RPG)",
         "Teleport Gun",
-        "Tranq / Knockout Gun"
+        "Tranq / Knockout Gun",
+        "Delete Gun",
+        "Balloon Gun (Float Away)",
+        "Magnet Gun (Pull to You)",
+        "Recruit Gun (Joins Your Crew)",
+        "Flip Gun",
+        "Cluster Bomb Gun",
+        "Money Gun ($250 a Hit)"
     };
 
     // ---- TAB 1: PLAYER ----
@@ -1162,19 +1217,21 @@ void buildMenuTreeLocked() {
         }));
 
         v.push_back(markNew(makeSec("BODY STATS & ATTRIBUTES (SAVE-PERSISTENT)")));
-        v.push_back(markNew(makeInf("Live Engine Stats", "Real-time PED::GET_ATTRIBUTE_RANK read directly from GTA VI", [](const HudSnapshot& h) {
+        v.push_back(markNew(makeInf("Live Engine Stats", "Muscle attribute (slot 29) and the save stats muscle / weight, read live from the game", [](const HudSnapshot& h) {
             return std::string(h.bodyStatsReadout);
         })));
         v.push_back(markNew(makeTog("Auto-Lock & Save Body/Stats", "Instantly persists & re-applies your Body & Attribute stats across loads & ped swaps", &s.bodyAutoLockSave)));
-        v.push_back(markNew(makeSldI("Body Muscle (Instant & Save)", "Instantly sets slot 29 Muscle rank (0-100) and auto-saves to ShadesMenu.ini", &s.bodyMuscleSave, 0, 100, 5, "%d")));
-        v.push_back(markNew(makeSldI("Body Fat / Weight (Instant & Save)", "Instantly sets slot 14 Weight rank (0-100) and auto-saves to ShadesMenu.ini", &s.bodyWeightSave, 0, 100, 5, "%d")));
-        v.push_back(markNew(makeSldI("Strength Stat (Instant & Save)", "Instantly sets slot 19 Strength rank (0-100) and auto-saves to ShadesMenu.ini", &s.strengthStatSave, 0, 100, 5, "%d")));
-        v.push_back(markNew(makeSldI("Health Stat (Instant & Save)", "Instantly sets slot 0 Health rank (0-100) and auto-saves to ShadesMenu.ini", &s.bodyHealthStatSave, 0, 100, 5, "%d")));
-        v.push_back(markNew(makeSldI("Stamina Stat (Instant & Save)", "Instantly sets slot 1 Stamina rank (0-100) and auto-saves to ShadesMenu.ini", &s.bodyStaminaStatSave, 0, 100, 5, "%d")));
+        v.push_back(markNew(makeSldI("Body Muscle", "Sets the Muscle attribute (slot 29, feeds the save stat). The body shows it at once through the parts you tagged Muscle in Body Shape > Body Sculptor", &s.bodyMuscleSave, 0, 100, 5, "%d")));
+        v.push_back(markNew(makeSldI("Body Fat", "Shown at once through the parts you tagged Fat in Body Shape > Body Sculptor (50 = no change). The game's weight stat is only read for now", &s.bodyWeightSave, 0, 100, 5, "%d")));
+        v.push_back(markNew(makeTog("Show Muscle / Fat on the Body", "Body Muscle and Body Fat also push the Muscle- and Fat-tagged Body Sculptor parts (50 = no change)", &s.sculptLinkBodyStats)));
+        v.push_back(markNew(makeSldI("Strength Stat", "Sets attribute slot 19 (not yet confirmed as Strength)", &s.strengthStatSave, 0, 100, 5, "%d")));
+        v.push_back(markNew(makeSldI("Health Stat", "Raises your max health (100 + 3 per point) and sets attribute slot 0", &s.bodyHealthStatSave, 0, 100, 5, "%d")));
+        v.push_back(markNew(makeSldI("Stamina Stat", "Faster stamina recharge and sets attribute slot 1", &s.bodyStaminaStatSave, 0, 100, 5, "%d")));
         v.push_back(markNew(makeAct("Preset: Shredded Max Muscle", "Sets Muscle=100, Fat=15, Strength=100, HP=100, Stamina=100 & saves immediately", ActionId::BodyPresetShredded, "Apply")));
         v.push_back(markNew(makeAct("Preset: Heavy / Max Weight", "Sets Weight=100, Muscle=45, Strength=80 & saves immediately", ActionId::BodyPresetHeavy, "Apply")));
         v.push_back(markNew(makeAct("Preset: Balanced Athletic", "Sets Muscle=65, Fat=35, Strength=85, HP=90, Stamina=95 & saves immediately", ActionId::BodyPresetAthletic, "Apply")));
         v.push_back(markNew(makeAct("Force Re-Apply & Save All Now", "Re-writes all Body & Attribute stats via ScriptCtxGuard and saves ShadesMenu.ini", ActionId::BodyForceApplySave, "Save")));
+        v.push_back(markNew(makeAct("Body Stats Diagnostics", "Writes all 37 attribute ranks and the muscle / weight / health / stamina save stats to ShadesScene.log", ActionId::BodyStatsDiagnostics, "Dump")));
 
         v.push_back(markNew(makeSec("WARDROBE STUDIO (9,987 ITEMS & 353 OUTFITS)")));
         v.push_back(markNew(makeCyc("Gender Filter", "Auto-matches active protagonist or shows Male / Female / All items", &s.v2WardrobeGenderIdx, features::wardrobe_morphs::genderFilterLabels())));
@@ -1195,6 +1252,20 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeAct("Equip Functional 3D Bag", "Grants & equips real 3D inventory carry bag via Batch Transaction", ActionId::V2EquipCarryBag, "Equip")));
         v.push_back(markNew(makeAct("Remove Carry Bag & Duffel", "Removes equipped duffel, backpack & 3D bag categories", ActionId::V2RemoveCarryBag, "Remove")));
 
+        {
+            std::vector<MenuItem> w;
+            w.push_back(makeInf("Status", "What Wardrobe 2 last did", [](const HudSnapshot& h) { return std::string(h.wardrobe2Status); }));
+            w.push_back(makeDynCyc("Category (43)", "Clothing, then hair & body. Names follow your body (Jason's or Lucia's pages)", &s.wardrobe2Cat, &features::wardrobe2::g_catLabels));
+            w.push_back(makeDynCyc("Piece (6,311 in all)", "Pieces for your body in that category; ON = you have it on, owned = it's in your wardrobe (press A / Enter to search)", &s.wardrobe2Item, &features::wardrobe2::g_itemLabels));
+            w.push_back(makeAct("Wear It", "Puts the piece on; what it takes the place of comes off (a dress the top and pants, a hoodie the T-shirt). Owned pieces are marked worn in your wardrobe too, so they last", ActionId::Wardrobe2Wear, "Wear"));
+            w.push_back(makeAct("Take It Off", "Takes the piece off (hair and body pieces stay: put another one on instead)", ActionId::Wardrobe2Remove, "Off"));
+            w.push_back(makeCyc("Method", "Rebuild Look: the game builds your whole look again with the piece (it hides the body under clothes properly). Put On Piece: only that piece, by its key, faster but it can clip", &s.wardrobe2Method, std::vector<const char*>{ "Rebuild Look (default)", "Put On Piece" }));
+            w.push_back(makeTog("Show Both Bodies' Pieces", "Lists men's and women's pieces (the other body's may stretch or not load)", &s.wardrobe2AllBodies));
+            w.push_back(makeAct("Dress From My Wardrobe", "Builds your look again from what Jason's or Lucia's wardrobe says is worn", ActionId::Wardrobe2RestoreOutfit, "Dress"));
+            w.push_back(makeAct("Read My Wardrobe Again", "Reads which pieces you own and wear from the game's inventory", ActionId::Wardrobe2Refresh, "Read"));
+            v.push_back(markNewTree(makeFld("Wardrobe 2", "A second wardrobe to compare with ours: 6,311 pieces, the game's own whole-look dressing", NOD_ICON_STAR, std::move(w))));
+        }
+
         v.push_back(markNew(makeSec("TATTOO STUDIO (1,458 TATTOOS)")));
         v.push_back(markNew(makeDynCyc("Body Zone (13 Zones)", "Filter tattoos by torso, arms, legs, neck, face or back", &s.v2TattooZoneIdx, &features::wardrobe_morphs::g_tattooZoneLabels)));
         v.push_back(markNew(makeDynCyc("Tattoo Design (1,458 — Searchable!)", "Press Enter / A to search all 1,458 GTA VI tattoos live", &s.v2TattooItemIdx, &features::wardrobe_morphs::g_tattooItemLabels)));
@@ -1202,15 +1273,248 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeAct("Clear Tattoos in Zone", "Removes tattoos from the selected body zone", ActionId::V2TattooRemoveZone, "Clear")));
 
         v.push_back(markNew(makeSec("BODY MORPH STUDIO (27 SLIDERS & SCALE)")));
-        v.push_back(markNew(makeDynCyc("Body Morph Target (27 Sliders)", "Muscle, fat, shoulders, chest, waist, limbs & frame morphs", &s.v2MorphIdx, &features::wardrobe_morphs::g_morphLabels)));
-        v.push_back(markNew(makeSldF("Morph Intensity", "Target morph blend intensity (-1.00 to +1.50)", &s.v2MorphValue, -1.0f, 1.5f, 0.05f, "%.2f")));
-        v.push_back(markNew(makeAct("Apply Selected Body Morph", "Applies selected morph slider directly on CPed* expression graph", ActionId::V2MorphApplyCurrent, "Apply")));
-        v.push_back(markNew(makeAct("Preset: Athletic Build", "Applies lean athletic muscle & torso proportions", ActionId::V2MorphPresetAthletic, "Apply")));
-        v.push_back(markNew(makeAct("Preset: Heavy Bodybuilder", "Applies max muscle & broad heavyweight frame", ActionId::V2MorphPresetHulk, "Apply")));
-        v.push_back(markNew(makeAct("Preset: Curvy Build", "Applies sculpted athletic-curvy proportions", ActionId::V2MorphPresetCurvy, "Apply")));
-        v.push_back(markNew(makeAct("Reset All 27 Body Morphs", "Resets every body morph expression back to 0.0", ActionId::V2MorphResetAll, "Reset")));
-        v.push_back(markNew(makeSldF("Ped Metabolism Scale", "Direct character body scale multiplier (0.50x - 2.00x)", &s.v2PedScale, 0.50f, 2.00f, 0.05f, "%.2fx")));
-        v.push_back(markNew(makeAct("Apply Ped Scale Now", "Writes direct metabolism scale to CPed* immediately", ActionId::V2ApplyPedScale, "Apply")));
+        // ---- Body Shape Pro (body_rig_fx): the rig's real body controls (fat, muscle, shape), up to 600% ----
+        {
+            namespace BR = features::body_rig;
+            static const char* const kDescFat = "Fat on this part: right is more, left is less than the character's own. Body Fat moves it with the rest. Past 100% needs Overdrive";
+            static const char* const kDescMus = "Muscle on this part: right is more. Body Muscle moves it with the rest. Past 100% needs Overdrive";
+            static const char* const kDescShape = "Right is more, left is less than the character's own. Past 100% needs Overdrive";
+            static const char* const kDescFace = "Right is more, left is less (0 = the character's own). Head and eye growth stay capped even in Overdrive";
+            std::vector<MenuItem> pro;
+            pro.push_back(makeInf("Status", "Who you are, how many of the game's body controls this body has, and how many are held", [](const HudSnapshot& h) {
+                return std::string(h.rigStatus);
+            }));
+            pro.push_back(makeSldF("Body Fat", "Fat on every body part at once: the game's own fat controls (chest, belly, hips, butt, thighs, calves, arms, back, neck). Up to 600% in Overdrive", &s.rigFat, -100.0f, 600.0f, 5.0f, "%+.0f%%"));
+            pro.push_back(makeSldF("Body Muscle", "Muscle on every body part at once: the game's own muscle controls, biceps and triceps included. Up to 600% in Overdrive", &s.rigMuscle, -100.0f, 600.0f, 5.0f, "%+.0f%%"));
+            pro.push_back(makeSldF("Body Size", "The whole body bigger or smaller with the game's own ped scale (100% = the character's own, up to 600%)", &s.rigSize, 50.0f, 600.0f, 5.0f, "%.0f%%"));
+            pro.push_back(makeTog("Overdrive (up to 600%)", "On: sliders past 100% really go past the game's own range, up to 600%. Off: everything stops at the game's own limits", &s.rigOverdrive));
+            pro.push_back(makeCyc("Preset", "Athletic, Bodybuilder, Heavyweight, Skinny, Curvy, Titan (600% muscle), Sumo (600% fat), Giant, Tiny", &s.rigPresetIdx, BR::presetNames()));
+            pro.push_back(makeAct("Apply Preset", "Puts the chosen preset on (face, fit and bounce stay)", ActionId::RigApplyPreset, "Apply"));
+            for (int g = 0; g < BR::kGroups; ++g) {
+                std::vector<MenuItem> grp;
+                for (int i = 0; i < BR::kControls; ++i) {
+                    const BR::ControlInfo& c = BR::control(i);
+                    if (c.group != g) continue;
+                    grp.push_back(makeSldF(c.label, c.kind == 1 ? kDescFat : c.kind == 2 ? kDescMus : kDescShape, &s.rigBody[i], -100.0f, 600.0f, 5.0f, "%+.0f%%"));
+                }
+                pro.push_back(makeFld(BR::groupName(g), BR::groupDesc(g), NOD_ICON_HEART, std::move(grp)));
+            }
+            {
+                std::vector<MenuItem> fc;
+                for (int f = 0; f < BR::kFaceSect; ++f) {
+                    std::vector<MenuItem> sect;
+                    for (int i = 0; i < BR::kFace; ++i)
+                        if (BR::face(i).section == f) sect.push_back(makeSldF(BR::face(i).label, kDescFace, &s.rigFace[i], -100.0f, 300.0f, 5.0f, "%+.0f%%"));
+                    fc.push_back(makeFld(BR::faceSectionName(f), "Face sliders for this part", NOD_ICON_HEART, std::move(sect)));
+                }
+                fc.push_back(makeAct("Random Face", "A random face shape (again for another one)", ActionId::RigRandomFace, "Random"));
+                fc.push_back(makeAct("Reset Face", "Every face slider back to the character's own", ActionId::RigResetFace, "Reset"));
+                pro.push_back(makeFld("Face Shape", "Head, jaw, chin, cheeks, eyes, ears, teeth and neck: 30 sliders on the face bones", NOD_ICON_HEART, std::move(fc)));
+            }
+            {
+                std::vector<MenuItem> ft;
+                for (int i = 0; i < BR::kFit; ++i) ft.push_back(makeSldF(BR::fit(i).label, BR::fit(i).desc, &s.rigFit[i], BR::fit(i).lo, 10.0f, 0.5f, "%+.1f cm"));
+                ft.push_back(makeAct("Reset Clothes Fit", "Everything back to the game's own fit", ActionId::RigResetFit, "Reset"));
+                pro.push_back(makeFld("Clothes Fit", "Clothes further from the body or closer, in centimetres; shoulder width and arm length", NOD_ICON_WRENCH, std::move(ft)));
+            }
+            {
+                std::vector<MenuItem> bn;
+                for (int i = 0; i < BR::kBounce; ++i) bn.push_back(makeSldF(BR::bounce(i).label, BR::bounce(i).desc, &s.rigBounce[i], 0.0f, BR::bounce(i).hi, i < 2 ? 10.0f : 5.0f, "%.0f%%"));
+                bn.push_back(makeAct("Bounce Off", "Back to the game's own motion", ActionId::RigBounceOff, "Off"));
+                pro.push_back(makeFld("Bounce", "Breast and butt bounce on a spring that follows the body, softness and settling", NOD_ICON_HEART, std::move(bn)));
+            }
+            pro.push_back(makeInf("Face / Fit / Bounce", "Whether the face, clothes fit and bounce are on the skeleton (they share the Bone Scaler's hook)", [](const HudSnapshot& h) {
+                return std::string(h.rigPoseStatus);
+            }));
+            {
+                std::vector<MenuItem> ex;
+                ex.push_back(makeDynCyc("Extra Control", "Body controls of this body that have no name yet. Pick one, Pulse it to see what it moves, then set an amount", &s.rigExtraIdx, &BR::g_extraLabels));
+                ex.push_back(makeInf("Selected", "The control's game number, the character's own value and what it is now", [](const HudSnapshot& h) {
+                    return std::string(h.rigExtraInfo);
+                }));
+                ex.push_back(makeSldF("Amount", "Added on top of the character's own value (0 = none). Past 100% needs Overdrive", &s.rigExtraValue, -100.0f, 600.0f, 5.0f, "%+.0f%%"));
+                ex.push_back(makeAct("Pulse (3 s)", "Swings the selected control back and forth for 3 seconds so you can see what it moves", ActionId::RigPulseExtra, "Pulse"));
+                ex.push_back(makeAct("Reset Extra Controls", "Every extra control back to the character's own", ActionId::RigResetExtras, "Reset"));
+                pro.push_back(makeFld("Extra Controls (unnamed)", "Every other body control the game has on this body", NOD_ICON_WRENCH, std::move(ex)));
+            }
+            pro.push_back(makeAct("Random Body", "A random body: fat, muscle and shape (again for another one)", ActionId::RigRandomBody, "Random"));
+            pro.push_back(makeAct("Reset Body", "Every body slider and the size back to the character's own (face, fit and bounce stay)", ActionId::RigResetBody, "Reset"));
+            pro.push_back(makeAct("Reset Everything", "Body, size, face, clothes fit, bounce and extra controls back to the character's own", ActionId::RigResetEverything, "Reset"));
+            pro.push_back(makeAct("Rig Self-Test", "Run this first: finds your body-control store, checks which controls your body has, and writes one control up and back to prove it takes (and whether 600% holds). Result in a toast and ShadesScene.log (BODYRIG)", ActionId::RigSelfTest, "Test"));
+            pro.push_back(makeAct("Dump Rig Controls to Log", "Writes every body control of your body, with its value and name, to ShadesScene.log (BODYRIG DUMP)", ActionId::RigDumpControls, "Dump"));
+            v.push_back(markNewTree(makeFld("Body Shape Pro", "The game's real body controls: Body Fat, Body Muscle, 36 body parts, size, face, clothes fit and bounce, up to 600% (Jason and Lucia)", NOD_ICON_HEART, std::move(pro))));
+        }
+        // ---- Body Shaper Engine (body_shaper_fx): every value on every track, learned per body ----
+        {
+            std::vector<MenuItem> shaper;
+            shaper.push_back(makeInf("Status", "What the engine found on your body and how many values drive the sliders", [](const HudSnapshot& h) {
+                return std::string(h.shaperStatus);
+            }));
+            shaper.push_back(makeAct("Learn My Body (stand still ~2 min)", "Run this first, standing still on flat ground, out of a vehicle. Pushes every value on your body up and down, measures which bones move (face bones against the head, breathing cancelled out), and puts each value on the face or body slider it really moves. Values that move no bone stay in Fine Tune. Press again to cancel. Learned once per character", ActionId::ShaperLearn, "Learn"));
+            {
+                std::vector<MenuItem> face;
+                face.push_back(makeInf("Working Areas", "Which face areas have values that move them (after Learn My Body)", [](const HudSnapshot& h) {
+                    return std::string(h.shaperFaceInfo);
+                }));
+                for (int r = 0; r < features::body_shaper::kFaceRegions; ++r)
+                    face.push_back(makeSldF(features::body_shaper::regionNames()[(size_t)r], "Every learned value that moves this area at once. + = bigger / wider / higher / further out, - = the other way", &s.shaperRegion[r], -100.0f, 100.0f, 5.0f, "%+.0f"));
+                face.push_back(makeAct("Random Face", "Random amount on every face area", ActionId::ShaperRandomFace, "Random"));
+                face.push_back(makeAct("Reset Face", "Every face area back to 0", ActionId::ShaperResetFace, "Reset"));
+                shaper.push_back(makeFld("Face", "Head, forehead & brows, eyes, nose, cheeks, mouth & lips, jaw & chin, ears", NOD_ICON_HEART, std::move(face)));
+            }
+            {
+                std::vector<MenuItem> body;
+                body.push_back(makeInf("Working Areas", "Which body areas have values that move them (after Learn My Body)", [](const HudSnapshot& h) {
+                    return std::string(h.shaperBodyInfo);
+                }));
+                for (int r = features::body_shaper::kFaceRegions; r < features::body_shaper::kRegionCount; ++r)
+                    body.push_back(makeSldF(features::body_shaper::regionNames()[(size_t)r], "Every learned value that moves this area at once. + = bigger / wider / higher / further out, - = the other way", &s.shaperRegion[r], -100.0f, 100.0f, 5.0f, "%+.0f"));
+                body.push_back(makeAct("Random Body", "Random amount on every body area", ActionId::ShaperRandomBody, "Random"));
+                body.push_back(makeAct("Reset Body", "Every body area back to 0", ActionId::ShaperResetBody, "Reset"));
+                shaper.push_back(makeFld("Body", "Neck, shoulders, chest, arms, hands, belly & waist, back, hips, butt, thighs, calves & feet", NOD_ICON_HEART, std::move(body)));
+            }
+            shaper.push_back(makeSldF("Shape Strength", "How far 100 on an area slider goes. 1 = the game's own range, higher can look broken", &s.shaperStrength, 0.25f, 3.0f, 0.05f, "%.2fx"));
+            shaper.push_back(makeSldF("Overall Size", "Whole character size (same body scale the game uses), 1 = normal", &s.shaperSize, 0.6f, 1.6f, 0.02f, "%.2fx"));
+            shaper.push_back(makeTog("Keep Shape On", "Puts your shape back when the game resets the body (outfit change, cutscene, reload). Never fights the Legacy Body Sculptor", &s.shaperKeepOn));
+            {
+                std::vector<MenuItem> fine;
+                fine.push_back(makeDynCyc("Value", "Every value on your body: [area] what it changes, how far and how many bones it moves. Values that move nothing are hidden", &s.shaperKeyIdx, &features::body_shaper::g_keyLabels));
+                fine.push_back(makeInf("Selected", "The value's area, the game's own number and what it is now", [](const HudSnapshot& h) {
+                    return std::string(h.shaperKeyInfo);
+                }));
+                fine.push_back(makeSldF("Amount", "Added to this value on top of the area sliders (0 = none)", &s.shaperKeyValue, -3.0f, 3.0f, 0.05f, "%+.2f"));
+                fine.push_back(makeCyc("Put On Slider", "Auto = where Learn My Body put it. Pick an area to move it there, or Ignore to keep it off every slider", &s.shaperKeyRegion, features::body_shaper::assignLabels()));
+                fine.push_back(makeAct("Pulse Value (3 s)", "Swings the value back and forth for 3 seconds so you can see what it moves", ActionId::ShaperPulseKey, "Pulse"));
+                fine.push_back(makeAct("Reset This Value", "Clears its Amount and its slider choice", ActionId::ShaperResetKey, "Reset"));
+                fine.push_back(makeTog("Show Values That Move Nothing", "Also lists values Learn My Body found no bone movement for", &s.shaperShowAll));
+                fine.push_back(makeAct("Dump Values to Log", "Writes every value, its track, game number and area to ShadesScene.log", ActionId::ShaperDumpValues, "Dump"));
+                shaper.push_back(makeFld("Fine Tune (every value)", "Set any single value by hand, move it to another area, or pulse it", NOD_ICON_WRENCH, std::move(fine)));
+            }
+            {
+                std::vector<MenuItem> prof;
+                prof.push_back(makeSldI("Profile Slot", "One of 10 saved shapes in ShadesBodyShaper.ini", &s.shaperProfileSlot, 1, 10, 1, "Slot %d"));
+                prof.push_back(makeAct("Save Shape", "Saves every area slider, Fine Tune amounts, strength and size", ActionId::ShaperSaveProfile, "Save"));
+                prof.push_back(makeAct("Load Shape", "Puts the slot's shape back on", ActionId::ShaperLoadProfile, "Load"));
+                shaper.push_back(makeFld("Profiles", "10 saved shapes", NOD_ICON_STAR, std::move(prof)));
+            }
+            shaper.push_back(makeAct("Reset Whole Shape", "Every area, every Fine Tune amount, strength and size back to normal (learned data is kept)", ActionId::ShaperResetAll, "Reset"));
+            v.push_back(markNewTree(makeFld("Body Shaper Engine", "Every face and body part: learns what each value on your body moves, then one slider per area", NOD_ICON_HEART, std::move(shaper))));
+        }
+        // ---- Bone Scaler (bone_scaler_fx): scales single rig bones in the ped's skeleton ----
+        {
+            std::vector<MenuItem> bones;
+            bones.push_back(makeInf("Bone Scaler Status", "Bones found on your body, and whether the scale field is confirmed", [](const HudSnapshot& h) {
+                return std::string(h.boneStatus);
+            }));
+            bones.push_back(makeTog("Bone Scaler On", "Off = every bone back to normal size (your sliders are kept)", &s.boneScaleOn));
+            {
+                std::vector<MenuItem> grp;
+                grp.push_back(makeSldF("Head Bone Size", "Scales the head evenly (1 = normal). Left and right together", &s.boneSize[0], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Head Bone Length", "Stretches the head along the bone (1 = normal)", &s.boneLength[0], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Head Bone Thickness", "Makes the head thicker or thinner across the bone (1 = normal)", &s.boneThick[0], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Neck Bone Size", "Scales the neck evenly (1 = normal). Left and right together", &s.boneSize[1], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Neck Bone Length", "Stretches the neck along the bone (1 = normal)", &s.boneLength[1], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Neck Bone Thickness", "Makes the neck thicker or thinner across the bone (1 = normal)", &s.boneThick[1], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                bones.push_back(makeFld("Head & Neck Bones", "Size, length and thickness per part", NOD_ICON_HEART, std::move(grp)));
+            }
+            {
+                std::vector<MenuItem> grp;
+                grp.push_back(makeSldF("Chest Bone Size", "Scales the chest evenly (1 = normal). Left and right together", &s.boneSize[2], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Chest Bone Length", "Stretches the chest along the bone (1 = normal)", &s.boneLength[2], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Chest Bone Thickness", "Makes the chest thicker or thinner across the bone (1 = normal)", &s.boneThick[2], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Upper Back Bone Size", "Scales the upper back evenly (1 = normal). Left and right together", &s.boneSize[3], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Upper Back Bone Length", "Stretches the upper back along the bone (1 = normal)", &s.boneLength[3], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Upper Back Bone Thickness", "Makes the upper back thicker or thinner across the bone (1 = normal)", &s.boneThick[3], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Belly Bone Size", "Scales the belly evenly (1 = normal). Left and right together", &s.boneSize[4], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Belly Bone Length", "Stretches the belly along the bone (1 = normal)", &s.boneLength[4], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Belly Bone Thickness", "Makes the belly thicker or thinner across the bone (1 = normal)", &s.boneThick[4], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Lower Back Bone Size", "Scales the lower back evenly (1 = normal). Left and right together", &s.boneSize[5], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Lower Back Bone Length", "Stretches the lower back along the bone (1 = normal)", &s.boneLength[5], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Lower Back Bone Thickness", "Makes the lower back thicker or thinner across the bone (1 = normal)", &s.boneThick[5], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Hips & Pelvis Bone Size", "Scales the hips & pelvis evenly (1 = normal). Left and right together", &s.boneSize[6], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Hips & Pelvis Bone Length", "Stretches the hips & pelvis along the bone (1 = normal)", &s.boneLength[6], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Hips & Pelvis Bone Thickness", "Makes the hips & pelvis thicker or thinner across the bone (1 = normal)", &s.boneThick[6], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                bones.push_back(makeFld("Torso Bones", "Size, length and thickness per part", NOD_ICON_HEART, std::move(grp)));
+            }
+            {
+                std::vector<MenuItem> grp;
+                grp.push_back(makeSldF("Shoulders Bone Size", "Scales the shoulders evenly (1 = normal). Left and right together", &s.boneSize[7], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Shoulders Bone Length", "Stretches the shoulders along the bone (1 = normal)", &s.boneLength[7], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Shoulders Bone Thickness", "Makes the shoulders thicker or thinner across the bone (1 = normal)", &s.boneThick[7], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Upper Arms Bone Size", "Scales the upper arms evenly (1 = normal). Left and right together", &s.boneSize[8], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Upper Arms Bone Length", "Stretches the upper arms along the bone (1 = normal)", &s.boneLength[8], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Upper Arms Bone Thickness", "Makes the upper arms thicker or thinner across the bone (1 = normal)", &s.boneThick[8], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Forearms Bone Size", "Scales the forearms evenly (1 = normal). Left and right together", &s.boneSize[9], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Forearms Bone Length", "Stretches the forearms along the bone (1 = normal)", &s.boneLength[9], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Forearms Bone Thickness", "Makes the forearms thicker or thinner across the bone (1 = normal)", &s.boneThick[9], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Hands Bone Size", "Scales the hands evenly (1 = normal). Left and right together", &s.boneSize[10], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Hands Bone Length", "Stretches the hands along the bone (1 = normal)", &s.boneLength[10], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Hands Bone Thickness", "Makes the hands thicker or thinner across the bone (1 = normal)", &s.boneThick[10], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                bones.push_back(makeFld("Arms Bones", "Size, length and thickness per part", NOD_ICON_HEART, std::move(grp)));
+            }
+            {
+                std::vector<MenuItem> grp;
+                grp.push_back(makeSldF("Thighs Bone Size", "Scales the thighs evenly (1 = normal). Left and right together", &s.boneSize[11], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Thighs Bone Length", "Stretches the thighs along the bone (1 = normal)", &s.boneLength[11], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Thighs Bone Thickness", "Makes the thighs thicker or thinner across the bone (1 = normal)", &s.boneThick[11], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Calves Bone Size", "Scales the calves evenly (1 = normal). Left and right together", &s.boneSize[12], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Calves Bone Length", "Stretches the calves along the bone (1 = normal)", &s.boneLength[12], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Calves Bone Thickness", "Makes the calves thicker or thinner across the bone (1 = normal)", &s.boneThick[12], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Feet Bone Size", "Scales the feet evenly (1 = normal). Left and right together", &s.boneSize[13], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Feet Bone Length", "Stretches the feet along the bone (1 = normal)", &s.boneLength[13], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Feet Bone Thickness", "Makes the feet thicker or thinner across the bone (1 = normal)", &s.boneThick[13], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Toes Bone Size", "Scales the toes evenly (1 = normal). Left and right together", &s.boneSize[14], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Toes Bone Length", "Stretches the toes along the bone (1 = normal)", &s.boneLength[14], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                grp.push_back(makeSldF("Toes Bone Thickness", "Makes the toes thicker or thinner across the bone (1 = normal)", &s.boneThick[14], 0.1f, 5.0f, 0.05f, "%.2fx"));
+                bones.push_back(makeFld("Legs Bones", "Size, length and thickness per part", NOD_ICON_HEART, std::move(grp)));
+            }
+            bones.push_back(makeCyc("Bone Scale Style", "Natural = size carries to everything attached (a bigger head brings the face with it). Push Out = attached parts move out but keep their size. This Bone Only = nothing else moves", &s.boneScaleMethod, { "Natural", "Push Out", "This Bone Only" }));
+            bones.push_back(makeAct("Reset All Bones", "Every bone back to normal size", ActionId::BoneScaleReset, "Reset"));
+            bones.push_back(makeAct("Dump Skeleton To Log", "Writes your skeleton layout to ShadesScene.log (BONES)", ActionId::BoneDumpSkeleton, "Dump"));
+            bones.push_back(makeAct("Find Bone Writer (advanced)", "Diagnostics: watches which game code writes your head bone for 3 s and logs it. Stand still while it runs", ActionId::BoneFindWriter, "Find"));
+            v.push_back(markNewTree(makeFld("Bone Scaler", "Scale single rig bones: head, neck, spine, arms, hands, legs and feet - size, length and thickness", NOD_ICON_HEART, std::move(bones))));
+        }
+        // ---- Legacy Body Sculptor: the earlier sculptor, catalog morphs and ped scale, kept exactly as they were ----
+        {
+            std::vector<MenuItem> legacy;
+            // ---- Body Sculptor: every morph key the live body really has ----
+            legacy.push_back(markNew(makeInf("Body Sculptor", "Every shape key on your body right now. Pulse a part to see what it moves, then tag it", [](const HudSnapshot& h) {
+            return std::string(h.sculptStatus);
+        })));
+            legacy.push_back(markNew(makeAct("Auto-Identify Parts (stand still ~40 s)", "Pushes every part to an extreme and measures which bones move: names each part by body region and logs the result. Press again to cancel", ActionId::SculptAutoIdentify, "Scan")));
+            legacy.push_back(markNew(makeDynCyc("Body Part", "Pick a part. Named after Auto-Identify (region, bones moved) or the catalog name; [?] = not identified yet", &s.sculptPartIdx, &features::body_sculptor::g_partLabels)));
+            legacy.push_back(markNew(makeSldF("Part Amount", "Change from the game's own value (0 = game default). Applies as you move it", &s.sculptPartValue, -5.0f, 5.0f, 0.05f, "%+.2f")));
+            legacy.push_back(markNew(makeAct("Pulse Part (3 s)", "Swings the selected part back and forth for 3 seconds so you can see what it moves", ActionId::SculptPulsePart, "Pulse")));
+            legacy.push_back(markNew(makeAct("Next Untagged Part", "Jumps to the next part you have not tagged yet and pulses it", ActionId::SculptNextUntagged, "Next")));
+            legacy.push_back(markNew(makeCyc("Tag: Body Region", "Where the selected part sits. Saved in ShadesBodyParts.ini", &s.sculptRegionIdx, features::body_sculptor::regionLabels())));
+            legacy.push_back(markNew(makeCyc("Tag: Kind", "What it does. Parts tagged Muscle or Fat follow the whole-body Muscle / Fat sliders", &s.sculptKindIdx, features::body_sculptor::kindLabels())));
+            legacy.push_back(markNew(makeTog("Extreme Range", "Lets Part Amount go to +/-5 instead of +/-1.5 (can look broken)", &s.sculptExtreme)));
+            legacy.push_back(markNew(makeSldF("Whole-Body Muscle", "Added to every part tagged Muscle", &s.sculptMuscleOffset, -2.0f, 2.0f, 0.05f, "%+.2f")));
+            legacy.push_back(markNew(makeSldF("Whole-Body Fat", "Added to every part tagged Fat", &s.sculptFatOffset, -2.0f, 2.0f, 0.05f, "%+.2f")));
+            legacy.push_back(markNew(makeAct("Sculpt Preset: Lean", "Some muscle, much less fat (tagged parts)", ActionId::SculptPresetLean, "Apply")));
+            legacy.push_back(markNew(makeAct("Sculpt Preset: Bulk", "Lots of muscle, a little fat (tagged parts)", ActionId::SculptPresetBulk, "Apply")));
+            legacy.push_back(markNew(makeAct("Sculpt Preset: Heavy", "Some muscle, lots of fat (tagged parts)", ActionId::SculptPresetHeavy, "Apply")));
+            legacy.push_back(markNew(makeAct("Reset Selected Part", "Back to the game's own value", ActionId::SculptResetPart, "Reset")));
+            legacy.push_back(markNew(makeAct("Reset Whole Sculpt", "Clears every part edit and the Muscle / Fat offsets (tags are kept)", ActionId::SculptResetAll, "Reset")));
+            legacy.push_back(markNew(makeTog("Keep Sculpt On", "Puts your shape back when the game rebuilds the body (outfit change, cutscene, reload)", &s.sculptKeepOn)));
+            legacy.push_back(markNew(makeSldI("Sculpt Profile Slot", "One of 10 saved shapes in ShadesBodyParts.ini", &s.sculptProfileSlot, 0, 9, 1, "Slot %d")));
+            legacy.push_back(markNew(makeAct("Save Sculpt Profile", "Saves every part edit and the Muscle / Fat offsets to the slot", ActionId::SculptSaveProfile, "Save")));
+            legacy.push_back(markNew(makeAct("Load Sculpt Profile", "Puts the slot's shape back on", ActionId::SculptLoadProfile, "Load")));
+            legacy.push_back(markNew(makeAct("Dump Body Part Map", "Writes every part, its game value, your edit and tags to ShadesScene.log", ActionId::SculptDumpMap, "Dump")));
+            legacy.push_back(markNew(makeAct("Rebuild Test (changes outfit)", "Puts on your default outfit so the game rebuilds the body, holding your sculpt values while it does. Tell Claude if the shape changed", ActionId::BodyRebuildTest, "Test")));
+            legacy.push_back(markNew(makeCyc("Body Refresh Method", "Write Only: just sets the values (safe). Engine Reset: also calls the game's body reset, max twice a second (old method)", &s.bodyRefreshMode, { "Write Only", "Engine Reset (old)" })));
+            // ---- Catalog morphs (only the ones this body has respond) ----
+            legacy.push_back(markNew(makeDynCyc("Named Morph (27, most missing on Lucia)", "Named catalog morphs; ShadesScene.log lists which ones this body really has", &s.v2MorphIdx, &features::wardrobe_morphs::g_morphLabels)));
+            legacy.push_back(markNew(makeSldF("Morph Intensity", "Target morph blend intensity (-1.00 to +1.50)", &s.v2MorphValue, -1.0f, 1.5f, 0.05f, "%.2f")));
+            legacy.push_back(markNew(makeAct("Apply Selected Body Morph", "Morph Intensity already applies live as you move it; this re-applies it and reports if this body lacks the morph", ActionId::V2MorphApplyCurrent, "Apply")));
+            legacy.push_back(markNew(makeAct("Preset: Athletic Build", "Applies lean athletic muscle & torso proportions", ActionId::V2MorphPresetAthletic, "Apply")));
+            legacy.push_back(markNew(makeAct("Preset: Heavy Bodybuilder", "Applies max muscle & broad heavyweight frame", ActionId::V2MorphPresetHulk, "Apply")));
+            legacy.push_back(markNew(makeAct("Preset: Curvy Build", "Applies sculpted athletic-curvy proportions", ActionId::V2MorphPresetCurvy, "Apply")));
+            legacy.push_back(markNew(makeAct("Reset All 27 Body Morphs", "Puts every named morph and the body scale back to the game default", ActionId::V2MorphResetAll, "Reset")));
+            legacy.push_back(markNew(makeSldF("Ped Metabolism Scale", "Direct character body scale multiplier (0.50x - 2.00x)", &s.v2PedScale, 0.50f, 2.00f, 0.05f, "%.2fx")));
+            legacy.push_back(markNew(makeAct("Apply Ped Scale Now", "Writes direct metabolism scale to CPed* immediately", ActionId::V2ApplyPedScale, "Apply")));
+            v.push_back(makeFld("Legacy Body Sculptor", "The earlier sculptor, untouched: body parts, tags, Auto-Identify, sculpt profiles, named morphs and ped scale", NOD_ICON_WRENCH, std::move(legacy)));
+        }
 
         v.push_back(markNew(makeSec("ANIMATIONS (113), EMOTES, WALKS & VOCALS")));
         v.push_back(markNew(makeDynCyc("Animation Category", "Filter all 113 catalog animations by category", &s.v2AnimCatIdx, &features::wardrobe_morphs::g_animCatLabels)));
@@ -1223,9 +1527,9 @@ void buildMenuTreeLocked() {
         v.push_back(makeCyc("Facial Expression (15 Moods)", "11 facial moods & 4 reactions (male/female auto-matched)", &s.facialExprIdx, facialLabels));
         v.push_back(makeAct("Apply Facial Expression", "Streams facial dict & invokes PED::PLAY_FACIAL_ANIM", ActionId::ApplyFacialExpression, "Apply"));
         v.push_back(makeAct("Clear Facial Expression", "PED::CLEAR_FACIAL_IDLE_ANIM_OVERRIDE", ActionId::ClearFacialExpression, "Clear"));
-        v.push_back(markNew(makeCyc("Movement / Locomotion Style", "Direct RAGE locomotion clipset override", &s.v2MoveStyleIdx, features::wardrobe_morphs::moveStyleLabels())));
+        v.push_back(markNew(makeDynCyc("Movement / Locomotion Style", "Every walk style in the game. '(other body)' styles are borrowed from a nearby character of the other build, so male styles work on Lucia and female ones on Jason", &s.v2MoveStyleIdx, &features::wardrobe_morphs::g_locoStyleLabels)));
         v.push_back(markNew(makeAct("Apply Movement Style", "Applies selected locomotion style directly on CPed*", ActionId::V2ApplyMoveStyle, "Apply")));
-        v.push_back(markNew(makeAct("Reset Movement Style", "Restores default protagonist locomotion clipset", ActionId::V2ResetMoveStyle, "Reset")));
+        v.push_back(markNew(makeAct("Reset Movement Style", "Restores the default walk and hands back any borrowed styles", ActionId::V2ResetMoveStyle, "Reset")));
         v.push_back(markNew(makeCyc("Animal Vocalization (13 Calls)", "Roar, bark, hiss, howl, chirp & wildlife vocal calls", &s.v2AnimalVocalIdx, features::wardrobe_morphs::animalVocalLabels())));
         v.push_back(markNew(makeAct("Play Animal Vocalization", "Plays selected animal vocalization on your ped", ActionId::V2PlayAnimalVocal, "Call")));
 
@@ -1295,6 +1599,16 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Clear Wanted Level", "Wipes all active wanted stars", ActionId::ClearWanted, "Clear"));
         v.push_back(makeAct("Instant Evade & Delete Incident", "DELETE_INCIDENT + CLEAR_WANTED_WITNESS_TRACKERS", ActionId::InstantEvadeLaw, "Evade"));
         v.push_back(makeAct("Clear Face, Outfit & Weapon Heat", "PLAYER::CLEAR_APPEARANCE_AND_WEAPON_HEAT", ActionId::ClearHeat, "Clean"));
+        {
+            std::vector<MenuItem> h;
+            h.push_back(makeInf("Heat", "The heat level of the police search, from the police records found", [](const HudSnapshot& hs) { return std::string(hs.heatStatus); }));
+            h.push_back(makeAct("Clear Heat", "Ends the police search: finds the game's police records of you and sets their heat to 0 (a few seconds; game build 1.0.2.1)", ActionId::HeatClearRecords, "Clear"));
+            h.push_back(makeAct("Clear Your Description", "Hides the clothing, appearance and vehicle icons the police have of you (they come back on with the next heat)", ActionId::HeatClearIdentification, "Clear"));
+            h.push_back(makeTog("Clothing Icon", "Off: the police record no longer has your shirt and trousers", &s.heatOutfitIcon));
+            h.push_back(makeTog("Appearance Icon", "Off: no hair, face, hat or glasses in the police record", &s.heatFaceIcon));
+            h.push_back(makeTog("Vehicle Icon", "Off: the police no longer know the vehicle they saw you in", &s.heatCarIcon));
+            v.push_back(markNewTree(makeFld("Heat Clear (Police Records)", "Clear the heat and the description the police have of you, right in the game's police records", NOD_ICON_STAR, std::move(h))));
+        }
         v.push_back(makeAct("Cancel Police Scanner Audio", "AUDIO::CANCEL_ALL_POLICE_REPORTS", ActionId::CancelPoliceScanner, "Mute"));
         v.push_back(makeTog("Friendly Gangs (Calm Nearby Gangs)", "Sets friendly relationship with all 15 Leonida gang groups", &s.friendlyGangs));
         v.push_back(makeCyc("Player Faction Disguise", "PED::SET_PED_RELATIONSHIP_GROUP_HASH (17 Leonida factions)", &s.factionDisguiseIdx, factionLabels));
@@ -1369,6 +1683,39 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeAct("Swap to Selected Animal", "Streams the chosen animal model & morphs you into it", ActionId::CharSwapApplyLiveAnimal, "Swap")));
         v.push_back(markNew(makeAct("Possess Nearest NPC", "Morphs you into the model of the closest living NPC within 35m", ActionId::CharSwapPossessNearest, "Possess")));
         v.push_back(markNew(makeAct("Clone Yourself", "Spawns a copy of your current character model beside you", ActionId::CharSwapCloneSelf, "Clone")));
+        {
+            std::vector<MenuItem> f;
+            f.push_back(makeTog("Fight Like Your Character", "When you swap into another ped, your punches, kicks and grapples (brawling style), stamina and strength, player health, side and weapons go with you, and flags that block melee are cleared", &s.fightAsCharacter));
+            f.push_back(makeTog("Copy Every Flag (EXP)", "Also copies every config flag that differs from the ped you were (some are the game's own state for that ped)", &s.fightCopyFlags));
+            f.push_back(makeInf("Last Swap", "What was carried over at the last swap", [](const HudSnapshot& h) { return std::string(h.fightStatus); }));
+            f.push_back(makeAct("Check Your Fighting", "Shows your side, brawling style, melee stamina, max health and whether melee is blocked (also in ShadesScene.log FIGHTAS)", ActionId::FightCheck, "Check"));
+            v.push_back(markNewTree(makeFld("Fight As Another Model", "Fight like Jason or Lucia in any ped you swap into", NOD_ICON_BOLT, std::move(f))));
+        }
+        {
+            std::vector<MenuItem> l;
+            l.push_back(makeInf("Now", "What you're wearing", [](const HudSnapshot& h) { return std::string(h.wearLookStatus); }));
+            l.push_back(makeDynCyc("Category", "Kinds of characters (from ShadesData\\peds.txt)", &s.wearLookCat, &features::wear_look::g_catLabels));
+            l.push_back(makeDynCyc("Character Model", "Whose look to wear (press A / Enter to search)", &s.wearLookModel, &features::wear_look::g_modelLabels));
+            l.push_back(makeSldI("Look Number", "Which of the model's own looks (0 first; the log says how many it has)", &s.wearLookIndex, 0, 40, 1, "%d"));
+            l.push_back(makeAct("Wear Their Look", "You stay Jason or Lucia (missions, phone, money, voice and fighting stay yours) and wear that character's head, hair, body and clothes. A woman's look fits Lucia best, a man's Jason", ActionId::WearLookWear, "Wear"));
+            l.push_back(makeAct("Wear Nearest Person's Look", "The look of the closest person (30 m); press again for the next look of theirs that's loaded nearby", ActionId::WearLookNearest, "Wear"));
+            l.push_back(makeAct("Wear Aimed Person's Look", "Hold aim on someone, then press", ActionId::WearLookAimed, "Wear"));
+            l.push_back(makeTog("Keep It On", "When the game dresses you again (a cutscene, a safe house, a respawn) the look goes back on (at most 5 times a minute)", &s.wearLookKeep));
+            l.push_back(makeAct("Back To My Own Look", "Puts back what you wore before your first look this session, piece by piece", ActionId::WearLookRestore, "Restore"));
+            l.push_back(makeAct("Save For This Character", "This look goes back on after a load (ShadesWearLook.ini)", ActionId::WearLookSave, "Save"));
+            l.push_back(makeAct("Forget Saved Look", "This character's saved look won't go back on", ActionId::WearLookForget, "Forget"));
+            v.push_back(markNewTree(makeFld("Wear Their Look", "Look like any character while staying Jason or Lucia", NOD_ICON_STAR, std::move(l))));
+        }
+        {
+            std::vector<MenuItem> a;
+            a.push_back(makeTog("Animal Controls", "As an animal: R / pad B attacks the ped in front of you (a pounce and a bite), Space / pad A jumps (birds take off and land), E / pad X calls (bark, growl, hiss). In the air: W forward, Space / Ctrl climb and dive, Shift faster. Not while the menu is open", &s.animalControls));
+            a.push_back(makeInf("You Are", "The animal you're playing as", [](const HudSnapshot& h) { return std::string(h.animalStatus); }));
+            a.push_back(makeAct("Attack", "Lunge at the ped in front of you and bite, claw or ram it", ActionId::AnimalAttack, "Attack"));
+            a.push_back(makeAct("Jump", "Jump, or hop for an animal with no jump of its own (a bird takes off)", ActionId::AnimalJump, "Jump"));
+            a.push_back(makeAct("Call", "Bark, growl, hiss or cry at the nearest ped", ActionId::AnimalCall, "Call"));
+            a.push_back(makeAct("Take Off / Land", "Birds: into the air, or back down", ActionId::AnimalTakeOff, "Fly"));
+            v.push_back(markNewTree(makeFld("Animal Controls", "Attack, jump, call and fly when you're an animal", NOD_ICON_HEART, std::move(a))));
+        }
         v.push_back(markNew(makeTog("Auto-Scan Voicelines on Swap", "Automatically scans which voicelines work right after every swap", &s.charSwapAutoScanVoices)));
         v.push_back(markNew(makeAct("Scan Player Voicelines", "Paced crash-safe scan of all ambient speech lines on your current character", ActionId::CharSwapScanPlayerVoices, "Scan")));
         v.push_back(markNew(makeInf("Voice Scan Status", "Live progress / result of the player voice scanner", [](const HudSnapshot& h) {
@@ -1412,7 +1759,15 @@ void buildMenuTreeLocked() {
             }
             return std::string(where);
         })));
-        v.push_back(makeAct("Teleport to Map Waypoint", "Ground-snapped warp to MAP::GET_WAYPOINT_COORDS", ActionId::TpWaypoint, "Warp"));
+        v.push_back(makeAct("Teleport to Map Waypoint", "Lands you on the ground at the waypoint: you're held over the spot until its ground has loaded (no more landing under hills), on the water surface over water, and put back on top if you sink through", ActionId::TpWaypoint, "Warp"));
+        {
+            std::vector<MenuItem> loc;
+            loc.push_back(makeDynCyc("Region", "Which part of Leonida to list", &s.locationCat, &features::tp_landing::g_regionLabels));
+            loc.push_back(makeDynCyc("Place", "Places of that region, by district (press A / Enter to search)", &s.locationIdx, &features::tp_landing::g_placeLabels));
+            loc.push_back(makeInf("About", "District, region, category and notes of the place", [](const HudSnapshot& h) { return std::string(h.locationInfo); }));
+            loc.push_back(makeAct("Teleport There", "Lands you at the place (on the ground, held until it has loaded)", ActionId::LocationTeleport, "Go"));
+            v.push_back(markNewTree(makeFld("Locations (1,414 Places)", "Every landmark, business, beach and district of Leonida", NOD_ICON_STAR, std::move(loc))));
+        }
         v.push_back(makeSldF("Forward Distance", "Meters jumped by Teleport Forward", &s.tpForwardDist, 2.0f, 100.0f, 2.0f, "%.0f m"));
         v.push_back(makeAct("Teleport Forward", "Jumps ahead along gameplay camera forward vector", ActionId::TpForward, "Warp"));
         v.push_back(makeAct("Teleport Up (+50 m)", "Lifts player or vehicle +50m vertically", ActionId::TpUp50m, "Lift"));
@@ -1490,100 +1845,127 @@ void buildMenuTreeLocked() {
     {
         MenuTab tab{ "Weapons", "Weapons", nullptr, NOD_ICON_GUN, {} };
         auto& v = tab.items;
-        v.push_back(markNew(makeSec("DIRECT ARMORY (142 WEAPONS) & INVENTORY ITEMS")));
-        v.push_back(markNew(makeDynCyc("Catalog Weapon (142 — Searchable!)", "All 142 GTA VI weapons granted via Direct CWeaponInventory TX — press Enter / A to search", &s.v2WepCatalogIdx, &features::inventory_armory::g_wepCatalogLabels)));
-        v.push_back(markNew(makeAct("Grant & Equip Weapon (Direct Batch TX)", "Grants weapon & ammo directly into Jason/Lucia inventory & equips immediately", ActionId::V2GiveCatalogWeapon, "Grant")));
-        v.push_back(markNew(makeAct("Grant ALL 142 Weapons (Direct Batch TX)", "Grants every catalog weapon directly into your inventory with reserve ammo", ActionId::V2GiveAllCatalogWeapons, "Grant All")));
-        v.push_back(markNew(makeAct("Remove All Weapons", "Clears all weapons from player ped cleanly", ActionId::V2RemoveAllWeapons, "Clear")));
+        v.push_back(markNew(makeSec("GIVE WEAPONS")));
+        v.push_back(markNew(makeInf("Status", "What you're holding and how many of the game's weapons you own", [](const HudSnapshot& h) {
+            return std::string(h.gwStatus);
+        })));
+        v.push_back(markNew(makeDynCyc("Weapon Type", "Show all weapons or one kind (pistols, rifles, melee...)", &s.gwCategoryIdx, &features::give_weapons::g_categoryLabels)));
+        v.push_back(markNew(makeDynCyc("Weapon (Searchable)", "Pick a weapon - press Enter / A to search by name", &s.gwWeaponIdx, &features::give_weapons::g_weaponLabels)));
+        v.push_back(markNew(makeSldI("Ammo With Each Gun", "How much ammo comes with each gun you get (grenades and launchers get at most 25)", &s.gwAmmo, 0, 990, 30, "%d")));
+        v.push_back(markNew(makeTog("Put It In Your Hands", "After giving a gun, switch to it right away", &s.gwEquipOnGive)));
+        v.push_back(markNew(makeTog("Ignore Carry Limit", "Raises the game's own carry limits (how many pistols, long guns... you may hold) while on, so a full slot doesn't block the gun. Off puts the limits back", &s.gwIgnoreCarryLimit)));
+        v.push_back(markNew(makeAct("Give Selected Weapon", "Adds the selected weapon to your inventory with ammo, the same way the game's own scripts do", ActionId::GiveWeaponSelected, "Give")));
+        v.push_back(markNew(makeAct("Give Whole Category", "Gives every weapon of the selected type (all weapons when the type is All)", ActionId::GiveWeaponCategory, "Give Type")));
+        v.push_back(markNew(makeAct("Give All Weapons", "Gives every weapon in the game and says how many the game accepted", ActionId::GiveWeaponAll, "Give All")));
+        v.push_back(markNew(makeAct("Max Ammo (All Types)", "Fills every ammo type, grenades and throwables", ActionId::GiveWeaponMaxAmmo, "Fill")));
+        v.push_back(markNew(makeAct("Drop Selected as Pickup", "Puts the selected weapon on the ground in front of you as a real pickup", ActionId::GiveWeaponDropPickup, "Drop")));
+        v.push_back(markNew(makeAct("Remove Weapon in Hand", "Takes the weapon you're holding out of your inventory", ActionId::GiveWeaponRemoveHeld, "Remove")));
+        v.push_back(markNew(makeAct("Remove All Weapons", "Takes every weapon out of your inventory (your hands stay)", ActionId::GiveWeaponRemoveAll, "Clear")));
+        v.push_back(markNew(makeTog("Any Attachment on Any Gun", "Lists every attachment in the game instead of only the ones made for the gun in your hands. The game's attach code has no compatibility check, so any part goes on; parts made for other guns may float or not show", &s.v2WepCompAnyGun)));
+        v.push_back(markNew(makeDynCyc("Held Weapon Attachment (1,353 Auto-Matched)", "Attachments for the gun in your hands (or every attachment with Any Attachment on Any Gun)", &s.v2WepCompIdx, &features::inventory_armory::g_wepCompLabels)));
+        v.push_back(markNew(makeAct("Attach Component to Held Weapon", "Puts the selected attachment on the gun in your hands, the same way the game's own attach code does", ActionId::V2AddWeaponComp, "Attach")));
+        v.push_back(markNew(makeAct("Remove Component from Held Weapon", "Takes the selected attachment off the gun in your hands (not yet confirmed in game)", ActionId::V2RemoveWeaponComp, "Remove")));
         v.push_back(markNew(makeAct("Clean Weapon Wear (0% Soot/Dirt/Rust)", "Directly zeroes soot, dirt & degradation on held weapon", ActionId::V2CleanWeaponWear, "Clean")));
         v.push_back(markNew(makeTog("Never Degrade Weapons (Auto-Clean)", "Continuously keeps held weapon factory-clean (0% wear & soot)", &s.v2WeaponNeverDegrade)));
-        v.push_back(markNew(makeDynCyc("Held Weapon Attachment (1,353 Auto-Matched)", "Auto-filters compatible GTA VI barrels, suppressors, optics, mags, stocks & grips for your held gun", &s.v2WepCompIdx, &features::inventory_armory::g_wepCompLabels)));
-        v.push_back(markNew(makeAct("Attach Component to Held Weapon", "Installs selected GTA VI component directly onto held weapon", ActionId::V2AddWeaponComp, "Attach")));
-        v.push_back(markNew(makeAct("Remove Component from Held Weapon", "Detaches selected component from held weapon", ActionId::V2RemoveWeaponComp, "Remove")));
+
+        v.push_back(markNew(makeSec("INVENTORY ITEMS & CONSUMABLES")));
         v.push_back(markNew(makeDynCyc("Consumable Category (15 Groups)", "Filter all 241 food, drinks, meds, tools, armor & loot items", &s.v2InvCatIdx, &features::inventory_armory::g_invCatLabels)));
         v.push_back(markNew(makeDynCyc("Inventory Item (241 — Searchable!)", "Press Enter / A to search all 241 GTA VI inventory items", &s.v2InvItemIdx, &features::inventory_armory::g_invItemLabels)));
         v.push_back(markNew(makeSldI("Grant Quantity", "Stack count granted by Batch Transaction (1 - 99)", &s.v2InvQty, 1, 99, 1, "x%d")));
         v.push_back(markNew(makeAct("Grant Inventory Item (Batch TX)", "Adds selected item directly into protagonist inventory", ActionId::V2GrantInventoryItem, "Grant")));
-        v.push_back(markNew(makeAct("Grant ALL Items in Category", "Grants every item in the selected category via Batch Transaction", ActionId::V2GrantCategoryItems, "Grant Cat")));
+        v.push_back(markNew(makeAct("Grant ALL Items in Category", "Sends every item in the selected category to your inventory", ActionId::V2GrantCategoryItems, "Grant Cat")));
+        v.push_back(markNew(makeAct("Drop as Pickup", "Puts the selected item on the ground in front of you as its own prop - walk over it to pick it up", ActionId::ItemDropAsPickup, "Drop")));
+        v.push_back(markNew(makeAct("Clear Dropped Items", "Removes the items you dropped that nobody picked up", ActionId::ItemClearPickups, "Clear")));
 
+        // Weapon Tuning (2026-12-11): one place for how guns behave. Loadouts & Ammo was removed (its kits never
+        // worked and Give Weapons replaced them); its useful options, Special Guns and Aim & Gun Handling now live
+        // here as subfolders. Labels are unchanged so bookmarks and keybinds keep working.
         v.push_back(markNew(makeSec("LIVE WEAPON BALLISTICS STUDIO (META TUNER)")));
-        v.push_back(markNew(makeInf("Live CWeapon Probe", "Direct held weapon pointer & active ballistics telemetry", [](const HudSnapshot& h) {
-            return std::string(h.metaWepReadout);
+        v.push_back(markNew(makeFld("Ballistics", "Damage, fire rate, knockback, spread, recoil and impact effects", NOD_ICON_GUN, {
+            markNew(makeInf("Live CWeapon Probe", "What you're holding and the tuning in use", [](const HudSnapshot& h) {
+                return std::string(h.metaWepReadout);
+            })),
+            markNew(makeTog("Enable Live Ballistics Studio", "Turns on the damage, fire rate, knockback, spread, recoil and impact settings below", &s.metaWepLiveEnabled)),
+            markNew(makeSldF("Live Damage Scale", "Scales the health people actually lose from YOUR hits, with any weapon (1 = normal)", &s.metaWepDamageMult, 0.1f, 20.0f, 0.5f, "%.1fx")),
+            markNew(makeSldF("Live Fire Rate Scale", "Adds extra real bullets between your own shots while you keep firing (1 = normal)", &s.metaWepFireRateMult, 1.0f, 8.0f, 0.5f, "%.1fx")),
+            markNew(makeSldF("Live Accuracy Spread Floor", "0.0 = laser pinpoint, 1.0 = stock", &s.metaWepSpreadFloor, 0.0f, 2.0f, 0.1f, "%.1fx")),
+            markNew(makeTog("Zero Recoil Camera Lock", "Cancels the recoil camera shake", &s.metaWepNoRecoil)),
+            markNew(makeSldF("Hit Knockback Impulse", "People and cars you actually hit get thrown along your shot (0 = off)", &s.metaWepKnockback, 0.0f, 60.0f, 2.0f, "%.0f m/s")),
+            markNew(makeCyc("Projectile Impact Override", "Each shot also sets off an explosion, fire, railgun blast, water jet, flare or shockwave where it lands", &s.metaWepProjModeIdx, features::meta_tuning::wepProjModeLabels())),
+            markNew(makeAct("Apply Ballistics Now", "Applies current ballistics tuning immediately", ActionId::MetaWeaponApply, "Apply")),
+            markNew(makeAct("Reset Ballistics to Stock", "Puts every ballistics setting back to normal", ActionId::MetaWeaponResetStock, "Stock")),
+            markNew(makeAct("Preset: Laser Beam (Zero Recoil)", "2.5x dmg, zero spread & zero recoil", ActionId::MetaWeaponPresetLaser, "Laser")),
+            markNew(makeAct("Preset: Explosive Minigun", "6x fire rate + explosive rounds + knockback", ActionId::MetaWeaponPresetMinigun, "Minigun")),
+            markNew(makeAct("Preset: Railgun Sniper", "15x dmg + heavy railgun blast + 40 m/s push", ActionId::MetaWeaponPresetRailgun, "Railgun")),
+            markNew(makeAct("Preset: Kinetic Knockback Cannon", "Non-lethal 55 m/s shockwave launcher", ActionId::MetaWeaponPresetKnockback, "Cannon")),
+            markNew(makeSldI("Weapon JSON Preset Slot (1-10)", "Save/load slot in scripts\\ShadesPresets\\weapon_N.json", &s.metaWepPresetSlot, 1, 10, 1, "Slot %d")),
+            markNew(makeAct("Save Weapon Tuning JSON", "Writes current ballistics config to JSON preset", ActionId::MetaWeaponSaveJson, "Save JSON")),
+            markNew(makeAct("Load Weapon Tuning JSON", "Loads saved weapon tuning preset from JSON", ActionId::MetaWeaponLoadJson, "Load JSON"))
         })));
-        v.push_back(markNew(makeTog("Enable Live Ballistics Studio", "Activates live damage, fire rate, knockback, recoil & projectile tuning", &s.metaWepLiveEnabled)));
-        v.push_back(markNew(makeSldF("Live Damage Scale", "Weapon damage multiplier (0.1x - 20.0x)", &s.metaWepDamageMult, 0.1f, 20.0f, 0.5f, "%.1fx")));
-        v.push_back(markNew(makeSldF("Live Fire Rate Scale", "Projectile cadence multiplier (1.0x - 8.0x)", &s.metaWepFireRateMult, 1.0f, 8.0f, 0.5f, "%.1fx")));
-        v.push_back(markNew(makeSldF("Live Accuracy Spread Floor", "0.0 = laser pinpoint, 1.0 = stock", &s.metaWepSpreadFloor, 0.0f, 2.0f, 0.1f, "%.1fx")));
-        v.push_back(markNew(makeTog("Zero Recoil Camera Lock", "Cancels gameplay recoil camera shake continuously", &s.metaWepNoRecoil)));
-        v.push_back(markNew(makeSldF("Hit Knockback Impulse", "Launches aimed targets on shot (0 - 60 m/s)", &s.metaWepKnockback, 0.0f, 60.0f, 2.0f, "%.0f m/s")));
-        v.push_back(markNew(makeCyc("Projectile Impact Override", "Override rounds with explosive, fire, railgun, water jet, flare or shockwave", &s.metaWepProjModeIdx, features::meta_tuning::wepProjModeLabels())));
-        v.push_back(markNew(makeAct("Apply Ballistics Now", "Applies current ballistics tuning immediately", ActionId::MetaWeaponApply, "Apply")));
-        v.push_back(markNew(makeAct("Reset Ballistics to Stock", "Restores exact vanilla weapon ballistics", ActionId::MetaWeaponResetStock, "Stock")));
-        v.push_back(markNew(makeAct("Preset: Laser Beam (Zero Recoil)", "2.5x dmg, zero spread & zero recoil", ActionId::MetaWeaponPresetLaser, "Laser")));
-        v.push_back(markNew(makeAct("Preset: Explosive Minigun", "6x fire rate + explosive rounds + knockback", ActionId::MetaWeaponPresetMinigun, "Minigun")));
-        v.push_back(markNew(makeAct("Preset: Railgun Sniper", "15x dmg + heavy railgun blast + 40 m/s push", ActionId::MetaWeaponPresetRailgun, "Railgun")));
-        v.push_back(markNew(makeAct("Preset: Kinetic Knockback Cannon", "Non-lethal 55 m/s shockwave launcher", ActionId::MetaWeaponPresetKnockback, "Cannon")));
-        v.push_back(markNew(makeSldI("Weapon JSON Preset Slot (1-10)", "Save/load slot in scripts\\ShadesPresets\\weapon_N.json", &s.metaWepPresetSlot, 1, 10, 1, "Slot %d")));
-        v.push_back(markNew(makeAct("Save Weapon Tuning JSON", "Writes current ballistics config to JSON preset", ActionId::MetaWeaponSaveJson, "Save JSON")));
-        v.push_back(markNew(makeAct("Load Weapon Tuning JSON", "Loads saved weapon tuning preset from JSON", ActionId::MetaWeaponLoadJson, "Load JSON")));
-
-        v.push_back(makeSec("LOADOUTS, AMMO & EXPLOSIONS"));
-        v.push_back(makeCyc("Tactical Loadout Kit (21 Kits)", "All 21 verified weapon collections via GIVE_WEAPON_COLLECTION_TO_PED", &s.loadoutKitIdx, loadoutLabels));
-        v.push_back(makeAct("Equip Selected Loadout", "Gives all weapons in chosen tactical loadout kit", ActionId::EquipSelectedLoadout, "Give"));
-        v.push_back(makeTog("No Reload (Bottomless Clip)", "Direct CWeaponInventory infinite clip + native sync", &s.noReload));
-        v.push_back(makeTog("Infinite All Ammo & Throwables", "Direct CWeaponInventory infinite reserve ammo + native sync", &s.infAllAmmo));
-        v.push_back(makeSldF("Pinpoint Accuracy Floor", "PLAYER::_SET_PLAYER_LOCAL_ACCURACY_FLOOR_MODIFIER", &s.accuracyFloor, 0.0f, 2.0f, 0.1f, "%.1fx"));
-        v.push_back(makeTog("One-Tap Headshots (10x)", "10x headshot multiplier on nearby hostile peds", &s.oneTapHeadshots));
-        v.push_back(makeTog("Auto-Headshot Lock-On Offset", "ENTITY::_SET_ENTITY_LOCKON_POINT_OFFSET upward", &s.headshotLockOffset));
-        v.push_back(makeTog("Target Lock Through Cover", "ENTITY::SET_ENTITY_CAN_BE_TARGETED_WITHOUT_LOS", &s.targetLockThruCover));
-        v.push_back(makeTog("Weapon Flashlight Always On", "WEAPON::SET_CUTSCENES_WEAPON_FLASHLIGHT_ON_THIS_FRAME", &s.flashlightAlwaysOn));
-        v.push_back(makeTog("Enemy Guns Fire Blanks Aura", "WEAPON::SET_PED_CHANCE_OF_FIRING_BLANKS(1.0f)", &s.enemyBlanksAura));
-        v.push_back(makeTog("Active Trophy System (Anti-Rocket)", "WEAPON::REMOVE_ALL_PROJECTILES_OF_TYPE", &s.trophySystem));
-        v.push_back(makeTog("Return-to-Sender Projectile Shield", "Detonates & deflects incoming rockets/grenades back at attackers", &s.returnToSenderShield));
-        v.push_back(makeTog("Hide Held Weapon", "WEAPON::SET_PED_CURRENT_WEAPON_VISIBLE(false)", &s.hideHeldWeapon));
-        v.push_back(makeAct("Refill Active Weapon & Clip", "Instant direct clip refill + full reserve ammo on held weapon", ActionId::RefillActiveAmmo, "Fill"));
-        v.push_back(makeAct("Refill All 33 Ammo & Throwables", "WEAPON::SET_PED_AMMO_BY_TYPE across all 33 verified ammo hashes", ActionId::RefillAll33Ammo, "Max"));
-        v.push_back(makeAct("Empty Nearby Enemies Ammo", "WEAPON::REMOVE_ALL_PED_AMMO on nearby NPCs", ActionId::EmptyNearbyEnemyAmmo, "Strip"));
-        v.push_back(makeAct("Drop Held Weapon", "WEAPON::MAKE_PED_DROP_WEAPON", ActionId::DropHeldWeapon, "Drop"));
-        v.push_back(makeCyc("Special Gun Explosion Style (28)", "Explosion style used by Custom Explosion Special Gun & Trigger Ahead", &s.explosionTypeIdx, explosionLabels));
-        v.push_back(makeAct("Trigger Explosion Ahead", "Raycasts from camera and invokes WORLD::ADD_EXPLOSION", ActionId::TriggerExplosionAhead, "Fire"));
-        v.push_back(markNew(makeDynCyc("Explosion Tag Lab (68 GTA VI Tags)", "All 68 GTA VI explosion definitions with radius & force metadata", &s.metaExpTagIdx, &features::meta_tuning::g_explosionLabels)));
-        v.push_back(markNew(makeSldF("Explosion Damage Scale", "Blast scale multiplier (0.2x - 5.0x)", &s.metaExpRadiusScale, 0.2f, 5.0f, 0.2f, "%.1fx")));
-        v.push_back(markNew(makeSldF("Explosion Camera Shake", "Blast camera shake intensity (0.0 - 3.0)", &s.metaExpCamShake, 0.0f, 3.0f, 0.1f, "%.1f")));
-        v.push_back(markNew(makeAct("Fire Selected Explosion Tag Ahead", "Detonates chosen GTA VI explosion tag 22m ahead of camera", ActionId::MetaExplodeAheadTag, "Detonate")));
-
-        v.push_back(makeSec("SPECIAL GUNS & TELEKINESIS"));
-        v.push_back(makeCyc("Active Special Gun Mode (21)", "All 21 NodMenu impact guns triggered when shooting", &s.specialGunIdx, kSpecialGunNames));
-        v.push_back(makeCyc("Custom-VFX Blast Style (6)", "VFX style for Custom-VFX Blast Gun via ADD_EXPLOSION_WITH_USER_VFX", &s.customVfxBlastIdx, customVfxLabels));
-        v.push_back(makeTog("Gravity Gun (Aim Lift / Fire Hurl)", "Free-aim levitates entity; shooting launches it forward", &s.gravityGun));
-        v.push_back(markNew(makeTog("Black Hole Gun (Hold Aim / Fire)", "Shooting opens a singularity that sucks nearby peds, cars & props into the impact point", &s.blackHoleGun)));
-        v.push_back(markNew(makeTog("Shoot Vehicles Gun", "Every shot launches a random vehicle out of your barrel", &s.shootVehiclesGun)));
-        v.push_back(makeTog("ADS Bullet-Time (0.3x Slow-Mo)", "WORLD::SET_TIME_SCALE(0.3f) while free-aiming", &s.adsBulletTime));
-        v.push_back(makeSldF("Bullet Impact VFX Scale", "GRAPHICS::SET_PARTICLE_FX_BULLET_IMPACT_SCALE", &s.bulletImpactVfxScale, 0.0f, 3.0f, 0.2f, "%.1fx"));
-        v.push_back(makeTog("Enemies Always Drop Weapons", "WEAPON::SET_PED_DROPS_WEAPONS_WHEN_DEAD", &s.enemiesDropWeapons));
-        v.push_back(makeTog("Auto-Extinguish Fire Sanctuary", "WORLD::STOP_FIRE_IN_RANGE(10m) every tick", &s.autoExtinguishFire));
-        v.push_back(makeAct("Mass Disarm Nearby Hostiles", "WEAPON::MAKE_PED_DROP_WEAPON on nearby peds", ActionId::MassDisarmHostiles, "Disarm"));
-
-        v.push_back(makeSec("AIM ASSIST & CROSSHAIR"));
-        v.push_back(makeTog("Pure-Native Aim Assist (ADS)", "CAMERA::REQUEST_CAM_AIM toward best target in FOV cone", &s.aimAssistAds));
-        v.push_back(makeCyc("Aim Target Zone", "Head or Chest world offset", &s.aimTargetZoneIdx, {"Head","Chest"}));
-        v.push_back(makeCyc("Aim Target Priority", "Target ranking metric", &s.aimPriorityIdx, {"Crosshair","Nearest","Lowest HP"}));
-        v.push_back(makeTog("Ignore Allies & Bodyguards", "Skips friendly/group peds", &s.aimIgnoreAllies));
-        v.push_back(makeTog("Line-of-Sight Check", "Verifies target visibility via SHAPETEST before engaging aim assist", &s.aimLosCheck));
-        v.push_back(makeCyc("Game Targeting Mode", "PLAYER::SET_PLAYER_TARGETING_MODE", &s.gameTargetingModeIdx, {"Assisted (Full)","Assisted (Partial)","Free Aim (Assisted)","Free Aim"}));
-        v.push_back(makeSldF("Aim FOV", "Angular cone around screen center", &s.aimFovDeg, 2.0f, 45.0f, 1.0f, "%.0f deg"));
-        v.push_back(makeSldF("Aim Smoothness", "Blend rate passed to REQUEST_CAM_AIM", &s.aimSmoothness, 0.05f, 1.0f, 0.05f, "%.2f"));
-        v.push_back(makeSldF("Aim Max Distance", "Max target lock distance in meters", &s.aimMaxDist, 20.0f, 300.0f, 10.0f, "%.0f m"));
-        v.push_back(makeTog("Show Aim FOV Circle", "Draws DX12 FOV cone ring on screen center", &s.showAimFovCircle));
-        v.push_back(makeTog("Show Center Crosshair", "Draws clean tactical crosshair on screen center", &s.showCenterCrosshair));
-        v.push_back(markNew(makeTog("Keep Gun Raised Near Walls", "Stops your character lowering the weapon when standing close to walls or objects", &s.rxNoWeaponBlock)));
-        v.push_back(markNew(makeTog("Shoot Underwater", "Lets you use your weapons while swimming underwater", &s.rxUnderwaterGuns)));
+        v.push_back(markNew(makeFld("Ammo & Reload", "Bottomless clip, infinite ammo, refills, flashlight", NOD_ICON_GUN, {
+            makeTog("No Reload (Bottomless Clip)", "Your clip never empties", &s.noReload),
+            makeTog("Infinite All Ammo & Throwables", "Your reserve ammo and throwables never run out", &s.infAllAmmo),
+            makeAct("Refill Active Weapon & Clip", "Fills the clip and the reserve of the gun in your hands", ActionId::RefillActiveAmmo, "Fill"),
+            makeAct("Refill All 33 Ammo & Throwables", "Fills every ammo type and throwable", ActionId::RefillAll33Ammo, "Max"),
+            makeTog("Weapon Flashlight Always On", "Keeps the flashlight of your gun on", &s.flashlightAlwaysOn),
+            makeTog("Hide Held Weapon", "Your weapon becomes invisible in your hands", &s.hideHeldWeapon),
+            makeAct("Drop Held Weapon", "Throws the weapon in your hands on the ground", ActionId::DropHeldWeapon, "Drop")
+        })));
+        v.push_back(makeFld("Special Guns", "Impact guns, gravity gun, black hole, shoot cars, bullet time", NOD_ICON_BOLT, {
+            makeCyc("Active Special Gun Mode (21)", "What happens where your shots land (29 modes)", &s.specialGunIdx, kSpecialGunNames),
+            makeCyc("Custom-VFX Blast Style (6)", "Effect used by the Custom-VFX Blast Gun", &s.customVfxBlastIdx, customVfxLabels),
+            makeCyc("Special Gun Explosion Style (28)", "Explosion used by the Custom Explosion Gun and Trigger Explosion Ahead", &s.explosionTypeIdx, explosionLabels),
+            makeTog("Gravity Gun (Aim Lift / Fire Hurl)", "Aim to lift a person, car or prop; shoot to hurl it", &s.gravityGun),
+            markNew(makeTog("Black Hole Gun (Hold Aim / Fire)", "Shooting opens a singularity that sucks nearby peds, cars & props into the impact point", &s.blackHoleGun)),
+            markNew(makeTog("Shoot Vehicles Gun", "Every shot launches a random vehicle out of your barrel", &s.shootVehiclesGun)),
+            makeTog("ADS Bullet-Time (0.3x Slow-Mo)", "Slow motion while you aim", &s.adsBulletTime),
+            makeSldF("Bullet Impact VFX Scale", "Size of bullet impact sparks and dust", &s.bulletImpactVfxScale, 0.0f, 3.0f, 0.2f, "%.1fx"),
+            makeAct("Trigger Explosion Ahead", "Sets off the chosen explosion where you look", ActionId::TriggerExplosionAhead, "Fire"),
+            markNew(makeDynCyc("Explosion Tag Lab (68 GTA VI Tags)", "All 68 GTA VI explosion definitions with radius & force metadata", &s.metaExpTagIdx, &features::meta_tuning::g_explosionLabels)),
+            markNew(makeSldF("Explosion Damage Scale", "Blast scale multiplier (0.2x - 5.0x)", &s.metaExpRadiusScale, 0.2f, 5.0f, 0.2f, "%.1fx")),
+            markNew(makeSldF("Explosion Camera Shake", "Blast camera shake intensity (0.0 - 3.0)", &s.metaExpCamShake, 0.0f, 3.0f, 0.1f, "%.1f")),
+            markNew(makeAct("Fire Selected Explosion Tag Ahead", "Detonates chosen GTA VI explosion tag 22m ahead of camera", ActionId::MetaExplodeAheadTag, "Detonate"))
+        }));
+        v.push_back(makeFld("Aim & Gun Handling", "Aim assist, crosshair, accuracy, headshots, gun stance", NOD_ICON_WAYPOINT, {
+            makeTog("Pure-Native Aim Assist (ADS)", "Pulls your aim onto the best target while you aim down sights", &s.aimAssistAds),
+            makeCyc("Aim Target Zone", "Head or chest", &s.aimTargetZoneIdx, {"Head","Chest"}),
+            makeCyc("Aim Target Priority", "Which target aim assist picks first", &s.aimPriorityIdx, {"Crosshair","Nearest","Lowest HP"}),
+            makeTog("Ignore Allies & Bodyguards", "Aim assist skips your crew", &s.aimIgnoreAllies),
+            makeTog("Line-of-Sight Check", "Aim assist only locks targets you can actually see", &s.aimLosCheck),
+            makeSldF("Aim FOV", "How far from the crosshair aim assist looks for targets", &s.aimFovDeg, 2.0f, 45.0f, 1.0f, "%.0f deg"),
+            makeSldF("Aim Smoothness", "How fast aim assist moves your aim", &s.aimSmoothness, 0.05f, 1.0f, 0.05f, "%.2f"),
+            makeSldF("Aim Max Distance", "Furthest target aim assist will lock", &s.aimMaxDist, 20.0f, 300.0f, 10.0f, "%.0f m"),
+            makeCyc("Game Targeting Mode", "The game's own targeting setting", &s.gameTargetingModeIdx, {"Assisted (Full)","Assisted (Partial)","Free Aim (Assisted)","Free Aim"}),
+            makeTog("Show Aim FOV Circle", "Draws the aim assist circle on screen", &s.showAimFovCircle),
+            makeTog("Show Center Crosshair", "Draws a clean crosshair in the middle of the screen", &s.showCenterCrosshair),
+            makeSldF("Pinpoint Accuracy Floor", "Lower = tighter spread for you (1 = normal)", &s.accuracyFloor, 0.0f, 2.0f, 0.1f, "%.1fx"),
+            makeTog("One-Tap Headshots (10x)", "Headshots on nearby enemies do 10x damage", &s.oneTapHeadshots),
+            makeTog("Auto-Headshot Lock-On Offset", "Lock-on aims at the head instead of the chest", &s.headshotLockOffset),
+            makeTog("Target Lock Through Cover", "You can lock on to people behind cover", &s.targetLockThruCover),
+            markNew(makeTog("Keep Gun Raised Near Walls", "Stops your character lowering the weapon when standing close to walls or objects", &s.rxNoWeaponBlock)),
+            markNew(makeTog("Shoot Underwater", "Lets you use your weapons while swimming underwater", &s.rxUnderwaterGuns))
+        }));
+        v.push_back(makeFld("Defense & Enemy Weapons", "Enemy blanks, anti-rocket, disarm, enemies drop guns", NOD_ICON_HEART, {
+            makeTog("Enemy Guns Fire Blanks Aura", "Nearby enemies' bullets do nothing", &s.enemyBlanksAura),
+            makeTog("Active Trophy System (Anti-Rocket)", "Rockets and grenades near you are destroyed", &s.trophySystem),
+            makeTog("Return-to-Sender Projectile Shield", "Incoming rockets and grenades go off back at whoever fired them", &s.returnToSenderShield),
+            makeTog("Enemies Always Drop Weapons", "Everyone drops their gun when they die", &s.enemiesDropWeapons),
+            makeTog("Auto-Extinguish Fire Sanctuary", "Puts out fires within 10 m of you", &s.autoExtinguishFire),
+            makeAct("Mass Disarm Nearby Hostiles", "Everyone near you drops their weapon", ActionId::MassDisarmHostiles, "Disarm"),
+            makeAct("Empty Nearby Enemies Ammo", "Takes all ammo from people near you", ActionId::EmptyNearbyEnemyAmmo, "Strip")
+        }));
 
         v.push_back(markNew(makeSec("ADVANCED COMBAT & BALLISTICS")));
-        v.push_back(markNew(makeTog("One-Hit Kill Mode", "Multiplies active weapon damage (10x) for instant takedowns", &s.wpnOneHitKill)));
-        v.push_back(markNew(makeTog("Non-Lethal Takedown Mode", "Reduces weapon damage (0.05x) to knock down without killing", &s.wpnNonLethal)));
-        v.push_back(markNew(makeTog("Triggerbot (Auto-Fire on Target)", "Automatically fires when your crosshair locks onto a live ped", &s.wpnTriggerbot)));
-        v.push_back(markNew(makeTog("DX12 Hitmarker Flash", "Renders crisp tactical X hitmarker flash when landing shots", &s.wpnHitmarkers)));
+        v.push_back(markNew(makeTog("One-Hit Kill Mode", "Your weapons kill in one hit", &s.wpnOneHitKill)));
+        v.push_back(markNew(makeTog("Non-Lethal Takedown Mode", "Your hits knock people down without killing them", &s.wpnNonLethal)));
+        v.push_back(markNew(makeTog("Triggerbot (Auto-Fire on Target)", "Fires by itself when your crosshair is on a live person", &s.wpnTriggerbot)));
+        v.push_back(markNew(makeTog("DX12 Hitmarker Flash", "Shows an X on screen when your shot lands", &s.wpnHitmarkers)));
+        v.push_back(markNew(makeTog("Fire Rounds", "People you hit catch fire", &s.cbFireRounds)));
+        v.push_back(markNew(makeTog("Stun Rounds", "People you hit drop to the ground for a few seconds", &s.cbStunRounds)));
+        v.push_back(markNew(makeTog("Vampire Rounds", "You heal by half the damage you deal", &s.cbVampireRounds)));
+        v.push_back(markNew(makeTog("Disintegrate on Kill", "People you kill vanish in a shockwave", &s.cbDisintegrateKill)));
+        v.push_back(markNew(makeTog("Cash per Kill", "Every kill pays into your wallet", &s.cbCashPerKill)));
+        v.push_back(markNew(makeSldI("Cash per Kill Amount", "How much each kill pays", &s.cbCashPerKillAmount, 10, 5000, 10, "$%d")));
         g_tabs.push_back(std::move(tab));
     }
 
@@ -1592,221 +1974,403 @@ void buildMenuTreeLocked() {
         MenuTab tab{ "Vehicles", "Vehicles", nullptr, NOD_ICON_CAR, {} };
         auto& v = tab.items;
         v.push_back(makeSec("PROTECTION, SHADERS & REPAIR"));
-        v.push_back(makeTog("Vehicle Invincible", "Invincible body, engine, axles, lights & tyres", &s.vehInvincible));
-        v.push_back(makeTog("Bulletproof Tyres Only", "VEHICLE::SET_VEHICLE_TYRES_CAN_BURST(false)", &s.vehBulletproofTyres));
-        v.push_back(makeTog("Infinite Vehicle Fuel", "VEHICLE::SET_VEHICLE_FUEL_FRACTION(1.0f)", &s.vehInfFuel));
-        v.push_back(makeTog("Disable Engine & Petrol Fires", "SET_DISABLE_VEHICLE_ENGINE_FIRES + PETROL_TANK_FIRES", &s.vehNoEngineFires));
-        v.push_back(makeTog("No Contact / Blast Explosion", "SET_ALLOW_VEHICLE_EXPLODES_ON_CONTACT(false)", &s.vehNoContactExplode));
-        v.push_back(makeTog("Auto-Skip Vehicle Hotwire", "SET_VEHICLE_NEEDS_HOTWIRE(false) + ENGINE_ON", &s.vehAutoSkipHotwire));
-        v.push_back(makeTog("Auto-Repair & Keep Clean", "Repairs damage & resets dirt continuously", &s.vehAutoRepairClean));
-        v.push_back(makeTog("Auto-Flip Upright", "SET_VEHICLE_ON_GROUND_PROPERLY when upside down", &s.vehAutoFlip));
-        v.push_back(makeTog("Seatbelt (No Knock-Off)", "PED::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(1)", &s.vehSeatbelt));
-        v.push_back(makeTog("Anti-Missile Lock-On", "SET_VEHICLE_ALLOW_HOMING_MISSLE_LOCKON(false)", &s.vehAntiMissileLock));
-        v.push_back(makeTog("No Engine Wear", "SET_VEHICLE_ENGINE_CAN_DEGRADE(false)", &s.vehNoEngineWear));
-        v.push_back(markNew(makeTog("Engine Shield (No Leaks or Misfires)", "Every car you drive stops leaking oil and fuel and its engine never misfires", &s.rxEngineShield)));
-        v.push_back(markNew(makeTog("Rigid Wheels (No Bent Rims)", "Crashes can't bend or warp the wheels of the car you drive", &s.rxRigidWheels)));
-        v.push_back(markNew(makeSldF("Damage You Take in Vehicles", "How much damage reaches you while you're in a vehicle. 1 = normal, lower = tougher", &s.rxVehDefense, 0.1f, 2.0f, 0.1f, "%.1fx")));
-        v.push_back(makeTog("Boat Never Sinks", "SET_BOAT_SINKS_WHEN_WRECKED(false)", &s.boatNeverSinks));
-        v.push_back(makeTog("Invisible Vehicle", "ENTITY::SET_ENTITY_VISIBLE(veh, false)", &s.vehInvisible));
-        v.push_back(makeTog("Ghost Vehicle (Semi-Transparent)", "ENTITY::SET_ENTITY_ALPHA(veh, 102)", &s.vehGhost));
-        v.push_back(makeAct("Repair & Clean Vehicle", "SET_VEHICLE_FIXED + ENGINE_HEALTH + DIRT(0)", ActionId::RepairAndCleanVeh, "Fix"));
-        v.push_back(makeAct("Deep Repair (+Trailers & Decals)", "_SET_VEHICLE_FIXED_2 + REMOVE_DECALS", ActionId::DeepRepairVeh, "Fix"));
-        v.push_back(makeAct("Factory Clean Bodywork (6 Wear Mods)", "Applies all 6 factory wear-removal recipes via ADD_VEHICLE_RECIPE", ActionId::FactoryCleanBodywork, "Clean"));
-        v.push_back(makeAct("Fix Tyres & Wheels", "SET_VEHICLE_WHEELS_FIXED + TYRE_FIXED(0..7)", ActionId::FixTyresAndWheels, "Fix"));
-        v.push_back(makeAct("Reset Wheels & Suspension", "VEHICLE::RESET_VEHICLE_WHEELS", ActionId::ResetWheelsAndSusp, "Reset"));
-        v.push_back(makeAct("Wash Vehicle & Decals", "WASH_DECALS_FROM_VEHICLE + DIRT(0) + MUD(0)", ActionId::WashVehDecals, "Wash"));
-        v.push_back(makeAct("Stealth Vehicle (Clear Stolen)", "Registers the car to you and clears its stolen and wanted flags so cops stop caring about it", ActionId::StealthVehicle, "Run"));
-        v.push_back(makeAct("Install Nitro / Boost Kit", "VEHICLE::ADD_VEHICLE_RECIPE Nitro Kit A & B", ActionId::InstallNitroKit, "Install"));
-        v.push_back(makeAct("Install Bulletproof Windows", "VEHICLE::ADD_VEHICLE_RECIPE Bulletproof Glazing", ActionId::InstallBulletproofWindows, "Install"));
-        v.push_back(makeAct("Apply Blackout Window Tint", "VEHICLE::ADD_VEHICLE_RECIPE Window Tint: Blackout", ActionId::ApplyBlackoutTint, "Tint"));
-        v.push_back(markNew(makeAct("Max Upgrade & Repair Vehicle", "Repairs body/engine, installs nitro, bulletproof glass, blackout tint & clean finish", ActionId::VehMaxUpgradeAll, "Max Out")));
-        v.push_back(makeAct("Cycle Official Look Preset (199 Auto)", "Auto-matches vehicle model & cycles VEHICLE::SET_VEHICLE_PRESET", ActionId::CycleOfficialLookPreset, "Cycle"));
-        v.push_back(makeAct("Randomize Nearby Traffic Presets", "Applies matching Rockstar Look Presets to nearby traffic", ActionId::RandomizeNearbyTrafficPresets, "Style"));
-        v.push_back(makeSldF("Dirt Level (<0 def)", "SET_VEHICLE_DIRT_LEVEL", &s.vehDirtOverride, -0.1f, 1.0f, 0.1f, "%.1f"));
-        v.push_back(makeSldF("Mud Level (<0 def)", "SET_VEHICLE_MUD_LEVEL", &s.vehMudOverride, -0.1f, 1.0f, 0.1f, "%.1f"));
-        v.push_back(makeSldF("Wetness Gloss (<0 def)", "_SET_VEHICLE_WET_LEVEL", &s.vehWetOverride, -0.1f, 1.0f, 0.1f, "%.1f"));
-        v.push_back(makeSldF("Paint Wear / Rust (<0 def)", "_SET_VEHICLE_ENVEFF_WEAR_LEVEL", &s.vehWearOverride, -0.1f, 1.0f, 0.1f, "%.1f"));
-        v.push_back(makeSldF("Vehicle Light Intensity Boost", "ENTITY::_SET_LIGHTS_INTENSITY_FOR_ENTITY", &s.vehLightIntensity, 1.0f, 10.0f, 1.0f, "%.0fx"));
-        v.push_back(makeCyc("Vehicle Light RGB Color", "ENTITY::_SET_LIGHTS_COLOR_FOR_ENTITY", &s.vehLightRgbIdx, kRgbNames));
+        v.push_back(makeFld("Protection", "Invincible, bulletproof, no fires, no explosions, seatbelt", NOD_ICON_HEART, {
+            makeTog("Vehicle Invincible", "Invincible body, engine, axles, lights & tyres", &s.vehInvincible),
+            makeTog("Bulletproof Tyres Only", "VEHICLE::SET_VEHICLE_TYRES_CAN_BURST(false)", &s.vehBulletproofTyres),
+            makeTog("No Contact / Blast Explosion", "SET_ALLOW_VEHICLE_EXPLODES_ON_CONTACT(false)", &s.vehNoContactExplode),
+            makeTog("Disable Engine & Petrol Fires", "SET_DISABLE_VEHICLE_ENGINE_FIRES + PETROL_TANK_FIRES", &s.vehNoEngineFires),
+            markNew(makeTog("Engine Shield (No Leaks or Misfires)", "Every car you drive stops leaking oil and fuel and its engine never misfires", &s.rxEngineShield)),
+            markNew(makeTog("Rigid Wheels (No Bent Rims)", "Crashes can't bend or warp the wheels of the car you drive", &s.rxRigidWheels)),
+            markNew(makeSldF("Damage You Take in Vehicles", "How much damage reaches you while you're in a vehicle. 1 = normal, lower = tougher", &s.rxVehDefense, 0.1f, 2.0f, 0.1f, "%.1fx")),
+            makeTog("Anti-Missile Lock-On", "SET_VEHICLE_ALLOW_HOMING_MISSLE_LOCKON(false)", &s.vehAntiMissileLock),
+            makeTog("Seatbelt (No Knock-Off)", "PED::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(1)", &s.vehSeatbelt),
+            makeTog("Boat Never Sinks", "SET_BOAT_SINKS_WHEN_WRECKED(false)", &s.boatNeverSinks)
+        }));
+        v.push_back(makeFld("Auto Care", "Fuel, auto-repair, auto-flip, hotwire skip, no engine wear", NOD_ICON_WRENCH, {
+            makeTog("Infinite Vehicle Fuel", "VEHICLE::SET_VEHICLE_FUEL_FRACTION(1.0f)", &s.vehInfFuel),
+            makeTog("Auto-Repair & Keep Clean", "Repairs damage & resets dirt continuously", &s.vehAutoRepairClean),
+            makeTog("Auto-Flip Upright", "SET_VEHICLE_ON_GROUND_PROPERLY when upside down", &s.vehAutoFlip),
+            makeTog("No Engine Wear", "SET_VEHICLE_ENGINE_CAN_DEGRADE(false)", &s.vehNoEngineWear),
+            makeTog("Auto-Skip Vehicle Hotwire", "SET_VEHICLE_NEEDS_HOTWIRE(false) + ENGINE_ON", &s.vehAutoSkipHotwire)
+        }));
+        v.push_back(makeFld("Repair & Clean Now", "One-press repairs, tyre fixes and washing", NOD_ICON_WRENCH, {
+            makeAct("Repair & Clean Vehicle", "SET_VEHICLE_FIXED + ENGINE_HEALTH + DIRT(0)", ActionId::RepairAndCleanVeh, "Fix"),
+            makeAct("Deep Repair (+Trailers & Decals)", "_SET_VEHICLE_FIXED_2 + REMOVE_DECALS", ActionId::DeepRepairVeh, "Fix"),
+            makeAct("Fix Tyres & Wheels", "SET_VEHICLE_WHEELS_FIXED + TYRE_FIXED(0..7)", ActionId::FixTyresAndWheels, "Fix"),
+            makeAct("Reset Wheels & Suspension", "VEHICLE::RESET_VEHICLE_WHEELS", ActionId::ResetWheelsAndSusp, "Reset"),
+            makeAct("Factory Clean Bodywork (6 Wear Mods)", "Applies all 6 factory wear-removal recipes via ADD_VEHICLE_RECIPE", ActionId::FactoryCleanBodywork, "Clean"),
+            makeAct("Wash Vehicle & Decals", "WASH_DECALS_FROM_VEHICLE + DIRT(0) + MUD(0)", ActionId::WashVehDecals, "Wash"),
+            makeAct("Stealth Vehicle (Clear Stolen)", "Registers the car to you and clears its stolen and wanted flags so cops stop caring about it", ActionId::StealthVehicle, "Run")
+        }));
+        v.push_back(makeFld("Upgrades", "Max upgrade, nitro, bulletproof glass, tint, look presets", NOD_ICON_STAR, {
+            markNew(makeAct("Max Upgrade & Repair Vehicle", "Repairs body/engine, installs nitro, bulletproof glass, blackout tint & clean finish", ActionId::VehMaxUpgradeAll, "Max Out")),
+            makeAct("Install Nitro / Boost Kit", "VEHICLE::ADD_VEHICLE_RECIPE Nitro Kit A & B", ActionId::InstallNitroKit, "Install"),
+            makeAct("Install Bulletproof Windows", "VEHICLE::ADD_VEHICLE_RECIPE Bulletproof Glazing", ActionId::InstallBulletproofWindows, "Install"),
+            makeAct("Apply Blackout Window Tint", "VEHICLE::ADD_VEHICLE_RECIPE Window Tint: Blackout", ActionId::ApplyBlackoutTint, "Tint"),
+            makeAct("Cycle Official Look Preset (199 Auto)", "Auto-matches vehicle model & cycles VEHICLE::SET_VEHICLE_PRESET", ActionId::CycleOfficialLookPreset, "Cycle"),
+            makeAct("Randomize Nearby Traffic Presets", "Applies matching Rockstar Look Presets to nearby traffic", ActionId::RandomizeNearbyTrafficPresets, "Style")
+        }));
+        v.push_back(makeFld("Wear, Dirt & Looks", "Dirt, mud, wetness, rust, lights, invisible and ghost", NOD_ICON_STAR, {
+            makeSldF("Dirt Level (<0 def)", "SET_VEHICLE_DIRT_LEVEL", &s.vehDirtOverride, -0.1f, 1.0f, 0.1f, "%.1f"),
+            makeSldF("Mud Level (<0 def)", "SET_VEHICLE_MUD_LEVEL", &s.vehMudOverride, -0.1f, 1.0f, 0.1f, "%.1f"),
+            makeSldF("Wetness Gloss (<0 def)", "_SET_VEHICLE_WET_LEVEL", &s.vehWetOverride, -0.1f, 1.0f, 0.1f, "%.1f"),
+            makeSldF("Paint Wear / Rust (<0 def)", "_SET_VEHICLE_ENVEFF_WEAR_LEVEL", &s.vehWearOverride, -0.1f, 1.0f, 0.1f, "%.1f"),
+            makeSldF("Vehicle Light Intensity Boost", "ENTITY::_SET_LIGHTS_INTENSITY_FOR_ENTITY", &s.vehLightIntensity, 1.0f, 10.0f, 1.0f, "%.0fx"),
+            makeCyc("Vehicle Light RGB Color", "ENTITY::_SET_LIGHTS_COLOR_FOR_ENTITY", &s.vehLightRgbIdx, kRgbNames),
+            makeTog("Invisible Vehicle", "ENTITY::SET_ENTITY_VISIBLE(veh, false)", &s.vehInvisible),
+            makeTog("Ghost Vehicle (Semi-Transparent)", "ENTITY::SET_ENTITY_ALPHA(veh, 102)", &s.vehGhost)
+        }));
 
         v.push_back(makeSec("HANDLING, BOOST, STUNTS & AUTOPILOT"));
-        v.push_back(makeTog("Horn Boost (Hold Horn)", "Accelerates forward while holding horn", &s.hornBoost));
-        v.push_back(makeSldF("Horn Boost Speed", "Target speed in m/s for Horn Boost", &s.hornBoostSpeed, 20.0f, 160.0f, 5.0f, "%.0f m/s"));
-        v.push_back(makeTog("Vehicle Rocket Cannon (Horn)", "Fires forward explosions from bumper on horn press", &s.vehRocketHorn));
-        v.push_back(makeTog("Velocity Cruise Control", "Holds target cruise speed (pauses on brake)", &s.cruiseControl));
-        v.push_back(makeSldF("Cruise Speed Target", "Cruise control target in km/h", &s.cruiseSpeedKmh, 20.0f, 320.0f, 10.0f, "%.0f km/h"));
-        v.push_back(makeTog("Autopilot (Drive to Waypoint)", "PED::TASK_VEHICLE_DRIVE_TO_COORD", &s.autopilotWaypoint));
-        v.push_back(makeTog("Chauffeur Cruise (Wander)", "PED::TASK_VEHICLE_DRIVE_WANDER", &s.chauffeurWander));
-        v.push_back(makeSldF("Autopilot Speed", "Target AI driving speed in m/s", &s.autopilotSpeed, 10.0f, 90.0f, 5.0f, "%.0f m/s"));
-        v.push_back(makeSldF("Engine Power Multiplier", "VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE", &s.vehPowerMult, 0.5f, 10.0f, 0.5f, "%.1fx"));
-        v.push_back(makeSldF("Boost Forward Speed", "Speed applied by Boost Forward Now", &s.vehBoostForwardSpeed, 20.0f, 160.0f, 5.0f, "%.0f m/s"));
-        v.push_back(makeAct("Boost Forward Now", "SET_VEHICLE_FORWARD_SPEED surge", ActionId::BoostForwardNow, "Boost"));
-        v.push_back(makeAct("Vehicle Super Dash (85 m/s)", "Instant 85 m/s forward burst", ActionId::VehSuperDash, "Dash"));
-        v.push_back(makeAct("Vehicle Sky Launch", "Blasts vehicle upward (+38 m/s)", ActionId::VehSkyLaunch, "Launch"));
-        v.push_back(makeAct("Stunt: 360 Spin", "Horizontal angular velocity spin impulse", ActionId::VehStunt360Spin, "Spin"));
-        v.push_back(makeAct("Stunt: Barrel Roll", "Longitudinal roll angular impulse", ActionId::VehStuntBarrelRoll, "Roll"));
-        v.push_back(makeAct("Instant 180 U-Turn", "Flips vehicle heading 180 degrees", ActionId::VehInstant180, "Turn"));
-        v.push_back(makeAct("Flip Upright Now", "SET_VEHICLE_ON_GROUND_PROPERLY", ActionId::VehFlipUpright, "Flip"));
-        v.push_back(makeAct("Vehicle Hop", "Vertical upward hop (+12 m/s)", ActionId::VehHop, "Hop"));
-        v.push_back(makeAct("Instant Stop", "Zeroes vehicle velocity immediately", ActionId::VehInstantStop, "Stop"));
-        v.push_back(makeSldF("Speed Limiter (0 = off)", "ENTITY::SET_ENTITY_MAX_SPEED", &s.vehSpeedLimiter, 0.0f, 120.0f, 5.0f, "%.0f m/s"));
-        v.push_back(markNew(makeTog("Vehicle Fly Mode (KB + Controller)", "Camera-directed 3D flight: WASD+Space/Ctrl (Shift boost) or L-Stick + Triggers (A boost)", &s.vehFlyMode)));
-        v.push_back(markNew(makeSldF("Vehicle Fly Speed", "Flight cruise speed in m/s (hold Shift / A for 2.2x boost)", &s.vehFlySpeed, 10.0f, 120.0f, 5.0f, "%.0f m/s")));
-        v.push_back(makeTog("Ghost Through Traffic", "Disables collision against nearby vehicles each tick", &s.ghostThroughTraffic));
-        v.push_back(makeTog("Flaming Tires (Fire Trail)", "WORLD::START_WORLD_FIRE behind moving vehicle", &s.flamingTires));
-        v.push_back(makeCyc("Gearbox Lock / Drift Gear", "VEHICLE::_SET_VEHICLE_GEAR_RANGE", &s.gearboxLockIdx, {"Auto (Stock)","Lock 1st","Lock 2nd","Lock 3rd","Lock 4th","Lock 5th","Lock 6th"}));
-        v.push_back(makeTog("Burnout Mode", "VEHICLE::SET_VEHICLE_BURNOUT", &s.burnoutMode));
-        v.push_back(makeTog("Handbrake Lock", "VEHICLE::SET_VEHICLE_HANDBRAKE", &s.handbrakeLock));
-        v.push_back(makeTog("Vehicle Brake Lock", "VEHICLE::_SET_VEHICLE_BRAKE_LOCK", &s.vehBrakeLock));
-        v.push_back(makeTog("Super Brake (ABS Dead-Stop)", "Instant zero-skid stop while holding brake", &s.superBrake));
-        v.push_back(makeTog("Keep Boat Anchored While Driving", "VEHICLE::SET_BOAT_ANCHOR stays engaged under throttle", &s.boatKeepAnchorDriving));
-        v.push_back(makeSldF("Boat Stability Scalar (<0 def)", "VEHICLE::_SET_BOAT_STABILITY_SCALAR", &s.boatStabilityScalar, -0.1f, 3.0f, 0.1f, "%.1f"));
-        v.push_back(makeTog("Traffic Plow Aura (Launch Cars)", "Blasts blocking traffic out of your path", &s.trafficPlowAura));
-        v.push_back(makeTog("Traffic Parts For You (Ghost Siren)", "SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON", &s.ghostSirenTrafficPart));
-        v.push_back(makeTog("Prop-Smashing Ram Mode", "SET_VEHICLE_ACT_AS_IF_HIGH_SPEED_FOR_FRAG_SMASHING", &s.propSmashingRam));
-        v.push_back(makeTog("Lowered Stance (Slammed)", "_SET_VEHICLE_LOWERED_SUSPENSION", &s.loweredStance));
-        v.push_back(makeTog("Muscle Wheelie Mode", "SET_WHEELIE_ENABLED", &s.muscleWheelie));
-        v.push_back(makeTog("Arcade Slipstream Drafting", "SET_ENABLE_VEHICLE_SLIPSTREAMING", &s.slipstreamDraft));
-        v.push_back(makeTog("Doors Never Break Off", "SET_DOOR_ALLOWED_TO_BE_BROKEN_OFF(false)", &s.doorsNeverBreak));
-        v.push_back(makeTog("Anti-Climb Vehicle Hull", "ENTITY::SET_CAN_CLIMB_ON_ENTITY(false)", &s.antiClimbHull));
-        v.push_back(makeTog("Drive on Water", "Keeps car buoyantly above GET_WATER_HEIGHT", &s.driveOnWater));
-        v.push_back(makeTog("Hydraulics Bounce", "Rhythmic upward chassis impulse", &s.hydraulicsBounce));
-        v.push_back(makeSldF("Body Friction Override (<0 def)", "SET_VEHICLE_FRICTION_OVERRIDE", &s.vehFrictionOverride, -1.0f, 3.0f, 0.2f, "%.1f"));
-        v.push_back(makeTog("Helicopter Flight Assist", "_SET_HELI_FLIGHT_ASSIST", &s.heliFlightAssist));
-        v.push_back(makeAct("Spin Up Heli / Prop Blades", "SET_HELI_BLADES_FULL_SPEED", ActionId::SpinUpHeliBlades, "Spin"));
-        v.push_back(makeAct("Toggle Aircraft Landing Gear", "CONTROL_LANDING_GEAR", ActionId::ToggleLandingGear, "Gear"));
-        v.push_back(makeTog("Mute Aircraft Stall Warning", "AUDIO::ENABLE_STALL_WARNING_SOUNDS(false)", &s.muteStallWarning));
-        v.push_back(makeTog("Boat Anchor Lock", "VEHICLE::SET_BOAT_ANCHOR", &s.boatAnchorLock));
-        v.push_back(makeTog("Boat Ignore Shallow Probes", "VEHICLE::SET_BOAT_IGNORE_LAND_PROBES", &s.boatIgnoreShallow));
-        v.push_back(makeAct("Reset Watercraft Buoyancy", "_RESET_WATERCRAFT_BUOYANCY", ActionId::ResetWatercraftBuoyancy, "Reset"));
+        v.push_back(makeFld("Boost & Speed", "Engine power, horn boost, dashes, launches, speed limiter", NOD_ICON_BOLT, {
+            makeSldF("Engine Power Multiplier", "VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE", &s.vehPowerMult, 0.5f, 10.0f, 0.5f, "%.1fx"),
+            makeTog("Horn Boost (Hold Horn)", "Accelerates forward while holding horn", &s.hornBoost),
+            makeSldF("Horn Boost Speed", "Target speed in m/s for Horn Boost", &s.hornBoostSpeed, 20.0f, 160.0f, 5.0f, "%.0f m/s"),
+            makeSldF("Boost Forward Speed", "Speed applied by Boost Forward Now", &s.vehBoostForwardSpeed, 20.0f, 160.0f, 5.0f, "%.0f m/s"),
+            makeAct("Boost Forward Now", "SET_VEHICLE_FORWARD_SPEED surge", ActionId::BoostForwardNow, "Boost"),
+            makeAct("Vehicle Super Dash (85 m/s)", "Instant 85 m/s forward burst", ActionId::VehSuperDash, "Dash"),
+            makeAct("Vehicle Sky Launch", "Blasts vehicle upward (+38 m/s)", ActionId::VehSkyLaunch, "Launch"),
+            makeTog("Arcade Slipstream Drafting", "SET_ENABLE_VEHICLE_SLIPSTREAMING", &s.slipstreamDraft),
+            makeSldF("Speed Limiter (0 = off)", "ENTITY::SET_ENTITY_MAX_SPEED", &s.vehSpeedLimiter, 0.0f, 120.0f, 5.0f, "%.0f m/s"),
+            makeTog("Vehicle Rocket Cannon (Horn)", "Fires forward explosions from bumper on horn press", &s.vehRocketHorn)
+        }));
+        v.push_back(makeFld("Stunts", "Spins, rolls, hops, wheelies, hydraulics and scripted stunts", NOD_ICON_BOLT, {
+            makeAct("Stunt: 360 Spin", "Horizontal angular velocity spin impulse", ActionId::VehStunt360Spin, "Spin"),
+            makeAct("Stunt: Barrel Roll", "Longitudinal roll angular impulse", ActionId::VehStuntBarrelRoll, "Roll"),
+            makeAct("Instant 180 U-Turn", "Flips vehicle heading 180 degrees", ActionId::VehInstant180, "Turn"),
+            makeAct("Vehicle Hop", "Vertical upward hop (+12 m/s)", ActionId::VehHop, "Hop"),
+            makeTog("Muscle Wheelie Mode", "SET_WHEELIE_ENABLED", &s.muscleWheelie),
+            makeTog("Hydraulics Bounce", "Rhythmic upward chassis impulse", &s.hydraulicsBounce),
+            makeAct("Flip Upright Now", "SET_VEHICLE_ON_GROUND_PROPERLY", ActionId::VehFlipUpright, "Flip"),
+            makeAct("Instant Stop", "Zeroes vehicle velocity immediately", ActionId::VehInstantStop, "Stop"),
+            makeCyc("Scripted Vehicle Stunt", "PED::TASK_VEHICLE_TEMP_ACTION", &s.scriptedStuntIdx, {"Burnout Launch","Hard Brake","Left J-Turn","Reverse Spin","Right J-Turn","Swinging Swerve"}),
+            makeAct("Trigger Vehicle Stunt", "Runs selected scripted stunt for 1.8s", ActionId::TriggerScriptedStunt, "Stunt")
+        }));
+        v.push_back(makeFld("Brakes, Gears & Grip", "Gearbox lock, burnouts, brakes, stance, friction", NOD_ICON_WRENCH, {
+            makeCyc("Gearbox Lock / Drift Gear", "VEHICLE::_SET_VEHICLE_GEAR_RANGE", &s.gearboxLockIdx, {"Auto (Stock)","Lock 1st","Lock 2nd","Lock 3rd","Lock 4th","Lock 5th","Lock 6th"}),
+            makeTog("Burnout Mode", "VEHICLE::SET_VEHICLE_BURNOUT", &s.burnoutMode),
+            makeTog("Handbrake Lock", "VEHICLE::SET_VEHICLE_HANDBRAKE", &s.handbrakeLock),
+            makeTog("Vehicle Brake Lock", "VEHICLE::_SET_VEHICLE_BRAKE_LOCK", &s.vehBrakeLock),
+            makeTog("Super Brake (ABS Dead-Stop)", "Instant zero-skid stop while holding brake", &s.superBrake),
+            makeTog("Lowered Stance (Slammed)", "_SET_VEHICLE_LOWERED_SUSPENSION", &s.loweredStance),
+            makeSldF("Body Friction Override (<0 def)", "SET_VEHICLE_FRICTION_OVERRIDE", &s.vehFrictionOverride, -1.0f, 3.0f, 0.2f, "%.1f")
+        }));
+        v.push_back(makeFld("Cruise & Autopilot", "Cruise control, drive to waypoint, chauffeur", NOD_ICON_WAYPOINT, {
+            makeTog("Velocity Cruise Control", "Holds target cruise speed (pauses on brake)", &s.cruiseControl),
+            makeSldF("Cruise Speed Target", "Cruise control target in km/h", &s.cruiseSpeedKmh, 20.0f, 320.0f, 10.0f, "%.0f km/h"),
+            makeTog("Autopilot (Drive to Waypoint)", "PED::TASK_VEHICLE_DRIVE_TO_COORD", &s.autopilotWaypoint),
+            makeTog("Chauffeur Cruise (Wander)", "PED::TASK_VEHICLE_DRIVE_WANDER", &s.chauffeurWander),
+            makeSldF("Autopilot Speed", "Target AI driving speed in m/s", &s.autopilotSpeed, 10.0f, 90.0f, 5.0f, "%.0f m/s")
+        }));
+        v.push_back(makeFld("Fly, Ghost & Water", "Fly mode, drive on water, ghost through traffic", NOD_ICON_BOLT, {
+            markNew(makeTog("Vehicle Fly Mode (KB + Controller)", "Camera-directed 3D flight: WASD+Space/Ctrl (Shift boost) or L-Stick + Triggers (A boost)", &s.vehFlyMode)),
+            markNew(makeSldF("Vehicle Fly Speed", "Flight cruise speed in m/s (hold Shift / A for 2.2x boost)", &s.vehFlySpeed, 10.0f, 120.0f, 5.0f, "%.0f m/s")),
+            makeTog("Drive on Water", "Keeps car buoyantly above GET_WATER_HEIGHT", &s.driveOnWater),
+            makeTog("Ghost Through Traffic", "Disables collision against nearby vehicles each tick", &s.ghostThroughTraffic)
+        }));
+        v.push_back(makeFld("Ram & Mayhem", "Plow aura, shockwave bumper, prop smashing, fire tyres", NOD_ICON_BOLT, {
+            makeTog("Traffic Plow Aura (Launch Cars)", "Blasts blocking traffic out of your path", &s.trafficPlowAura),
+            makeTog("Impact Shockwave Bumper", "Blasts nearby cars on collision", &s.impactShockwaveBumper),
+            makeTog("Prop-Smashing Ram Mode", "SET_VEHICLE_ACT_AS_IF_HIGH_SPEED_FOR_FRAG_SMASHING", &s.propSmashingRam),
+            makeTog("Flaming Tires (Fire Trail)", "WORLD::START_WORLD_FIRE behind moving vehicle", &s.flamingTires),
+            makeTog("Traffic Parts For You (Ghost Siren)", "SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON", &s.ghostSirenTrafficPart),
+            makeTog("Doors Never Break Off", "SET_DOOR_ALLOWED_TO_BE_BROKEN_OFF(false)", &s.doorsNeverBreak),
+            makeTog("Anti-Climb Vehicle Hull", "ENTITY::SET_CAN_CLIMB_ON_ENTITY(false)", &s.antiClimbHull)
+        }));
+        v.push_back(makeFld("Boats & Aircraft", "Heli assist, landing gear, VTOL, boat anchors and buoyancy", NOD_ICON_CAR, {
+            makeTog("Helicopter Flight Assist", "_SET_HELI_FLIGHT_ASSIST", &s.heliFlightAssist),
+            makeAct("Spin Up Heli / Prop Blades", "SET_HELI_BLADES_FULL_SPEED", ActionId::SpinUpHeliBlades, "Spin"),
+            makeAct("Toggle Aircraft Landing Gear", "CONTROL_LANDING_GEAR", ActionId::ToggleLandingGear, "Gear"),
+            makeTog("Mute Aircraft Stall Warning", "AUDIO::ENABLE_STALL_WARNING_SOUNDS(false)", &s.muteStallWarning),
+            makeSldF("Air-Brake / Drag Mult", "SET_AIR_DRAG_MULTIPLIER_FOR_PLAYERS_VEHICLE", &s.airBrakeDragMult, 0.5f, 10.0f, 0.5f, "%.1fx"),
+            makeSldF("Plane VTOL Nozzle Tilt (<0 def)", "SET_VEHICLE_FLIGHT_NOZZLE_POSITION", &s.vtolNozzleTilt, -0.1f, 1.0f, 0.1f, "%.1f"),
+            makeTog("Boat Anchor Lock", "VEHICLE::SET_BOAT_ANCHOR", &s.boatAnchorLock),
+            makeTog("Keep Boat Anchored While Driving", "VEHICLE::SET_BOAT_ANCHOR stays engaged under throttle", &s.boatKeepAnchorDriving),
+            makeTog("Boat Ignore Shallow Probes", "VEHICLE::SET_BOAT_IGNORE_LAND_PROBES", &s.boatIgnoreShallow),
+            makeSldF("Boat Stability Scalar (<0 def)", "VEHICLE::_SET_BOAT_STABILITY_SCALAR", &s.boatStabilityScalar, -0.1f, 3.0f, 0.1f, "%.1f"),
+            makeAct("Reset Watercraft Buoyancy", "_RESET_WATERCRAFT_BUOYANCY", ActionId::ResetWatercraftBuoyancy, "Reset")
+        }));
+
+        v.push_back(markNew(makeSec("VEHICLE AI & ANCHORS")));
+        v.push_back(markNew(makeInf("World AI Status", "Anchored vehicles, swapped characters and morphs right now", [](const HudSnapshot& h) {
+            return std::string(h.worldAiStatus);
+        })));
+        v.push_back(markNew(makeTog("Anchor My Vehicle", "Boats drop a real anchor; cars, bikes, helicopters and planes are held still in place, even in mid-air", &s.aiAnchorMyVeh)));
+        v.push_back(markNew(makeSldF("AI Range", "How far around you the traffic commands below reach", &s.aiTrafficRadius, 20.0f, 400.0f, 10.0f, "%.0f m")));
+        v.push_back(markNew(makeAct("Anchor Every Vehicle Nearby", "Boats anchor, every other vehicle in range freezes where it is (parked or moving)", ActionId::AiAnchorNearby, "Anchor")));
+        v.push_back(markNew(makeAct("Release All Anchors", "Lets every vehicle you anchored move again", ActionId::AiReleaseAnchors, "Release")));
+        v.push_back(markNew(makeCyc("Traffic Driving Style", "Style used by the commands below and by the override", &s.aiDriveStyleIdx,
+            { "Game Default", "Normal", "Avoid Traffic", "Avoid Traffic (Extreme)", "Rushed", "Run Red Lights", "Overtake Everything" })));
+        v.push_back(markNew(makeTog("Override Traffic AI", "Keeps applying the style, aggression, skill and speed below to every driver in range", &s.aiDriverOverride)));
+        v.push_back(markNew(makeSldF("Driver Aggression", "0 = calm, 1 = road rage", &s.aiDriverAggro, 0.0f, 1.0f, 0.1f, "%.1f")));
+        v.push_back(markNew(makeSldF("Driver Skill", "0 = terrible drivers, 1 = expert drivers", &s.aiDriverAbility, 0.0f, 1.0f, 0.1f, "%.1f")));
+        v.push_back(markNew(makeSldF("Driver Racing", "How much drivers race each other (0 = never)", &s.aiDriverRacing, 0.0f, 1.0f, 0.1f, "%.1f")));
+        v.push_back(markNew(makeSldF("Traffic Speed", "Cruise speed forced on drivers (0 = leave it to the game)", &s.aiDriverCruise, 0.0f, 80.0f, 5.0f, "%.0f m/s")));
+        v.push_back(markNew(makeAct("Traffic: Follow Me", "Nearby drivers form a convoy behind you (escort when you drive, follow when on foot)", ActionId::AiDriversFollowMe, "Follow")));
+        v.push_back(markNew(makeAct("Traffic: Ram Me", "Nearby drivers floor it and try to ram you", ActionId::AiDriversRamMe, "Ram")));
+        v.push_back(markNew(makeAct("Traffic: Box Me In", "Nearby drivers try to block your path", ActionId::AiDriversBlockMe, "Block")));
+        v.push_back(markNew(makeAct("Traffic: Circle Me", "Nearby drivers circle around you", ActionId::AiDriversCircleMe, "Circle")));
+        v.push_back(markNew(makeAct("Traffic: Flee From Me", "Nearby drivers panic and get away from you", ActionId::AiDriversFlee, "Flee")));
+        v.push_back(markNew(makeAct("Traffic: Drive to My Waypoint", "Nearby drivers all head to your map waypoint", ActionId::AiDriversToWaypoint, "Go")));
+        v.push_back(markNew(makeAct("Traffic: Pull Over & Stop", "Nearby drivers brake and stop", ActionId::AiDriversStop, "Stop")));
+        v.push_back(markNew(makeAct("Traffic: Everyone Out", "Everyone in nearby vehicles gets out", ActionId::AiDriversEveryoneOut, "Out")));
+        v.push_back(markNew(makeAct("Traffic: Back to Normal", "Nearby drivers go back to normal driving", ActionId::AiDriversResume, "Reset")));
+        v.push_back(markNew(makeAct("Boats: Follow Me", "NPC boats within 250 m lift anchor and follow you", ActionId::AiBoatsFollowMe, "Follow")));
+        v.push_back(markNew(makeCyc("Traffic Party Mode", "Keeps nearby traffic doing something fun until you switch it off", &s.aiPartyIdx, {"Off","Demolition Derby","Parade","Drift Party","Rainbow Traffic","Bunny Hop Traffic"})));
+        v.push_back(markNew(makeAct("Boats: Ram Me", "NPC boats within 250 m come straight at you", ActionId::AiBoatsRamMe, "Ram")));
 
         v.push_back(makeSec("UTILITIES, SEATS, DOORS, ELS & TOW"));
-        v.push_back(makeTog("Vehicle Hood View", "CAMERA::FORCE_HOOD_VIEW", &s.vehHoodView));
-        v.push_back(makeCyc("Headlights Mode", "SET_VEHICLE_LIGHTS + FULLBEAM", &s.headlightsModeIdx, {"Default","Force Off","Force On","Full High Beams"}));
-        v.push_back(makeTog("Interior Cabin Light", "SET_VEHICLE_INTERIORLIGHT", &s.cabinLight));
-        v.push_back(makeTog("Hazard Lights", "SET_VEHICLE_INDICATOR_LIGHTS(0 & 1)", &s.hazardLights));
-        v.push_back(makeTog("Siren Active", "SET_VEHICLE_SIREN", &s.sirenActive));
-        v.push_back(makeTog("Siren Without Driver", "AUDIO::SET_SIREN_WITH_NO_DRIVER", &s.sirenNoDriver));
-        v.push_back(makeTog("Mute Sirens", "SET_VEHICLE_HAS_MUTED_SIRENS", &s.muteSirens));
-        v.push_back(markNew(makeAct("Siren Chirp", "Gives a short police 'whoop' on the siren of the emergency vehicle you're in", ActionId::RxSirenChirp, "Whoop")));
-        v.push_back(makeTog("Dancing Doors (Lowrider Wave)", "Animates all doors via SET_VEHICLE_DOOR_CONTROL", &s.dancingDoors));
-        v.push_back(makeTog("Dynamic Point-Light Underglow", "GRAPHICS::DRAW_LIGHT_WITH_RANGE beneath vehicle", &s.dynamicUnderglow));
-        v.push_back(makeCyc("Underglow Color", "Color or Rainbow cycle for underglow", &s.underglowColorIdx, kUnderglowNames));
-        v.push_back(makeCyc("Emergency Lightbar Stage (ELS)", "_SET_VEHICLE_EMERGENCY_LIGHT_STAGE(0..5)", &s.elsLightbarStage, {"Off (0)","Stage 1","Stage 2","Stage 3","Stage 4","Stage 5"}));
-        v.push_back(makeTog("Taxi Roof Sign Light", "_SET_TAXI_LIGHTS", &s.taxiRoofLight));
-        v.push_back(makeTog("Hero Vehicle Force-HD", "SET_FORCE_HD_VEHICLE", &s.forceHdVehicle));
-        v.push_back(makeTog("Impact Shockwave Bumper", "Blasts nearby cars on collision", &s.impactShockwaveBumper));
-        v.push_back(makeTog("Untargetable & Anti-Theft", "SET_VEHICLE_CAN_BE_TARGETTED(false) + NOT_STEALABLE", &s.untargetableAntiTheft));
-        v.push_back(makeTog("Auto-Unlock Cop FM Radio", "VEHICLE::SET_VEH_HAS_NORMAL_RADIO", &s.autoUnlockCopRadio));
-        v.push_back(makeAct("Unlock FM Radio on This Vehicle", "VEHICLE::SET_VEH_HAS_NORMAL_RADIO(veh, true)", ActionId::UnlockCopFmRadio, "Unlock"));
-        v.push_back(makeAct("Unlock & Clear Hotwire", "Unlocks all doors & clears hotwire", ActionId::UnlockClearHotwire, "Unlock"));
-        v.push_back(makeAct("Start Engine", "SET_VEHICLE_ENGINE_ON(true)", ActionId::StartVehEngine, "Start"));
-        v.push_back(makeAct("Stop Engine", "SET_VEHICLE_ENGINE_ON(false)", ActionId::StopVehEngine, "Stop"));
-        v.push_back(makeAct("Cycle Vehicle Seat", "Moves to next free seat", ActionId::CycleVehSeat, "Swap"));
-        v.push_back(makeCyc("Target Seat", "Seat index (-1 driver, 0..2 passengers)", &s.targetSeatIdx, {"Driver (-1)","Front Pass (0)","Rear Left (1)","Rear Right (2)"}));
-        v.push_back(makeAct("Move Into Selected Seat", "PED::SET_PED_INTO_VEHICLE", ActionId::MoveIntoSelectedSeat, "Enter"));
-        v.push_back(makeAct("Open All Doors", "SET_VEHICLE_DOOR_OPEN(0..7)", ActionId::OpenAllDoors, "Open"));
-        v.push_back(makeAct("Close All Doors", "SET_VEHICLE_DOORS_SHUT", ActionId::CloseAllDoors, "Close"));
-        v.push_back(makeAct("Pop All Doors Off", "SET_VEHICLE_DOOR_BROKEN(0..7)", ActionId::PopAllDoorsOff, "Pop"));
-        v.push_back(makeAct("Lower Convertible Roof", "LOWER_CONVERTIBLE_ROOF", ActionId::LowerConvertibleRoof, "Lower"));
-        v.push_back(makeAct("Raise Convertible Roof", "RAISE_CONVERTIBLE_ROOF", ActionId::RaiseConvertibleRoof, "Raise"));
-        v.push_back(makeAct("Detach Trailer / Tow", "DETACH_VEHICLE_FROM_TRAILER", ActionId::DetachTrailer, "Detach"));
-        v.push_back(makeAct("Trigger Car Alarm", "START_VEHICLE_ALARM", ActionId::TriggerCarAlarm, "Alarm"));
-        v.push_back(makeAct("Burst All Tyres", "SET_VEHICLE_TYRE_BURST(0..5)", ActionId::BurstAllTyres, "Burst"));
-        v.push_back(makeAct("Roll Down Windows", "ROLL_DOWN_WINDOWS", ActionId::RollDownWindows, "Down"));
-        v.push_back(makeAct("Roll Up Windows", "ROLL_UP_WINDOW(0..3)", ActionId::RollUpWindows, "Up"));
-        v.push_back(makeAct("Smash All Windows", "SMASH_VEHICLE_WINDOW(0..7)", ActionId::SmashAllWindows, "Smash"));
-        v.push_back(makeAct("Strip All Glass Panels", "REMOVE_VEHICLE_WINDOW(0..7)", ActionId::StripAllGlass, "Strip"));
-        v.push_back(makeAct("Warp Into Last Vehicle", "Warps into GET_LAST_DRIVEN_VEHICLE", ActionId::WarpIntoLastVeh, "Warp"));
-        v.push_back(makeAct("Instant Vehicle Rescue (Road+Fix)", "Fixes & snaps vehicle to nearest road node", ActionId::RescueVehToRoad, "Rescue"));
-        v.push_back(makeSldF("Air-Brake / Drag Mult", "SET_AIR_DRAG_MULTIPLIER_FOR_PLAYERS_VEHICLE", &s.airBrakeDragMult, 0.5f, 10.0f, 0.5f, "%.1fx"));
-        v.push_back(makeSldF("Plane VTOL Nozzle Tilt (<0 def)", "SET_VEHICLE_FLIGHT_NOZZLE_POSITION", &s.vtolNozzleTilt, -0.1f, 1.0f, 0.1f, "%.1f"));
-        v.push_back(makeSldF("Forklift Fork Height (<0 def)", "SET_FORKLIFT_FORK_HEIGHT", &s.forkliftHeight, -0.1f, 1.0f, 0.1f, "%.1f"));
-        v.push_back(makeAct("Deploy/Retract Cargobob Rope", "CREATE/REMOVE_PICK_UP_ROPE_FOR_CARGOBOB", ActionId::CargobobToggleRope, "Rope"));
-        v.push_back(makeAct("Drop Cargobob Slung Cargo", "DETACH_ENTITY_FROM_CARGOBOB", ActionId::CargobobDropCargo, "Drop"));
-        v.push_back(makeSldF("Tow Truck Arm Height (<0 def)", "_SET_VEHICLE_TOW_TRUCK_ARM_POSITION", &s.towArmHeight, -0.1f, 1.0f, 0.1f, "%.1f"));
-        v.push_back(makeAct("Hook Nearest Vehicle / Trailer", "_ATTACH_VEHICLE_TO_TOW_WINCH / TRAILER", ActionId::TowHookNearest, "Hook"));
-        v.push_back(makeAct("Release Towed Vehicle", "DETACH_VEHICLE_FROM_ANY_TOW_TRUCK", ActionId::TowRelease, "Release"));
-        v.push_back(makeCyc("Scripted Vehicle Stunt", "PED::TASK_VEHICLE_TEMP_ACTION", &s.scriptedStuntIdx, {"Burnout Launch","Hard Brake","Left J-Turn","Reverse Spin","Right J-Turn","Swinging Swerve"}));
-        v.push_back(makeAct("Trigger Vehicle Stunt", "Runs selected scripted stunt for 1.8s", ActionId::TriggerScriptedStunt, "Stunt"));
-        v.push_back(makeAct("Detonate Aimed Vehicle", "VEHICLE::EXPLODE_VEHICLE on free-aimed car", ActionId::DetonateAimedVeh, "Boom"));
-        v.push_back(makeSldF("Train Speed (<0 def)", "SET_TRAIN_SPEED + CRUISE_SPEED", &s.trainSpeedOverride, -5.0f, 80.0f, 5.0f, "%.0f m/s"));
-        v.push_back(makeTog("Train Stops at Stations", "SET_TRAIN_STOPS_FOR_STATIONS", &s.trainStopsAtStations));
-        v.push_back(makeTog("Train Destruction Enabled", "SET_TRAIN_DESTRUCTION_ENABLED", &s.trainDestruction));
-        v.push_back(makeAct("Train Leave Station Now", "TRAIN_LEAVE_STATION", ActionId::TrainLeaveStation, "Go"));
-        v.push_back(makeAct("Blow Train Whistle", "_TRIGGER_TRAIN_WHISTLE", ActionId::BlowTrainWhistle, "Horn"));
+        v.push_back(makeFld("Lights & Sirens", "Headlights, hazards, sirens, ELS, underglow", NOD_ICON_BOLT, {
+            makeCyc("Headlights Mode", "SET_VEHICLE_LIGHTS + FULLBEAM", &s.headlightsModeIdx, {"Default","Force Off","Force On","Full High Beams"}),
+            makeTog("Hazard Lights", "SET_VEHICLE_INDICATOR_LIGHTS(0 & 1)", &s.hazardLights),
+            makeTog("Interior Cabin Light", "SET_VEHICLE_INTERIORLIGHT", &s.cabinLight),
+            makeTog("Siren Active", "SET_VEHICLE_SIREN", &s.sirenActive),
+            makeTog("Siren Without Driver", "AUDIO::SET_SIREN_WITH_NO_DRIVER", &s.sirenNoDriver),
+            makeTog("Mute Sirens", "SET_VEHICLE_HAS_MUTED_SIRENS", &s.muteSirens),
+            markNew(makeAct("Siren Chirp", "Gives a short police 'whoop' on the siren of the emergency vehicle you're in", ActionId::RxSirenChirp, "Whoop")),
+            makeCyc("Emergency Lightbar Stage (ELS)", "_SET_VEHICLE_EMERGENCY_LIGHT_STAGE(0..5)", &s.elsLightbarStage, {"Off (0)","Stage 1","Stage 2","Stage 3","Stage 4","Stage 5"}),
+            makeTog("Dynamic Point-Light Underglow", "GRAPHICS::DRAW_LIGHT_WITH_RANGE beneath vehicle", &s.dynamicUnderglow),
+            makeCyc("Underglow Color", "Color or Rainbow cycle for underglow", &s.underglowColorIdx, kUnderglowNames),
+            makeTog("Taxi Roof Sign Light", "_SET_TAXI_LIGHTS", &s.taxiRoofLight)
+        }));
+        v.push_back(makeFld("Doors, Windows & Roof", "Open, close, rip off, windows, roof, door chaos", NOD_ICON_CAR, {
+            markNew(makeTog("My Car: Door Chaos", "Your own doors, hood and trunk open and slam in a loop", &s.vehMyDoorChaos)),
+            markNew(makeTog("Nearby Cars: Door Chaos", "Every NPC car around you flaps its doors open and shut", &s.vehDoorChaos)),
+            markNew(makeTog("Nearby Cars: Light Show", "Every NPC car around you flashes headlights, beams and blinkers in a wave", &s.vehLightShow)),
+            makeTog("Dancing Doors (Lowrider Wave)", "Animates all doors via SET_VEHICLE_DOOR_CONTROL", &s.dancingDoors),
+            makeAct("Open All Doors", "SET_VEHICLE_DOOR_OPEN(0..7)", ActionId::OpenAllDoors, "Open"),
+            makeAct("Close All Doors", "SET_VEHICLE_DOORS_SHUT", ActionId::CloseAllDoors, "Close"),
+            makeAct("Pop All Doors Off", "SET_VEHICLE_DOOR_BROKEN(0..7)", ActionId::PopAllDoorsOff, "Pop"),
+            makeAct("Roll Down Windows", "ROLL_DOWN_WINDOWS", ActionId::RollDownWindows, "Down"),
+            makeAct("Roll Up Windows", "ROLL_UP_WINDOW(0..3)", ActionId::RollUpWindows, "Up"),
+            makeAct("Smash All Windows", "SMASH_VEHICLE_WINDOW(0..7)", ActionId::SmashAllWindows, "Smash"),
+            makeAct("Strip All Glass Panels", "REMOVE_VEHICLE_WINDOW(0..7)", ActionId::StripAllGlass, "Strip"),
+            makeAct("Lower Convertible Roof", "LOWER_CONVERTIBLE_ROOF", ActionId::LowerConvertibleRoof, "Lower"),
+            makeAct("Raise Convertible Roof", "RAISE_CONVERTIBLE_ROOF", ActionId::RaiseConvertibleRoof, "Raise")
+        }));
+        v.push_back(makeFld("Seats, Engine & Keys", "Engine on/off, seats, hotwire, warp, rescue", NOD_ICON_CAR, {
+            makeAct("Start Engine", "SET_VEHICLE_ENGINE_ON(true)", ActionId::StartVehEngine, "Start"),
+            makeAct("Stop Engine", "SET_VEHICLE_ENGINE_ON(false)", ActionId::StopVehEngine, "Stop"),
+            makeAct("Unlock & Clear Hotwire", "Unlocks all doors & clears hotwire", ActionId::UnlockClearHotwire, "Unlock"),
+            makeAct("Cycle Vehicle Seat", "Moves to next free seat", ActionId::CycleVehSeat, "Swap"),
+            makeCyc("Target Seat", "Seat index (-1 driver, 0..2 passengers)", &s.targetSeatIdx, {"Driver (-1)","Front Pass (0)","Rear Left (1)","Rear Right (2)"}),
+            makeAct("Move Into Selected Seat", "PED::SET_PED_INTO_VEHICLE", ActionId::MoveIntoSelectedSeat, "Enter"),
+            makeAct("Warp Into Last Vehicle", "Warps into GET_LAST_DRIVEN_VEHICLE", ActionId::WarpIntoLastVeh, "Warp"),
+            makeAct("Instant Vehicle Rescue (Road+Fix)", "Fixes & snaps vehicle to nearest road node", ActionId::RescueVehToRoad, "Rescue"),
+            makeTog("Vehicle Hood View", "CAMERA::FORCE_HOOD_VIEW", &s.vehHoodView),
+            makeTog("Hero Vehicle Force-HD", "SET_FORCE_HD_VEHICLE", &s.forceHdVehicle)
+        }));
+        v.push_back(makeFld("Security & Radio", "Anti-theft, cop radio unlock", NOD_ICON_HEART, {
+            makeTog("Untargetable & Anti-Theft", "SET_VEHICLE_CAN_BE_TARGETTED(false) + NOT_STEALABLE", &s.untargetableAntiTheft),
+            makeTog("Auto-Unlock Cop FM Radio", "VEHICLE::SET_VEH_HAS_NORMAL_RADIO", &s.autoUnlockCopRadio),
+            makeAct("Unlock FM Radio on This Vehicle", "VEHICLE::SET_VEH_HAS_NORMAL_RADIO(veh, true)", ActionId::UnlockCopFmRadio, "Unlock")
+        }));
+        v.push_back(makeFld("Tow, Cargo & Trains", "Tow truck, cargobob, forklift, trains", NOD_ICON_CAR, {
+            makeAct("Detach Trailer / Tow", "DETACH_VEHICLE_FROM_TRAILER", ActionId::DetachTrailer, "Detach"),
+            makeSldF("Tow Truck Arm Height (<0 def)", "_SET_VEHICLE_TOW_TRUCK_ARM_POSITION", &s.towArmHeight, -0.1f, 1.0f, 0.1f, "%.1f"),
+            makeAct("Hook Nearest Vehicle / Trailer", "_ATTACH_VEHICLE_TO_TOW_WINCH / TRAILER", ActionId::TowHookNearest, "Hook"),
+            makeAct("Release Towed Vehicle", "DETACH_VEHICLE_FROM_ANY_TOW_TRUCK", ActionId::TowRelease, "Release"),
+            makeAct("Deploy/Retract Cargobob Rope", "CREATE/REMOVE_PICK_UP_ROPE_FOR_CARGOBOB", ActionId::CargobobToggleRope, "Rope"),
+            makeAct("Drop Cargobob Slung Cargo", "DETACH_ENTITY_FROM_CARGOBOB", ActionId::CargobobDropCargo, "Drop"),
+            makeSldF("Forklift Fork Height (<0 def)", "SET_FORKLIFT_FORK_HEIGHT", &s.forkliftHeight, -0.1f, 1.0f, 0.1f, "%.1f"),
+            makeSldF("Train Speed (<0 def)", "SET_TRAIN_SPEED + CRUISE_SPEED", &s.trainSpeedOverride, -5.0f, 80.0f, 5.0f, "%.0f m/s"),
+            makeTog("Train Stops at Stations", "SET_TRAIN_STOPS_FOR_STATIONS", &s.trainStopsAtStations),
+            makeTog("Train Destruction Enabled", "SET_TRAIN_DESTRUCTION_ENABLED", &s.trainDestruction),
+            makeAct("Train Leave Station Now", "TRAIN_LEAVE_STATION", ActionId::TrainLeaveStation, "Go"),
+            makeAct("Blow Train Whistle", "_TRIGGER_TRAIN_WHISTLE", ActionId::BlowTrainWhistle, "Horn")
+        }));
+        v.push_back(makeFld("Destruction", "Alarms, burst tyres, detonate", NOD_ICON_BOLT, {
+            makeAct("Trigger Car Alarm", "START_VEHICLE_ALARM", ActionId::TriggerCarAlarm, "Alarm"),
+            makeAct("Burst All Tyres", "SET_VEHICLE_TYRE_BURST(0..5)", ActionId::BurstAllTyres, "Burst"),
+            makeAct("Detonate Aimed Vehicle", "VEHICLE::EXPLODE_VEHICLE on free-aimed car", ActionId::DetonateAimedVeh, "Boom")
+        }));
 
         v.push_back(markNew(makeSec("VEHICLE CUSTOMIZER & TUNING STUDIO")));
-        v.push_back(markNew(makeInf("Chopshop Status", "Current vehicle & compatible part count", [](const HudSnapshot& h) {
-            return std::string(h.chopshopStatus[0] ? h.chopshopStatus : "Enter a vehicle to scan");
+        // Customizer v2 (features/vehicle_customizer_fx.cpp): every list comes from the game's own data for the car
+        // you are in, and every change goes through game natives, so it all works with Scene Safe Mode on.
+        v.push_back(markNew(makeInf("This Vehicle", "Part slots, parts and factory looks the game lists for the car you are in (read when you open the menu in a new car)", [](const HudSnapshot& h) {
+            return std::string(h.custStatus[0] ? h.custStatus : "Get in a vehicle");
         })));
-        v.push_back(markNew(makeAct("Scan Current Vehicle Parts", "Lists every part/accessory compatible with this exact vehicle", ActionId::ChopshopScanVehicle, "Scan")));
-        v.push_back(markNew(makeDynCyc("Compatible Mods & Accessories", "Parts that fit the current vehicle (auto-scanned on entry)", &s.chopshopCompatIdx, &features::g_chopshopCompatLabels)));
-        v.push_back(markNew(makeAct("Install Selected Part", "Installs the selected part on your vehicle", ActionId::ChopshopInstallCompat, "Install")));
-        v.push_back(markNew(makeAct("Remove Selected Part", "Removes the selected part from your vehicle", ActionId::ChopshopRemoveCompat, "Remove")));
-        v.push_back(markNew(makeAct("Install ALL Compatible Parts + Repair", "Installs every compatible part & repairs the vehicle", ActionId::ChopshopInstallAllCompat, "All")));
-        v.push_back(markNew(makeDynCyc("Official Custom Builds", "Rockstar look presets — ones matching your vehicle listed first", &s.chopshopPresetIdx, &features::g_chopshopPresetLabels)));
-        v.push_back(markNew(makeAct("Apply Custom Build", "Applies the selected look preset", ActionId::ChopshopApplyLookPreset, "Apply")));
-        v.push_back(markNew(makeCyc("Quick Paint Swatch (20)", "Curated custom RGB paint swatches", &s.chopshopPaintSwatchIdx, paintSwatchLabels)));
-        v.push_back(markNew(makeAct("Apply Paint Swatch", "Paints primary & secondary with the selected swatch", ActionId::ChopshopApplyPaintSwatch, "Paint")));
-        v.push_back(markNew(makeSldI("Primary Paint Red (Direct)", "Direct CVehicle* shader primary Red (0 - 255)", &s.v2VehPriR, 0, 255, 5, "%d")));
-        v.push_back(markNew(makeSldI("Primary Paint Green (Direct)", "Direct CVehicle* shader primary Green (0 - 255)", &s.v2VehPriG, 0, 255, 5, "%d")));
-        v.push_back(markNew(makeSldI("Primary Paint Blue (Direct)", "Direct CVehicle* shader primary Blue (0 - 255)", &s.v2VehPriB, 0, 255, 5, "%d")));
-        v.push_back(markNew(makeAct("Apply Direct Primary RGB", "Writes exact primary RGB directly to vehicle shader", ActionId::V2VehApplyPriRgb, "Paint")));
-        v.push_back(markNew(makeSldI("Secondary Paint Red (Direct)", "Direct CVehicle* shader secondary Red (0 - 255)", &s.v2VehSecR, 0, 255, 5, "%d")));
-        v.push_back(markNew(makeSldI("Secondary Paint Green (Direct)", "Direct CVehicle* shader secondary Green (0 - 255)", &s.v2VehSecG, 0, 255, 5, "%d")));
-        v.push_back(markNew(makeSldI("Secondary Paint Blue (Direct)", "Direct CVehicle* shader secondary Blue (0 - 255)", &s.v2VehSecB, 0, 255, 5, "%d")));
-        v.push_back(markNew(makeAct("Apply Direct Secondary RGB", "Writes exact secondary RGB directly to vehicle shader", ActionId::V2VehApplySecRgb, "Paint")));
-        v.push_back(markNew(makeTog("30 Hz Rainbow Primary Paint", "Smooth 30 Hz HSV rainbow cycle on primary paint shader", &s.v2VehRainbowDirect)));
-        v.push_back(markNew(makeTog("30 Hz Rainbow Secondary Paint", "Smooth 30 Hz HSV rainbow cycle on secondary paint shader", &s.v2VehRainbowSec)));
-        v.push_back(markNew(makeSldF("Rainbow Cycle Speed", "Speed multiplier for Rainbow Paint & Neon cycles", &s.vehRainbowSpeed, 0.1f, 5.0f, 0.1f, "%.1fx")));
-        v.push_back(markNew(makeTog("Neon Underglow: Left", "Enables real left chassis neon tube", &s.v2NeonLeft)));
-        v.push_back(markNew(makeTog("Neon Underglow: Right", "Enables real right chassis neon tube", &s.v2NeonRight)));
-        v.push_back(markNew(makeTog("Neon Underglow: Front", "Enables real front bumper neon tube", &s.v2NeonFront)));
-        v.push_back(markNew(makeTog("Neon Underglow: Back", "Enables real rear bumper neon tube", &s.v2NeonBack)));
-        v.push_back(markNew(makeSldI("Neon Red", "Chassis neon RGB Red (0 - 255)", &s.v2NeonR, 0, 255, 5, "%d")));
-        v.push_back(markNew(makeSldI("Neon Green", "Chassis neon RGB Green (0 - 255)", &s.v2NeonG, 0, 255, 5, "%d")));
-        v.push_back(markNew(makeSldI("Neon Blue", "Chassis neon RGB Blue (0 - 255)", &s.v2NeonB, 0, 255, 5, "%d")));
-        v.push_back(markNew(makeAct("Apply Neon Channels & Color", "Writes per-channel neon state & RGB directly to vehicle", ActionId::V2VehApplyNeon, "Apply")));
-        v.push_back(markNew(makeTog("30 Hz Rainbow Neon Underglow", "Smooth 30 Hz HSV rainbow cycle on real neon tubes", &s.v2VehRainbowNeon)));
-        v.push_back(markNew(makeSldI("Vehicle Livery Index (-1=None)", "Select vehicle livery index (-1 to 31)", &s.v2VehLiveryIdx, -1, 31, 1, "%d")));
-        v.push_back(markNew(makeAct("Apply Vehicle Livery", "Applies selected livery index directly to vehicle", ActionId::V2VehApplyLivery, "Apply")));
-        v.push_back(markNew(makeSldI("Vehicle Extra Slot (1-12)", "Show/hide body extra slot 1-12", &s.chopshopExtraSlot, 1, 12, 1, "#%d")));
-        v.push_back(markNew(makeAct("Toggle Selected Extra", "Shows / hides the selected vehicle extra", ActionId::ChopshopToggleExtra, "Toggle")));
-        v.push_back(markNew(makeAct("Refill Fuel Tanks (Direct)", "Tops up every fuel tank cell directly on CVehicle*", ActionId::V2VehRefillFuel, "Fill")));
-        v.push_back(markNew(makeAct("Disable Vehicle GPS Tracker", "Clears active police/owner GPS tracker on current vehicle", ActionId::V2VehDisableTracker, "Disable")));
-        v.push_back(markNew(makeTog("Auto-Disable Vehicle Trackers", "Automatically strips GPS trackers whenever entering a vehicle", &s.v2AutoDisableTracker)));
-        v.push_back(markNew(makeAct("Unlock Mission-Locked Vehicle", "Unlocks mission/exclusive doors on current vehicle", ActionId::V2VehUnlockExclusive, "Unlock")));
-        v.push_back(markNew(makeTog("Auto-Unlock Mission Vehicles", "Automatically unlocks mission-exclusive vehicles on entry", &s.v2AutoUnlockExclusive)));
-        v.push_back(markNew(makeCyc("Mod Category to Remove (34)", "Choose any of 34 vehicle mod slots to strip cleanly", &s.v2VehModCatIdx, features::vehicle_customs_v2::modCategoryLabels())));
-        v.push_back(markNew(makeAct("Remove Selected Mod Category", "Removes the selected mod category directly from vehicle", ActionId::V2VehRemoveModCat, "Remove")));
+        v.push_back(markNew(makeTog("Live Preview", "Fits a part or colour as soon as you stop on it in the Part / Colour list, like a real mod shop. Off = only the Install / Apply buttons fit things", &s.custLivePreview)));
+        v.push_back(markNewTree(makeFld("Shades Garage", "20 slots. Saves the car you're in with every part and attached prop, and spawns it back exactly as it was", NOD_ICON_CAR, {
+            makeDynCyc("Garage Slot", "What is saved in each of the 20 slots", &s.garageSlotIdx, &features::g_garageLabels),
+            makeAct("Spawn This Car", "Spawns the saved model in front of you, puts you in it and fits every saved part and prop", ActionId::GarageSpawn, "Spawn"),
+            makeAct("Save Current Car Here", "Saves the car you're in to the selected slot (replaces what was there). File: ShadesPresets\\shades_garage.txt", ActionId::GarageSave, "Save"),
+            makeAct("Empty This Slot", "Deletes the car saved in the selected slot", ActionId::GarageDelete, "Delete")
+        })));
+        v.push_back(markNewTree(makeFld("Unhinged Builds 3.0", "Random Build 2.0 plus world props stuck on the car, and body swaps (drive a train)", NOD_ICON_BOLT, {
+            makeAct("Random Build 3.0", "A Random Build 2.0 (parts from every vehicle in the game) plus random props attached to the car", ActionId::CustRandomBuild3, "Roll"),
+            makeSldI("Prop Count", "How many props a roll attaches", &s.custPropCount, 1, 24, 1, "%d"),
+            makeAct("Roll Props Only", "New random props on the roof, bonnet, boot, sides and bumpers. Parts are left alone", ActionId::CustPropsRoll, "Roll"),
+            makeCyc("Body", "Which kind of vehicle the car turns into", &s.custBodyIdx, {"Train","Bus","Truck","Boat","Plane","Helicopter","Tank","Any Vehicle"}),
+            makeAct("Body Swap", "Your car wears a random vehicle of that kind: it is attached to the car and the car itself is hidden. You still drive the car underneath", ActionId::CustBodySwap, "Swap"),
+            makeAct("Remove Props & Body", "Deletes everything attached by these buttons and shows the car again", ActionId::CustPropsClear, "Remove")
+        })));
+        v.push_back(markNewTree(makeFld("Parts Shop", "Every part that fits this car: body kit, wheels, lights, interior, engine, accessories", NOD_ICON_WRENCH, {
+            makeDynCyc("Category", "Part category and how many slots this car has in it. System (careful) holds handling, drive, tracker and chassis slots - changing those can break the car", &s.custGroupIdx, &features::g_custGroupLabels),
+            makeDynCyc("Slot", "Part slot (named from the game's own slot names): (options that fit) - what is fitted now", &s.custSlotIdx, &features::g_custSlotLabels),
+            makeDynCyc("Part", "[ON] = fitted now, (original) = what the car came with. The game gives no part names, so parts are Option 1..N; colours show their real colour. Live Preview fits as you stop on one", &s.custPartIdx, &features::g_custPartLabels),
+            makeInf("Fitted Now", "The part in the selected slot right now", [](const HudSnapshot& h) { return std::string(h.custSlotInfo); }),
+            makeAct("Install Part", "Fits the selected part in this slot", ActionId::CustInstallPart, "Install"),
+            makeAct("Random Part", "Fits a random part from this slot", ActionId::CustRandomPart, "Roll"),
+            makeAct("Empty This Slot", "Takes the part off. Some slots then show nothing at all - Quick Builds > Undo All Changes puts it back", ActionId::CustRemovePart, "Remove")
+        })));
+        v.push_back(markNewTree(makeFld("Paint & Colours", "Paint, trim, rim, interior, tint and neon colours with the game's own swatches", NOD_ICON_STAR, {
+            makeDynCyc("Colour Slot", "Which colour to change: (colours) - current colour", &s.custPaintSlotIdx, &features::g_custPaintSlotLabels),
+            makeDynCyc("Colour", "Colour name and its swatch (#RRGGBB). [ON] = current", &s.custPaintIdx, &features::g_custPaintLabels),
+            makeInf("Current Colour", "The colour in the selected colour slot right now", [](const HudSnapshot& h) { return std::string(h.custPaintInfo); }),
+            makeAct("Apply Colour", "Paints the selected colour", ActionId::CustApplyPaint, "Paint"),
+            makeAct("Random Colours", "A random colour in every colour slot", ActionId::CustRandomPaint, "Roll")
+        })));
+        v.push_back(markNewTree(makeFld("Factory Looks", "Complete official looks the game has for this car (paint, parts and wheels at once)", NOD_ICON_CAR, {
+            makeDynCyc("Look", "Official looks for this vehicle model", &s.custLookIdx, &features::g_custLookLabels),
+            makeAct("Apply Look", "Applies the selected factory look", ActionId::CustApplyLook, "Apply"),
+            makeAct("Random Look", "Applies a random factory look", ActionId::CustRandomLook, "Roll")
+        })));
+        v.push_back(markNewTree(makeFld("Quick Builds & Saved Builds", "Max performance, random builds, undo, and up to 10 saved builds", NOD_ICON_BOLT, {
+            makeAct("Max Performance", "Top option in the engine, transmission, brakes, boost, induction and armour slots", ActionId::CustMaxPerformance, "Max"),
+            makeAct("Random Full Build (Legacy)", "A random part and colour in every named slot, from this car's own parts (system, wear and unnamed slots are left alone)", ActionId::CustRandomBuild, "Roll"),
+            makeAct("Random Build 2.0 (Experimental)", "Every named slot gets a random part from EVERY vehicle in the game (the game's global part table), forced on with no fit check. Parts made for other cars may not show; ShadesScene.log says what took", ActionId::CustRandomBuild2, "Roll"),
+            makeAct("Undo All Changes", "Puts back every part that was on the car when the customizer first read it", ActionId::CustUndoAll, "Undo"),
+            makeSldI("Build Slot", "Which saved build Save / Load uses", &s.custBuildSlot, 1, 10, 1, "#%d"),
+            makeAct("Save Build", "Saves every fitted part of this car (ShadesPresets\\vehicle_builds.txt)", ActionId::CustSaveBuild, "Save"),
+            makeAct("Load Build", "Fits a saved build. Parts that don't fit this car are skipped", ActionId::CustLoadBuild, "Load"),
+            makeAct("Rescan This Vehicle", "Reads the part lists again", ActionId::CustScan, "Scan")
+        })));
+        {
+            std::vector<MenuItem> pv;
+            pv.push_back(makeInf("This Vehicle", "Its model, whether it has a tracker, and whether it has a siren", [](const HudSnapshot& h) { return std::string(h.pvStatus); }));
+            pv.push_back(makeAct("Add Police Siren", "Gives the vehicle you're in a police siren, lights and sound: the horn turns it on and off, as in a police car. Cars and motorbikes; its look doesn't change. The first time it may look for the game's siren parts for a few seconds", ActionId::PvAddSiren, "Add"));
+            pv.push_back(makeAct("Remove Siren Parts", "Takes the four siren parts off again", ActionId::PvRemoveSiren, "Remove"));
+            pv.push_back(makeAct("Remove Tracker (Real)", "Takes the tracker part off with the game's own remove call (every tracker type), checks the tracker slot, and if it's still tracked puts the car on one of its model's tracker-free presets. Checked again 1.5 s and 5 s later", ActionId::PvRemoveTrackers, "Remove"));
+            pv.push_back(makeDynCyc("Police & Service Version", "Police, coast guard, military and taxi versions: in GTA VI they're the plain model with a service preset (kit, lightbar, siren, livery)", &s.pvVersionIdx, &features::police_vehicles::g_versionLabels));
+            pv.push_back(makeAct("Make My Car This Version", "Turns the car you're in into the chosen version (it must be that model). Press again for the version's next look", ActionId::PvApplyVersion, "Apply"));
+            pv.push_back(makeAct("Spawn This Version", "Spawns the chosen version in front of you", ActionId::PvSpawnVersion, "Spawn"));
+            pv.push_back(makeTog("Versions Without Tracker", "Police & Service versions you make or spawn get their tracker taken off (they keep their look)", &s.pvTrackerFreeSpawns));
+            pv.push_back(makeTog("Unlimited Nitrous", "The shop's nitrous part (fitted if the car has none) kept full while you drive: fire it with L3 or the horn key", &s.pvNitrous));
+            pv.push_back(makeAct("Fill Nitrous", "Fills the nitrous of the car you're in once", ActionId::PvNitrousFill, "Fill"));
+            v.push_back(markNewTree(makeFld("Police, Siren & Tracker", "A police siren on any car, real tracker removal, police / taxi / military versions, unlimited nitrous", NOD_ICON_CAR, std::move(pv))));
+        }
+        v.push_back(markNewTree(makeFld("Repair, Clean & Extras", "Repair and wash, fuel, body extras, trackers and mission locks", NOD_ICON_HEART, {
+            makeAct("Repair & Wash", "Fixes all damage and cleans dirt, mud, the interior and decals", ActionId::CustRepairWash, "Fix"),
+            makeAct("Refill Fuel Tanks (Direct)", "Tops up every fuel tank cell directly on CVehicle*", ActionId::V2VehRefillFuel, "Fill"),
+            makeSldI("Vehicle Extra Slot (1-12)", "Show/hide body extra slot 1-12", &s.chopshopExtraSlot, 1, 12, 1, "#%d"),
+            makeAct("Toggle Selected Extra", "Shows / hides the selected vehicle extra", ActionId::ChopshopToggleExtra, "Toggle"),
+            makeAct("Disable Vehicle GPS Tracker", "Clears active police/owner GPS tracker on current vehicle", ActionId::V2VehDisableTracker, "Disable"),
+            makeTog("Auto-Disable Vehicle Trackers", "Automatically strips GPS trackers whenever entering a vehicle", &s.v2AutoDisableTracker),
+            makeAct("Unlock Mission-Locked Vehicle", "Unlocks mission/exclusive doors on current vehicle", ActionId::V2VehUnlockExclusive, "Unlock"),
+            makeTog("Auto-Unlock Mission Vehicles", "Automatically unlocks mission-exclusive vehicles on entry", &s.v2AutoUnlockExclusive)
+        })));
+        v.push_back(makeFld("Custom RGB, Rainbow & Neon (Safe Mode Off)", "Old direct engine writes: any RGB paint, rainbow cycles, neon tubes, livery index. Blocked while Scene Safe Mode is ON", NOD_ICON_WRENCH, {
+            makeSldI("Primary Paint Red (Direct)", "Direct CVehicle* shader primary Red (0 - 255)", &s.v2VehPriR, 0, 255, 5, "%d"),
+            makeSldI("Primary Paint Green (Direct)", "Direct CVehicle* shader primary Green (0 - 255)", &s.v2VehPriG, 0, 255, 5, "%d"),
+            makeSldI("Primary Paint Blue (Direct)", "Direct CVehicle* shader primary Blue (0 - 255)", &s.v2VehPriB, 0, 255, 5, "%d"),
+            makeAct("Apply Direct Primary RGB", "Writes exact primary RGB directly to vehicle shader", ActionId::V2VehApplyPriRgb, "Paint"),
+            makeSldI("Secondary Paint Red (Direct)", "Direct CVehicle* shader secondary Red (0 - 255)", &s.v2VehSecR, 0, 255, 5, "%d"),
+            makeSldI("Secondary Paint Green (Direct)", "Direct CVehicle* shader secondary Green (0 - 255)", &s.v2VehSecG, 0, 255, 5, "%d"),
+            makeSldI("Secondary Paint Blue (Direct)", "Direct CVehicle* shader secondary Blue (0 - 255)", &s.v2VehSecB, 0, 255, 5, "%d"),
+            makeAct("Apply Direct Secondary RGB", "Writes exact secondary RGB directly to vehicle shader", ActionId::V2VehApplySecRgb, "Paint"),
+            makeTog("30 Hz Rainbow Primary Paint", "Smooth 30 Hz HSV rainbow cycle on primary paint shader", &s.v2VehRainbowDirect),
+            makeTog("30 Hz Rainbow Secondary Paint", "Smooth 30 Hz HSV rainbow cycle on secondary paint shader", &s.v2VehRainbowSec),
+            makeSldF("Rainbow Cycle Speed", "Speed multiplier for Rainbow Paint & Neon cycles", &s.vehRainbowSpeed, 0.1f, 5.0f, 0.1f, "%.1fx"),
+            makeTog("Neon Underglow: Left", "Enables real left chassis neon tube", &s.v2NeonLeft),
+            makeTog("Neon Underglow: Right", "Enables real right chassis neon tube", &s.v2NeonRight),
+            makeTog("Neon Underglow: Front", "Enables real front bumper neon tube", &s.v2NeonFront),
+            makeTog("Neon Underglow: Back", "Enables real rear bumper neon tube", &s.v2NeonBack),
+            makeSldI("Neon Red", "Chassis neon RGB Red (0 - 255)", &s.v2NeonR, 0, 255, 5, "%d"),
+            makeSldI("Neon Green", "Chassis neon RGB Green (0 - 255)", &s.v2NeonG, 0, 255, 5, "%d"),
+            makeSldI("Neon Blue", "Chassis neon RGB Blue (0 - 255)", &s.v2NeonB, 0, 255, 5, "%d"),
+            makeAct("Apply Neon Channels & Color", "Writes per-channel neon state & RGB directly to vehicle", ActionId::V2VehApplyNeon, "Apply"),
+            makeTog("30 Hz Rainbow Neon Underglow", "Smooth 30 Hz HSV rainbow cycle on real neon tubes", &s.v2VehRainbowNeon),
+            makeSldI("Vehicle Livery Index (-1=None)", "Select vehicle livery index (-1 to 31)", &s.v2VehLiveryIdx, -1, 31, 1, "%d"),
+            makeAct("Apply Vehicle Livery", "Applies selected livery index directly to vehicle", ActionId::V2VehApplyLivery, "Apply")
+        }));
 
         v.push_back(markNew(makeSec("LIVE VEHICLE HANDLING STUDIO (CHandlingData)")));
-        v.push_back(markNew(makeInf("Live CHandlingData RAM", "Disassembly-verified direct physComp + transComp + handlingData values", [](const HudSnapshot& h) {
+        v.push_back(markNew(makeInf("Live CHandlingData RAM", "Speed, grip, top speed and gravity of the car you are in, read live", [](const HudSnapshot& h) {
             return std::string(h.metaVehReadout);
         })));
-        v.push_back(markNew(makeTog("Enable Live Handling Studio", "Writes verified CHandlingData RAM + physics tuning with auto stock snapshot", &s.metaVehLiveEnabled)));
-        v.push_back(markNew(makeSldF("Current Vehicle Scale (Native)", "Resizes your current vehicle live via fwEntity::SetMatrix (+0x5C/+0x6C)", &s.liveVehScale, 0.25f, 4.00f, 0.05f, "%.2fx")));
-        v.push_back(markNew(makeSldF("Live Grip Multiplier (+0x444)", "Direct physComp grip (0.2x drift ice -> 5.0x F1 glue)", &s.metaVehGripMult, 0.2f, 5.0f, 0.1f, "%.2fx")));
-        v.push_back(markNew(makeSldF("Live Top Speed Mod (+0x460)", "Direct physComp top speed modifier (0.2x - 5.0x)", &s.metaVehTopSpeedMod, 0.2f, 5.0f, 0.1f, "%.2fx")));
-        v.push_back(markNew(makeSldF("Live Transmission Speed (+0x8C)", "Direct transmission speed multiplier (0.2x - 4.0x)", &s.metaVehTransSpeed, 0.2f, 4.0f, 0.1f, "%.2fx")));
-        v.push_back(markNew(makeSldF("Flat Max Velocity (+0x9C, 0=Stock)", "Direct CHandlingData fInitialDriveMaxFlatVel override (m/s)", &s.metaVehFlatMaxVel, 0.0f, 220.0f, 5.0f, "%.0f m/s")));
-        v.push_back(markNew(makeSldF("True Vehicle Gravity (m/s^2)", "Direct set_veh_gravity (0=Zero-G, 1.6=Moon, 9.8=Earth, 22=F1)", &s.metaVehGravity, -15.0f, 30.0f, 0.5f, "%.1f")));
-        v.push_back(markNew(makeSldF("Longitudinal Accel Boost", "Extra forward drive thrust while holding throttle (0 - 40)", &s.metaVehAccelBoost, 0.0f, 40.0f, 1.0f, "+%.0f")));
-        v.push_back(markNew(makeSldF("Brake Force Multiplier", "High-bite carbon ceramic braking boost (1.0x - 5.0x)", &s.metaVehBrakeBoost, 1.0f, 5.0f, 0.2f, "%.1fx")));
-        v.push_back(markNew(makeSldF("Aero Speed Downforce", "Speed-scaled vertical downforce gluing tires to asphalt", &s.metaVehDownforce, 0.0f, 30.0f, 1.0f, "%.0f")));
-        v.push_back(markNew(makeSldF("Rear Drift Slip Assist", "Controlled lateral rear slip when steering at speed", &s.metaVehDriftSlip, 0.0f, 3.0f, 0.1f, "%.1fx")));
-        v.push_back(markNew(makeAct("Apply Handling to Vehicle Now", "Immediately writes all CHandlingData sliders to current vehicle", ActionId::MetaHandlingApply, "Apply")));
-        v.push_back(markNew(makeAct("Reset Vehicle Handling to Stock", "Restores exact snapshotted vanilla RAM bytes & gravity", ActionId::MetaHandlingResetStock, "Stock")));
-        v.push_back(markNew(makeAct("Handling Preset: Street Drift", "0.42x grip + rear slip assist + throttle kick", ActionId::MetaHandlingPresetDrift, "Drift")));
-        v.push_back(markNew(makeAct("Handling Preset: F1 Aero Downforce", "3.2x grip + 16.5 gravity + 22 downforce + instant brakes", ActionId::MetaHandlingPresetF1, "F1 Aero")));
-        v.push_back(markNew(makeAct("Handling Preset: Hypercar 400 MPH", "3.8x top speed + 180 m/s flat vel + 28 accel boost", ActionId::MetaHandlingPresetHyper, "400 MPH")));
-        v.push_back(markNew(makeAct("Handling Preset: Moon Buggy", "1.62 m/s^2 lunar gravity for massive low-G jumps", ActionId::MetaHandlingPresetMoon, "Moon")));
-        v.push_back(markNew(makeAct("Handling Preset: Zero-G Hover", "0.0 gravity float & mid-air cruise", ActionId::MetaHandlingPresetZeroG, "Zero-G")));
-        v.push_back(markNew(makeAct("Handling Preset: Heavy Tank", "3.5x grip + 22 gravity + invincible armor", ActionId::MetaHandlingPresetTank, "Tank")));
-        v.push_back(markNew(makeSldI("Handling JSON Preset Slot (1-10)", "Save/load slot in scripts\\ShadesPresets\\handling_N.json", &s.metaVehPresetSlot, 1, 10, 1, "Slot %d")));
-        v.push_back(markNew(makeAct("Save Handling Preset JSON", "Exports current handling build to shareable JSON", ActionId::MetaHandlingSaveJson, "Save JSON")));
-        v.push_back(markNew(makeAct("Load Handling Preset JSON", "Imports saved handling preset JSON & enables live tuning", ActionId::MetaHandlingLoadJson, "Load JSON")));
+        v.push_back(markNew(makeTog("Enable Live Handling Studio", "Applies everything below to whatever car you drive; leaving the car or switching off puts its own values back", &s.metaVehLiveEnabled)));
+        v.push_back(makeFld("Engine & Speed", "Power, top speed, launch control, speed cap", NOD_ICON_BOLT, {
+            markNew(makeSldF("Studio: Engine Power", "The game's power multiplier (1.0 = stock)", &s.vehPowerMult, 0.5f, 10.0f, 0.25f, "%.2fx")),
+            markNew(makeSldF("Top Speed Boost (%)", "The game's own top speed modifier: -90% to +100%", &s.metaVehTopSpeedPct, -90.0f, 100.0f, 5.0f, "%+.0f%%")),
+            markNew(makeSldF("Longitudinal Accel Boost", "Extra thrust while you press the throttle (keyboard or controller)", &s.metaVehAccelBoost, 0.0f, 40.0f, 1.0f, "+%.0f")),
+            markNew(makeTog("Launch Control", "Stopped: hold brake + gas to charge, let go of the brake to launch", &s.metaVehLaunchControl)),
+            markNew(makeTog("Remove Speed Cap", "Lifts the game's maximum speed limit for this car", &s.metaVehNoSpeedCap)),
+        }));
+        v.push_back(makeFld("Grip & Steering", "Tyre grip, drift tyres, turn-in, drift assist", NOD_ICON_CAR, {
+            markNew(makeSldF("Tyre Grip", "How much the car slides: 0.3 = ice, 1 = stock, 3+ = glued to the road", &s.metaVehGripMult, 0.1f, 5.0f, 0.05f, "%.2fx")),
+            markNew(makeTog("Drift Tyres", "Low-grip tyres: about 60% grip, slides come easy", &s.metaVehDriftTyres)),
+            markNew(makeSldF("Steering Boost", "The car turns faster while you steer (1 = noticeably sharper, 3 = go-kart)", &s.metaVehSteerBoost, 0.0f, 3.0f, 0.1f, "%.1f")),
+            markNew(makeSldF("Rear Drift Slip Assist", "Steer hard at speed and the tail lets go and swings out", &s.metaVehDriftSlip, 0.0f, 3.0f, 0.1f, "%.1f")),
+            markNew(makeSldF("Stability Control", "Less body roll and bounce, no unwanted spins, slides settle when you go straight", &s.metaVehStability, 0.0f, 1.0f, 0.05f, "%.2f")),
+        }));
+        v.push_back(makeFld("Brakes, Aero & Gravity", "Brake bite, downforce, gravity, air control", NOD_ICON_WRENCH, {
+            markNew(makeSldF("Brake Force Multiplier", "Extra braking on top of the car's own: 2x = +7 m/s2, 5x = +28 m/s2 (reversing untouched)", &s.metaVehBrakeBoost, 1.0f, 5.0f, 0.1f, "%.1fx")),
+            markNew(makeSldF("Aero Speed Downforce", "More grip and road hold the faster you go (full effect from ~125 km/h; jumps stay jumps)", &s.metaVehDownforce, 0.0f, 30.0f, 1.0f, "%.0f")),
+            markNew(makeSldF("Vehicle Gravity (m/s^2)", "This car's gravity: 0 float, 1.6 Moon, 9.8 Earth, 22 heavy, below 0 falls up", &s.metaVehGravity, -15.0f, 30.0f, 0.2f, "%.1f")),
+            markNew(makeTog("Air Control", "In the air, steer to spin and push forward/back to flip", &s.metaVehAirControl)),
+            markNew(makeSldF("Current Vehicle Scale (Native)", "Resizes your current vehicle live", &s.liveVehScale, 0.25f, 4.00f, 0.05f, "%.2fx")),
+        }));
+        v.push_back(makeFld("Presets & Saves", "One-press builds, save and load your own", NOD_ICON_STAR, {
+            markNew(makeAct("Handling Preset: Street Drift", "Low grip, drift tyres, drift assist, launch control", ActionId::MetaHandlingPresetDrift, "Drift")),
+            markNew(makeAct("Handling Preset: F1 Aero Downforce", "3x grip, heavy downforce, strong brakes, sharp steering", ActionId::MetaHandlingPresetF1, "F1")),
+            markNew(makeAct("Handling Preset: Hypercar 400 MPH", "6x power, +100% top speed, no speed cap", ActionId::MetaHandlingPresetHyper, "Hyper")),
+            markNew(makeAct("Handling Preset: Moon Buggy", "Lunar gravity with air control", ActionId::MetaHandlingPresetMoon, "Moon")),
+            markNew(makeAct("Handling Preset: Zero-G Hover", "No gravity, air control", ActionId::MetaHandlingPresetZeroG, "Zero-G")),
+            markNew(makeAct("Handling Preset: Heavy Tank", "Heavy, grippy, slow and invincible", ActionId::MetaHandlingPresetTank, "Tank")),
+            markNew(makeAct("Apply Handling to Vehicle Now", "Switches the studio on and writes everything now", ActionId::MetaHandlingApply, "Apply")),
+            markNew(makeAct("Reset Vehicle Handling to Stock", "Puts this car's own values back and clears the studio", ActionId::MetaHandlingResetStock, "Stock")),
+            markNew(makeSldI("Handling JSON Preset Slot (1-10)", "Save/load slot in scripts\\ShadesPresets\\handling_N.json", &s.metaVehPresetSlot, 1, 10, 1, "Slot %d")),
+            markNew(makeAct("Save Handling Preset JSON", "Saves every studio setting to the slot", ActionId::MetaHandlingSaveJson, "Save")),
+            markNew(makeAct("Load Handling Preset JSON", "Loads the slot and switches the studio on", ActionId::MetaHandlingLoadJson, "Load")),
+        }));
+        // Regroup (2026-12-13): the six old pages become six by-purpose pages. Items are built above under their old
+        // section; here each is moved to its new page by label. Loose items of an old page that have no entry of
+        // their own are wrapped in one folder named after that page.
+        {
+            static const char* const kPages[6] = { "GARAGE & BUILDS", "CUSTOMIZE", "PERFORMANCE & HANDLING",
+                                                   "PROTECTION & REPAIR", "FUN & CHAOS", "DOORS, SEATS & UTILITY" };
+            struct Move { const char* label; int page; };
+            static const Move kMoves[] = {
+                { "Shades Garage", 0 }, { "Unhinged Builds 3.0", 0 }, { "Quick Builds & Saved Builds", 0 },
+                { "This Vehicle", 1 }, { "Live Preview", 1 }, { "Parts Shop", 1 }, { "Paint & Colours", 1 }, { "Factory Looks", 1 },
+                { "Police, Siren & Tracker", 1 }, { "Lights & Sirens", 1 }, { "Upgrades", 1 }, { "Wear, Dirt & Looks", 1 },
+                { "Custom RGB, Rainbow & Neon (Safe Mode Off)", 1 },
+                { "Boost & Speed", 2 }, { "Brakes, Gears & Grip", 2 }, { "Cruise & Autopilot", 2 },
+                { "Protection", 3 }, { "Auto Care", 3 }, { "Repair & Clean Now", 3 }, { "Repair, Clean & Extras", 3 },
+                { "Stunts", 4 }, { "Fly, Ghost & Water", 4 }, { "Ram & Mayhem", 4 }, { "Destruction", 4 },
+                { "Doors, Windows & Roof", 5 }, { "Seats, Engine & Keys", 5 }, { "Security & Radio", 5 },
+                { "Tow, Cargo & Trains", 5 }, { "Boats & Aircraft", 5 }
+            };
+            struct Wrap { const char* sec; const char* title; const char* sub; int page; };
+            static const Wrap kWraps[] = {
+                { "VEHICLE AI & ANCHORS", "Vehicle AI & Anchors", "Anchor any vehicle and boss traffic and boats around", 4 },
+                { "LIVE VEHICLE HANDLING STUDIO (CHandlingData)", "Handling Editor", "Power, top speed, grip, steering, gravity and presets", 2 }
+            };
+            std::vector<MenuItem> pages[6];
+            std::vector<MenuItem> wrapKids[2];
+            std::string sec;
+            for (MenuItem& it : v) {
+                if (it.type == ItemType::Section) { sec = it.label; continue; }
+                int page = -1;
+                for (const Move& m : kMoves) if (std::strcmp(it.label, m.label) == 0) { page = m.page; break; }
+                if (page >= 0) { pages[page].push_back(std::move(it)); continue; }
+                int w = -1;
+                for (int k = 0; k < 2; ++k) if (sec == kWraps[k].sec) w = k;
+                if (w >= 0) wrapKids[w].push_back(std::move(it));
+                else pages[5].push_back(std::move(it));   // anything new and unlisted stays reachable
+            }
+            for (int k = 0; k < 2; ++k)
+                if (!wrapKids[k].empty())
+                    pages[kWraps[k].page].push_back(makeFld(kWraps[k].title, kWraps[k].sub, NOD_ICON_CAR, std::move(wrapKids[k])));
+            v.clear();
+            for (int pg = 0; pg < 6; ++pg) {
+                if (pages[pg].empty()) continue;
+                v.push_back(makeSec(kPages[pg]));
+                for (MenuItem& it : pages[pg]) v.push_back(std::move(it));
+            }
+        }
         g_tabs.push_back(std::move(tab));
     }
 
@@ -1820,11 +2384,15 @@ void buildMenuTreeLocked() {
         v.push_back(makeCyc("World Gravity", "WORLD::SET_GRAVITY_LEVEL", &s.worldGravityIdx, {"Normal","Low","Moon","Zero"}));
         v.push_back(makeSldF("AI Melee Damage Scale", "PED::SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER", &s.aiMeleeDamageScale, 0.0f, 3.0f, 0.1f, "%.1fx"));
         v.push_back(makeTog("City Far-Lights Blackout", "WORLD::SET_FAR_ARTIFICIAL_LIGHTS_DISABLED", &s.cityBlackout));
-        v.push_back(makeCyc("Traffic Chaos Mode", "Nearby traffic speeders, swerve, out-of-control or eject", &s.trafficChaosIdx, {"Off","Reckless Speeders","All Cars Swerve","Out-of-Control","Pit-Crew Turbo","Eject Drivers"}));
-        v.push_back(makeTog("Quicksand Traffic (2 m/s Cap)", "ENTITY::SET_ENTITY_MAX_SPEED(2.0f) on nearby traffic", &s.quicksandTraffic));
-        v.push_back(makeTog("Foliage & Brush Clearer Aura", "WORLD::ADD_VEG_MODIFIER_SPHERE(18m)", &s.foliageClearerAura));
-        v.push_back(makeTog("Calm City (Suppress Shocking)", "SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME", &s.calmCity));
-        v.push_back(makeTog("Make All Random NPCs Flee", "PLAYER::SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME", &s.allPedsFlee));
+        v.push_back(makeCyc("Traffic Chaos Mode", "What happens to every NPC-driven car around you", &s.trafficChaosIdx, {"Off","Reckless Speeders","All Cars Swerve","Out-of-Control","Pit-Crew Turbo","Eject Drivers","Kamikaze (Chase You)","Bunny Hop Traffic","Reverse Gear","Moon Traffic (Float)","Spin Cycle","Rocket Launch","Explode on Impact","Burnouts Everywhere","Alarm Chorus","Bumper Cars"}));
+        v.push_back(markNew(makeSldF("Traffic Chaos Range", "How far from you Traffic Chaos reaches", &s.trafficChaosRange, 30.0f, 400.0f, 10.0f, "%.0f m")));
+        v.push_back(makeTog("Quicksand Traffic (2 m/s Cap)", "Nearby traffic can't go faster than walking speed", &s.quicksandTraffic));
+        v.push_back(makeTog("Foliage & Brush Clearer Aura", "Grass, bushes and small plants around you disappear as you walk (follows you)", &s.foliageClearerAura));
+        v.push_back(markNew(makeCyc("Foliage Clearer Effect", "What happens to plants inside the aura", &s.foliageEffectIdx, {"Remove","Flatten","Blow Apart","Push Aside"})));
+        v.push_back(markNew(makeSldF("Foliage Clearer Radius", "Size of the aura", &s.foliageRadius, 5.0f, 80.0f, 5.0f, "%.0f m")));
+        v.push_back(makeTog("Calm City (Suppress Shocking)", "People stop panicking: no reactions to gunfire or crashes, and anyone fleeing or fighting near you goes back to walking around", &s.calmCity));
+        v.push_back(makeTog("Make All Random NPCs Flee", "Every random person near you runs away from you (not your crew or mission characters)", &s.allPedsFlee));
+        v.push_back(markNew(makeSldF("Flee / Calm Range", "How far from you Flee and Calm City reach", &s.crowdControlRange, 30.0f, 250.0f, 10.0f, "%.0f m")));
 
         v.push_back(markNew(makeSec("STORY MISSION LAUNCHER (145 MISSIONS)")));
         v.push_back(markNew(makeInf("Active Mission", "The story mission running right now, or what happened to the last one you started", [](const HudSnapshot& h) {
@@ -1855,6 +2423,74 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeDynCyc("Select Macro Script (.ms)", "Choose a .ms macro script to execute step-by-step", &s.v2MacroIdx, &features::world_missions::g_macroLabels)));
         v.push_back(markNew(makeAct("Run Selected Macro Script", "Executes the chosen .ms macro script asynchronously (zero stall)", ActionId::V2MacroRun, "Run")));
         v.push_back(markNew(makeAct("Stop Running Macro", "Immediately halts the currently active .ms macro script", ActionId::V2MacroStop, "Stop")));
+
+        v.push_back(markNew(makeSec("LUA SCRIPTS (.LUA)")));
+        v.push_back(markNew(makeInf("Lua Scripts", "Which scripts from scripts\\ShadesScripts\\lua are running", [](const HudSnapshot& h) {
+            return std::string(h.luaStatus);
+        })));
+        v.push_back(markNew(makeInf("Last Lua Event", "Last start, stop, finish or error (full errors go to the ScriptHookVI log)", [](const HudSnapshot& h) {
+            return std::string(h.luaLastEvent);
+        })));
+        v.push_back(markNew(makeAct("Scan scripts\\ShadesScripts\\lua", "Looks for new or removed .lua files", ActionId::LuaScriptsRescan, "Scan")));
+        v.push_back(markNew(makeDynCyc("Lua Script", "Pick a .lua script. Running ones are marked (running)", &s.luaScriptIdx, &features::lua_scripts::g_luaLabels)));
+        v.push_back(markNew(makeAct("Run Selected Script", "Starts the script. It runs alongside the game and pauses at wait(); a script that never waits is stopped automatically", ActionId::LuaScriptRun, "Run")));
+        v.push_back(markNew(makeAct("Stop Selected Script", "Stops the selected script right away", ActionId::LuaScriptStop, "Stop")));
+        v.push_back(markNew(makeAct("Reload Selected Script", "Stops it if running, reads the file again and starts it", ActionId::LuaScriptReload, "Reload")));
+        v.push_back(markNew(makeAct("Stop All Lua Scripts", "Stops every running Lua script", ActionId::LuaScriptStopAll, "Stop All")));
+
+        v.push_back(markNew(makeSec("ADDONS")));
+        v.push_back(markNew(makeInf("Addons Loaded", "Addons made for Kerosene's addon API, loaded from scripts\\ShadesAddons. Each one is its own DLL with its own licence and settings folder", [](const HudSnapshot&) {
+            return features::addon_host::statusText();
+        })));
+        {
+            std::vector<features::addon_host::UiRow> rows;
+            features::addon_host::describe(rows);
+            for (const auto& r : rows) v.push_back(markNew(addonRowToItem(r)));
+        }
+
+        v.push_back(markNew(makeSec("IN-GAME PHONE")));
+        v.push_back(markNew(makeInf("Phone Status", "What Phone Landscape is doing right now", [](const HudSnapshot& h) {
+            return std::string(h.phoneStatus);
+        })));
+        v.push_back(markNew(makeTog("Phone Landscape", "Turns the phone in your hand sideways while it is out (idea from Pocket-iOS). Hooks one game function the first time you switch it on", &s.phoneLandscape)));
+
+        v.push_back(markNew(makeSec("SKIN SWAP (ANY CHARACTER)")));
+        v.push_back(markNew(makeCyc("Swap Who", "The person you aim at (or the closest one), everyone around you, or yourself", &s.skinTargetIdx, { "Aimed / Nearest", "Everyone Nearby (25 m)", "Myself" })));
+        v.push_back(markNew(makeCyc("Swap Method", "Mesh Swap keeps the same character (skeleton, walking, driving, missions, cutscenes) and only swaps the body parts - people of the same body type only. Replace Body spawns a new character (any model, animals too). Auto uses Mesh Swap whenever it can", &s.skinMethodIdx, { "Auto", "Mesh Swap (Keeps Rig)", "Replace Body" })));
+        v.push_back(markNew(makeCyc("New Skin From", "Which list the new look comes from", &s.skinSrcKind, { "Story Characters", "NPC List", "Animal List", "Random Person", "Random Animal" })));
+        v.push_back(markNew(makeCyc("Story Character", "Used when New Skin From = Story Characters", &s.skinStoryIdx, charSwapLabels)));
+        v.push_back(markNew(makeDynCyc("NPC Skin (Searchable)", "Used when New Skin From = NPC List", &s.skinNpcIdx, &features::spawner::g_allNpcLabels)));
+        v.push_back(markNew(makeDynCyc("Animal Skin (Searchable)", "Used when New Skin From = Animal List (also picks the animal for the morphs below)", &s.skinAnimalIdx, &features::spawner::g_allAnimalLabels)));
+        v.push_back(markNew(makeAct("Swap Their Skin", "Mesh Swap: their head, body, skin, hair and clothes become the new model's on the same character. Replace Body: a new character takes their spot, seat, health and group", ActionId::SkinSwapTarget, "Swap")));
+        v.push_back(markNew(makeAct("Undo Last Swap", "Puts the last swapped character's own body back (or brings the original character back after Replace Body)", ActionId::SkinSwapUndoLast, "Undo")));
+
+        v.push_back(markNew(makeSec("UNHINGED MORPHS (EXPERIMENTAL)")));
+        v.push_back(makeFld("Animal Fusions", "Animalize, beast heads, totem stacks, centaurs", NOD_ICON_STAR, {
+            markNew(makeAct("Animalize", "Turns the person you aim at into an animal on the spot (random animal, or the Animal Skin above when New Skin From = Animal List)", ActionId::MorphAnimalize, "Morph")),
+            markNew(makeAct("Beast Head", "A shrunken animal rides on their head wherever they go", ActionId::MorphBeastHead, "Morph")),
+            markNew(makeAct("Totem Stack", "Stacks three shrunken random animals on their head", ActionId::MorphTotem, "Stack")),
+            markNew(makeAct("Centaur", "Fuses the person onto the back of a big animal that wanders off with them", ActionId::MorphCentaur, "Morph")),
+            markNew(makeTog("Animal Plague", "Every few seconds the closest person near you turns into a random animal", &s.morphAnimalPlague)),
+        }));
+        v.push_back(makeFld("Body Warps", "Giants, tiny people, stretched, squashed, glitching bodies", NOD_ICON_STAR, {
+            markNew(makeSldF("Glitch Intensity", "How strong every warp below is", &s.morphIntensity, 0.2f, 2.0f, 0.1f, "%.1fx")),
+            markNew(makeCyc("Body Warp Shape", "Shape used by Apply Body Warp", &s.morphWarpIdx, { "Giant", "Tiny", "Stretched", "Squashed", "Pancake", "Random" })),
+            markNew(makeAct("Apply Body Warp", "Warps the person you aim at, or everyone nearby when Swap Who = Everyone (story characters are skipped)", ActionId::MorphWarp, "Warp")),
+            markNew(makeAct("Glitch Body", "Their body snaps between sizes and flickers see-through (story characters only flicker)", ActionId::MorphGlitch, "Glitch")),
+            markNew(makeTog("Glitch Plague", "Every few seconds the closest person starts glitching", &s.morphGlitchPlague)),
+        }));
+        v.push_back(markNew(makeAct("Restore Morphed People", "Undoes warps, glitches, beast heads, totems and centaurs", ActionId::MorphRestore, "Restore")));
+
+        v.push_back(markNew(makeSec("EXPERIMENTAL STUFF")));
+        v.push_back(markNewTree(makeFld("Real Terrain (Research)", "Research for real terraforming: looks at how the game stores the ground under you. Changes nothing", NOD_ICON_WORLD, {
+            makeInf("About", "Real terraforming is being researched. This probe only reads the game and writes what it finds to ShadesScene.log", [](const HudSnapshot&) {
+                return std::string("Read-only research tool");
+            }),
+            makeAct("Terrain Probe (Log)", "Stand on the ground you want checked (grass, sand, mud, road), then press. Writes the collision, height tile and terrain renderer data under you to ShadesScene.log", ActionId::TerrainProbe, "Log"),
+            makeInf("Terrain Sculpt", "The working terrain tool lives in Scene Creator Studio > Terrain Sculpt (Experimental)", [](const HudSnapshot&) {
+                return std::string("Scene Creator Studio tab");
+            }),
+        })));
 
         v.push_back(makeSec("CROWD & CHAOS SANDBOX (SUBFOLDERS)"));
         v.push_back(makeFld("Gravity, Vortex & Force Fields", "Black hole vortex, magnets, orbits, time-freeze bubble & shockwaves", NOD_ICON_BOLT, {
@@ -1945,6 +2581,11 @@ void buildMenuTreeLocked() {
             markNew(makeInf("Live Zombie Horde", "Tracked real GTA VI zombies currently alive & killed", [](const HudSnapshot& h) {
                 return std::string(h.zombieStatus[0] ? h.zombieStatus : "0 alive | 0 killed");
             })),
+            markNew(makeTog("Zombie Rounds (50 Rounds)", "Survive 50 rounds of zombies (6 in round 1 up to 60 in round 50). Every 6th round brings a miniboss. $50 a kill, $1,000-5,000 a miniboss, a bonus for every round cleared. Dying ends the run", &s.zombieRounds)),
+            markNew(makeCyc("Rounds Difficulty", "Zombie health, how many come at once, and how hard minibosses hit (and pay)", &s.zombieRoundDifficulty, {"Easy","Normal","Hard","Nightmare"})),
+            markNew(makeInf("Rounds Progress", "Round, zombies left, kills and cash earned", [](const HudSnapshot& h) {
+                return std::string(h.zombieRoundStatus[0] ? h.zombieRoundStatus : "Off");
+            })),
             markNew(makeAct("Spawn Real Zombie (Walker)", "Spawns a real TV-Minigame Zombie Walker (0xCF33E8150110E5C8) ahead of you", ActionId::ZombieSpawnWalker, "Spawn")),
             markNew(makeAct("Spawn Real Zombie (Brute)", "Spawns a tough TV-Minigame Zombie Brute (0xFBC06C02C6060292) ahead of you", ActionId::ZombieSpawnBrute, "Spawn")),
             markNew(makeAct("Spawn Real Zombie Wave (Horde)", "Spawns a full wave of real GTA VI Walkers & Brutes surrounding you in the open world", ActionId::ZombieSpawnWave, "Wave")),
@@ -1976,6 +2617,10 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeSldF("Live Camera FOV (0 = Default)", "Direct live gameplay camera FOV override (25 - 115 deg, 0 restores)", &s.v2CamFovDeg, 0.0f, 115.0f, 1.0f, "%.0f deg")));
         v.push_back(markNew(makeSldF("World LOD Scale Multiplier", "Per-frame world detail draw distance scale (0.5x - 4.0x)", &s.v2LodScale, 0.5f, 4.0f, 0.1f, "%.1fx")));
         v.push_back(makeTog("Force First-Person View", "CAMERA::SET_FIRST_PERSON_VIEW", &s.forceFirstPerson));
+        v.push_back(markNew(makeAct("Force Third Person", "Gets you out of first person: turns off Force First-Person View and Game First Person, tells the game no first person, and sets its camera back to third person", ActionId::ForceThirdPerson, "Fix")));
+        v.push_back(markNew(makeTog("Game First Person (Real View)", "The game's own first-person view, which GTA VI has but doesn't offer: your character's eyes, with the game's own head hiding and aiming. Pauses in the free camera and noclip, and in vehicles unless the next option is on. Game build 1.0.2.1 only", &s.fpGameView)));
+        v.push_back(markNew(makeTog("Game First Person In Vehicles", "Keep the game's first person while you drive or ride", &s.fpInVehicles)));
+        v.push_back(markNew(makeInf("First Person View", "What the game's camera is doing", [](const HudSnapshot& h) { return std::string(h.fpStatus); })));
         v.push_back(makeCyc("Follow Cam Distance", "CAMERA::SET_FOLLOW_CAM_DISTANCE", &s.followCamDistIdx, {"Game Default","Near","Medium","Far"}));
         v.push_back(makeTog("No Camera Shake", "CAMERA::STOP_GAMEPLAY_CAM_SHAKING every tick", &s.noCameraShake));
         v.push_back(makeCyc("Gameplay Camera Rig", "Auto-orbit, front selfie, or classic top-down", &s.gameplayCamRigIdx, {"Off","360 Auto-Orbit","Front Selfie Cam","Top-Down Classic"}));
@@ -2106,9 +2751,8 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeDynCyc("GTA VI Object (26,531 — Searchable!)", "Real bounding-box dimensions included — press Enter/A to search", &s.metaObjIdx, &features::meta_tuning::g_objLabels)));
         v.push_back(markNew(makeAct("Spawn BBox-Snapped Prop Ahead", "Streams object & snaps bottom of bounding box cleanly onto ground", ActionId::MetaSpawnShadesObject, "Spawn Prop")));
 
-        v.push_back(markNew(makeSec("WEAPONS, PICKUPS & CLEANUP")));
-        v.push_back(markNew(makeCyc("Weapon Drop Kit (21 Kits)", "Select weapon kit to drop as real pickable ground pickups", &s.spawnerDropKitIdx, loadoutLabels)));
-        v.push_back(markNew(makeAct("Drop Selected Weapon Kit", "Spawns 3 real pickable ground weapon drops ahead of player via CPickupManager", ActionId::SpawnerDropWeaponKit, "Drop")));
+        // 2026-12-11: weapon kit drops removed (they never worked; items now drop as real props from Weapons > Items)
+        v.push_back(markNew(makeSec("CLEANUP")));
         v.push_back(markNew(makeAct("Delete Last Spawned", "Removes the most recently spawned vehicle/NPC/animal/prop", ActionId::SpawnerDeleteLast, "Del Last")));
         v.push_back(markNew(makeAct("Delete All Spawned", "Removes every entity spawned during this session", ActionId::SpawnerDeleteAll, "Del All")));
 
@@ -2174,6 +2818,9 @@ void buildMenuTreeLocked() {
             MenuItem snowAmt = markNew(makeSldF("Snow Amount", "How thick the snow cover is while Snow Cover is on", &s.rxSnowAmount, 0.0f, 1.0f, 0.05f, "%.2f"));
             snowAmt.advanced = true;
             v.push_back(std::move(snowAmt));
+            MenuItem snowSrc = markNew(makeCyc("Snow Source", "Hail Weather: switches to the game's only snowy weather (Hail), which drives the snow level of the whole map. Script Override: only asks for snow, the weather can take it back", &s.rxSnowSourceIdx, {"Hail Weather (Full Map)","Script Override"}));
+            snowSrc.advanced = true;
+            v.push_back(std::move(snowSrc));
         }
         v.push_back(markNew(makeDynCyc("Timecycle Modifier (4,564 — Searchable!)", "All 4,564 GTA VI timecycles across 49 XML files — press Enter/A to search", &s.metaTimecycleIdx, &features::meta_tuning::g_timecycleLabels)));
         v.push_back(markNew(makeSldF("Timecycle Intensity", "Modifier blend strength (0.0 - 2.0)", &s.metaTimecycleStrength, 0.0f, 2.0f, 0.05f, "%.2f")));
@@ -2184,6 +2831,7 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeAct("Load Atmosphere Preset JSON", "Loads saved atmosphere JSON preset immediately", ActionId::MetaAtmoLoadJson, "Load JSON")));
 
         v.push_back(markNew(makeSec("OCEAN & FLOOD STUDIO")));
+        v.push_back(markNew(makeAct("Reset All Water To Normal", "Hard reset of this whole page and its folders: sea level 0 m, sea state default, Wave Shape + Wave Motion & Patterns back to the game's own (code overrides taken out), calm ocean off, all placed water and World Flood removed", ActionId::OceanResetAllWater, "Reset All")));
         v.push_back(markNew(makeSldF("Water Sea Level Offset (Direct)", "Raises or drains global Leonida water height (-100m to +120m)", &s.v2WaterOffset, -100.0f, 120.0f, 1.0f, "%+.0f m")));
         v.push_back(markNew(makeAct("Water Preset: Normal (0 m)", "Restores normal Leonida sea level (0 m)", ActionId::V2WaterPresetNormal, "0 m")));
         v.push_back(markNew(makeAct("Water Preset: Ankle Deep (+3 m)", "Floods streets ankle-deep (+3 m)", ActionId::V2WaterPresetAnkle, "+3 m")));
@@ -2191,9 +2839,84 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeAct("Water Preset: Atlantis (+45 m)", "Turns Vice City into a sunken city (+45 m)", ActionId::V2WaterPresetAtlantis, "+45 m")));
         v.push_back(markNew(makeAct("Water Preset: Sky Ocean (+110 m)", "High-altitude skyscraper ocean (+110 m)", ActionId::V2WaterPresetSky, "+110 m")));
         v.push_back(markNew(makeAct("Water Preset: Dry Ocean (-100 m)", "Drains the entire ocean floor (-100 m)", ActionId::V2WaterPresetDry, "-100 m")));
-        v.push_back(markNew(makeSldI("Ocean Storm Sea State (-1 def)", "Direct Beaufort sea wave state (0 calm -> 12 hurricane)", &s.v2SeaState, -1, 12, 1, "%d")));
+        v.push_back(markNew(makeSldI("Ocean Storm Sea State (-1 def)", "Beaufort sea state: 0 calm, 12 = the game's hurricane max, 13-58 = hard override past the game's limit (bigger and bigger waves)", &s.v2SeaState, -1, 58, 1, "%d")));
+        v.push_back(markNewTree(makeFld("Wave Shape (big / medium / small)", "Height and length of each wave size, written straight into the wave tables the game reads every frame (works at every sea state)", NOD_ICON_WORLD, {
+            makeSldF("Big Swell Height", "Height of the big rolling swells (1 = the game's own)", &s.oceanWaveHeight[0], 0.0f, 20.0f, 0.1f, "%.1fx"),
+            makeSldF("Medium Wave Height", "Height of the medium waves (1 = the game's own)", &s.oceanWaveHeight[1], 0.0f, 20.0f, 0.1f, "%.1fx"),
+            makeSldF("Small Wave Height", "Height of the small choppy waves (1 = the game's own)", &s.oceanWaveHeight[2], 0.0f, 20.0f, 0.1f, "%.1fx"),
+            makeSldF("Big Swell Length", "Distance between swell crests. Shorter = steeper, wilder swells", &s.oceanWaveLength[0], 0.1f, 10.0f, 0.05f, "%.2fx"),
+            makeSldF("Medium Wave Length", "Distance between medium crests. Shorter = steeper", &s.oceanWaveLength[1], 0.1f, 10.0f, 0.05f, "%.2fx"),
+            makeSldF("Small Wave Length", "Distance between small crests. Shorter = sharper chop", &s.oceanWaveLength[2], 0.1f, 10.0f, 0.05f, "%.2fx"),
+            makeTog("Keep Small Waves Sharp", "Above sea state 12, medium and small waves keep the game's hurricane length instead of stretching out flat with the storm", &s.oceanKeepSmallSharp),
+            makeAct("Reset Wave Shape", "Every height and length back to 1x", ActionId::OceanWaveShapeReset, "Reset"),
+        })));
+        v.push_back(markNewTree(makeFld("Wave Motion & Patterns", "Direction, turbulence, steepness and wave patterns - hard overrides of the game's own wave code", NOD_ICON_WORLD, {
+            makeCyc("Wave Pattern", "Pick a pattern, then Apply Wave Pattern", &s.oceanPattern, { "Game Default", "Long Ocean Swell", "Choppy Chaos", "Steep Breakers", "Glass Calm", "Rogue Monsters", "Whirlpool Spin", "Crosswind Storm", "Tsunami Rollers" }),
+            makeAct("Apply Wave Pattern", "Sets every wave slider for the chosen pattern (sea state stays yours)", ActionId::OceanWavePatternApply, "Apply"),
+            makeSldF("Wave Steepness", "Height / length ratio of every wave: higher = sharp peaked crests, lower = soft rolling hills (1 = the game's own)", &s.oceanWaveSteep, 0.1f, 8.0f, 0.05f, "%.2fx"),
+            makeSldI("Wave Turbulence (-1 game)", "0 = smooth long swell (1000 km of wind fetch), 100 = chaotic short chop (1 km). Forced into the game's wave spectrum", &s.oceanTurbulence, -1, 100, 1, "%d"),
+            makeCyc("Wave Direction Mode", "Game Wind = the game decides. Fixed = always this angle. Wind + Offset = turned from the wind. Spinning = rotates", &s.oceanDirMode, { "Game Wind", "Fixed", "Wind + Offset", "Spinning" }),
+            makeSldI("Wave Direction (deg)", "The angle for Fixed / the offset for Wind + Offset / the start for Spinning", &s.oceanDirDeg, 0, 359, 5, "%d"),
+            makeSldF("Wave Spin Speed (deg/s)", "How fast the waves turn in Spinning mode (minus = the other way)", &s.oceanDirSpin, -180.0f, 180.0f, 1.0f, "%.0f"),
+            makeTog("Instant Direction Change", "Off = the game eases the waves round over about 10 s. On = they turn straight away", &s.oceanDirInstant),
+            makeSldF("Wave Speed (test)", "Multiplies the shared wave value the game sends the water shader every frame. Not confirmed as speed yet - tell me what it does", &s.oceanWaveSpeed, 0.0f, 10.0f, 0.05f, "%.2fx"),
+            makeFld("Raw Wave Values", "Every shared value in the game's wave table, as a multiplier. For finding what each one does", NOD_ICON_WORLD, {
+                makeSldF("Raw Wave Value 0 (wind speed)", "Shared value 0 = the wind speed the wave spectrum is built from (more = more energy, longer peak waves)", &s.oceanWaveRaw[0], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 3 (speed test)", "Shared value 3, sent straight to the water shader every frame (also moved by Wave Speed)", &s.oceanWaveRaw[3], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 4", "Shared value 4 of the game's wave table, multiplied (1 = the game's own). Tell me what it changes", &s.oceanWaveRaw[4], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 5", "Shared value 5 of the game's wave table, multiplied (1 = the game's own). Tell me what it changes", &s.oceanWaveRaw[5], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 6", "Shared value 6 of the game's wave table, multiplied (1 = the game's own). Tell me what it changes", &s.oceanWaveRaw[6], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 7", "Shared value 7 of the game's wave table, multiplied (1 = the game's own). Tell me what it changes", &s.oceanWaveRaw[7], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 8", "Shared value 8 of the game's wave table, multiplied (1 = the game's own). Tell me what it changes", &s.oceanWaveRaw[8], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 9 (foam start?)", "Shared value 9 of the game's wave table, multiplied (1 = the game's own). Tell me what it changes", &s.oceanWaveRaw[9], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 10 (foam width?)", "Shared value 10 of the game's wave table, multiplied (1 = the game's own). Tell me what it changes", &s.oceanWaveRaw[10], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 11", "Shared value 11 of the game's wave table, multiplied (1 = the game's own). Tell me what it changes", &s.oceanWaveRaw[11], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 12", "Shared value 12 of the game's wave table, multiplied (1 = the game's own). Tell me what it changes", &s.oceanWaveRaw[12], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 13", "Shared value 13 of the game's wave table, multiplied (1 = the game's own). Tell me what it changes", &s.oceanWaveRaw[13], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeSldF("Raw Wave Value 14", "Shared value 14 of the game's wave table, multiplied (1 = the game's own). Tell me what it changes", &s.oceanWaveRaw[14], 0.0f, 10.0f, 0.05f, "%.2fx"),
+                makeAct("Reset Raw Wave Values", "Every raw value and Wave Speed back to 1x", ActionId::OceanWaveRawReset, "Reset"),
+            }),
+        })));
         v.push_back(makeTog("Calm Ocean Around Player", "WEATHER::SET_WATER_CALM_ZONE_ENTITY(player)", &s.calmOcean));
         v.push_back(makeSldF("Wave Calm Decay Rate", "WEATHER::SET_OCEAN_WAVE_CALM_SCALER", &s.waveCalmDecay, 0.2f, 5.0f, 0.2f, "%.1fx"));
+        v.push_back(markNewTree(makeFld("Real Water", "Swimmable game water anywhere: pools, World Flood, rising water and swell", NOD_ICON_WORLD, {
+            makeInf("Water Status", "Placed water right now, or why it is unavailable", [](const HudSnapshot& h) {
+                return std::string(h.waterStatus);
+            }),
+            makeAct("Place Water", "Real game water: you can swim, boats float, cars sink. Size, shape and look are in Size, Shape & Look", ActionId::WaterPlacePool, "Place"),
+            makeAct("Flood Around Me", "A 300 m square of water around you, at least 6 m deep", ActionId::WaterFloodHere, "Flood"),
+            makeAct("World Flood", "Water Depth above your feet as far as World Flood Reach, moving with you, so everything you can see is under water. Press again to end it", ActionId::WaterWorldFlood, "Flood/End"),
+            makeAct("Remove Newest Water", "Takes away the newest water, or ends World Flood", ActionId::WaterRemoveLast, "Remove"),
+            makeAct("Remove All Placed Water", "Puts the map's own water back exactly as it was", ActionId::WaterClearAll, "Clear"),
+            makeFld("Size, Shape & Look", "Width, length, round pools, depth and which water to copy", NOD_ICON_WRENCH, {
+                makeSldF("Water Width", "East-west size of a placed pool", &s.waterPoolSize, 4.0f, 500.0f, 2.0f, "%.0f m"),
+                makeSldF("Water Length", "North-south size of a placed pool", &s.waterPoolLength, 4.0f, 500.0f, 2.0f, "%.0f m"),
+                makeTog("Round Shape", "Round or oval pool instead of a rectangle", &s.waterPoolRound),
+                makeSldF("Water Depth", "How high the surface sits above your feet (World Flood too)", &s.waterPoolDepth, 0.3f, 40.0f, 0.5f, "%.1f m"),
+                makeTog("Place In Front Of Me", "Off = the water appears right where you stand", &s.waterPoolAhead),
+                makeCyc("Copy Look From", "Closest Water copies the nearest lake, river or sea. Ocean always copies the open sea", &s.waterLookIdx, { "Closest Water", "Ocean" }),
+            }),
+            makeFld("Flood & Rising Water", "World Flood reach, rising floods and moving the surface", NOD_ICON_WORLD, {
+                makeSldF("World Flood Reach", "How far around you World Flood covers; it follows you. More reach costs more FPS", &s.waterFloodRadius, 300.0f, 3000.0f, 100.0f, "%.0f m"),
+                makeTog("Rising Flood", "World Flood (or else the newest water) keeps rising", &s.waterRising),
+                makeSldF("Rise Speed", "How fast Rising Flood climbs", &s.waterRiseSpeed, 0.05f, 5.0f, 0.05f, "%.2f m/s"),
+                makeSldF("Rise Up To", "How far above its starting height Rising Flood goes", &s.waterRiseMax, 1.0f, 150.0f, 1.0f, "%.0f m"),
+                makeAct("Raise Water +1 m", "Moves World Flood (or else the newest water) up", ActionId::WaterRaiseLast, "Up"),
+                makeAct("Lower Water -1 m", "Moves World Flood (or else the newest water) down", ActionId::WaterLowerLast, "Down"),
+            }),
+            makeFld("Waves & Swell", "Wave Surface, real ocean waves, and a swell for placed water", NOD_ICON_WEATHER, {
+                makeTog("Wave Surface", "Covers placed water with the game's own moving beach water (a Vice Beach water model), so it shows real waves. Swimming still uses the flat water under it", &s.waterWaveMesh),
+                makeSldF("Wave Surface Height", "Moves the wave surface up or down to line it up with the water you swim in", &s.waterWaveMeshZ, -5.0f, 5.0f, 0.1f, "%+.1f m"),
+                makeInf("About Waves", "The game's own wave simulation only runs on the open sea, so placed water gets its waves from the Wave Surface model instead", [](const HudSnapshot&) {
+                    return std::string("Placed water: Wave Surface");
+                }),
+                makeSldI("Ocean Wave Strength", "Sea state for the real ocean: 0 calm, 12 = the game's hurricane max, 13-58 = hard override past the limit, -1 = weather decides", &s.v2SeaState, -1, 58, 1, "%d"),
+                makeTog("Swell", "Placed water and World Flood slowly rise and fall, so boats and swimmers bob", &s.waterSwell),
+                makeSldF("Swell Height", "How far the surface goes up and down", &s.waterSwellHeight, 0.05f, 3.0f, 0.05f, "%.2f m"),
+                makeSldF("Swell Time", "Seconds for one rise and fall", &s.waterSwellPeriod, 2.0f, 30.0f, 0.5f, "%.1f s"),
+            }),
+            makeAct("Water Probe (Log)", "Writes the water data around you to ShadesScene.log for testing", ActionId::WaterProbe, "Log"),
+        })));
         g_tabs.push_back(std::move(tab));
     }
 
@@ -2228,10 +2951,10 @@ void buildMenuTreeLocked() {
         v.push_back(makeAct("Stop Dynamic Music", "AUDIO::CANCEL_MUSIC_EVENT on active music cue", ActionId::StopDynamicMusic, "Stop"));
 
         v.push_back(makeSec("SCANNER, SPEECH & HORNS"));
-        v.push_back(makeAct("Scanner: Player APB Report", "AUDIO::PLAY_POLICE_SCANNER_PLAYER_REPORT", ActionId::ScannerPlayerApb, "Send"));
-        v.push_back(makeAct("Scanner: Vehicle APB Report", "AUDIO::PLAY_POLICE_SCANNER_VEHICLE_REPORT", ActionId::ScannerVehicleApb, "Send"));
-        v.push_back(makeAct("Scanner: Coord Dispatch", "AUDIO::PLAY_POLICE_SCANNER_COORD_REPORT", ActionId::ScannerCoordDispatch, "Send"));
-        v.push_back(makeAct("Scanner: Dispatch Chirp", "AUDIO::PLAY_SCANNER_DISPATCH_CHIRP", ActionId::ScannerDispatchChirp, "Chirp"));
+        v.push_back(makeAct("Scanner: Player APB Report", "Queues a police radio report about you (urgent). The game plays law reports when the police are listening - easiest with a wanted level", ActionId::ScannerPlayerApb, "Send"));
+        v.push_back(makeAct("Scanner: Vehicle APB Report", "Queues a normal police radio report about you and your ride", ActionId::ScannerVehicleApb, "Send"));
+        v.push_back(makeAct("Scanner: Coord Dispatch", "Queues a police radio report of trouble (shots fired) where you stand", ActionId::ScannerCoordDispatch, "Send"));
+        v.push_back(makeAct("Scanner: Dispatch Chirp", "Short siren blip from your car, or the closest police / emergency car around you", ActionId::ScannerDispatchChirp, "Chirp"));
         v.push_back(makeCyc("Ambient Voice Line (Expanded Bank)", "Expanded Leonida protagonist & NPC speech context bank (spam-clickable)", &s.ambientSpeechIdx, speechLabels));
         v.push_back(makeAct("Speak Ambient Line Now", "AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE on player", ActionId::SpeakAmbientLine, "Speak"));
         v.push_back(makeAct("Stop Active Speech", "AUDIO::STOP_CURRENT_PLAYING_AMBIENT_SPEECH", ActionId::StopActiveSpeech, "Stop"));
@@ -2240,7 +2963,7 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeTog("Mute My Character", "Your character stops making comments, shouts and small talk", &s.rxMuteSpeech)));
         v.push_back(markNew(makeTog("Slurred Drunk Voice", "Your character talks like they've had a few too many", &s.rxDrunkVoice)));
         v.push_back(markNew(makeTog("Distant Police Sirens", "Adds far-off police sirens to the city soundscape", &s.rxDistantSirens)));
-        v.push_back(makeTog("Vehicle Horn Enabled", "AUDIO::SET_HORN_ENABLED", &s.vehHornEnabled));
+        v.push_back(makeTog("Vehicle Horn Enabled", "Off silences your car's horn", &s.vehHornEnabled));
 
         v.push_back(makeSec("NOW PLAYING"));
         v.push_back(makeInf("Station", "Active tuned radio station", [](const HudSnapshot& h) { return std::string(h.radioStationName); }));
@@ -2267,6 +2990,26 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeTog("Scene Safe Mode (Stability)", "ON = Scene Editor uses only game natives; blocks direct engine writes (RGB/neon/livery, outfits, morphs, walk styles, vocals). Turn OFF to test those. Logged to ShadesScene.log", &s.sceneSafeMode)));
         v.push_back(markNew(makeTog("Disable Idle Cinematic Cam", "Prevents GTA VI from auto-entering AFK/idle protagonist cinematic camera while Scene Studio is active", &s.sceneDisableIdleCam)));
         v.push_back(markNew(makeTog("Show 3D Reticle & XYZ Gizmo", "Draws projected 3D ground ring, facing arrow, XYZ axis gizmo & FX beacons", &s.sceneShowReticle)));
+        v.push_back(markNewTree(makeFld("Terrain Sculpt (Experimental)", "Raise, lower, flatten and smooth the real ground collision. Best used from the Studio workspace: click Landscape", NOD_ICON_WORLD, {
+            makeInf("Where To Use It", "Open Director Studio Workspace (top of this tab) and click Landscape in the menu bar or next to Move / Rot. A brush panel opens; left-drag on the ground to paint, Shift to invert, mouse wheel for size, Ctrl+Z to undo a stroke. Edits change the ground you walk, drive and shoot on; the ground you SEE is drawn by the GPU and stays the same, so the edit shows as a green (raised) / red (lowered) wireframe", [](const HudSnapshot&) {
+                return std::string("Studio > Landscape");
+            }),
+            makeTog("Sculpt Mode (Landscape)", "Same as the Landscape button in the Studio workspace. In Studio FreeCam with the menu closed: hold E (pad X) to paint at the reticle, Q+E inverts, R undoes", &s.terrainSculptMode),
+            makeCyc("Brush Tool", "Raise / Lower move points up or down. Flatten levels to the height where you started the stroke. Smooth evens out bumps", &s.terrainTool, { "Raise", "Lower", "Flatten", "Smooth" }),
+            makeSldF("Brush Size", "Brush radius. Open ground has collision points only every 25-50 m, so big brushes work best there", &s.terrainRadius, 5.0f, 150.0f, 1.0f, "%.0f m"),
+            makeSldF("Strength", "Metres per second at the brush centre while painting (one Apply Brush click = one second)", &s.terrainStrength, 0.1f, 10.0f, 0.1f, "%.1f m/s"),
+            makeSldF("Falloff", "0 = full strength right to the brush edge, 1 = soft from the centre out", &s.terrainFalloff, 0.0f, 1.0f, 0.05f, "%.2f"),
+            makeCyc("Affects", "Ground Tiles = only the big terrain pieces. Ground = terrain plus flat pieces near the brush height (roads, paths), never buildings, walls or steep faces. All Map Collision = everything, buildings included", &s.terrainAffects, { "Ground Tiles", "Ground (No Walls)", "All Map Collision" }),
+            makeTog("Show Collision Wireframe", "Draws the real ground collision around the brush (white dots = points the brush will move, green = raised, red = lowered)", &s.terrainShowMesh),
+            makeTog("Keep Edits On Reload", "Puts your edits back when the area streams out and back in (edits last until you reset or quit the game)", &s.terrainKeepEdits),
+            makeAct("Apply Brush", "One stroke at the Studio reticle (or under you when Studio isn't open)", ActionId::TerrainSculptApply, "APPLY"),
+            makeAct("Undo Last Stroke", "Puts the last stroke back (a whole mouse drag is one stroke, 64 kept)", ActionId::TerrainSculptUndo, "UNDO"),
+            makeAct("Reset All Terrain Edits", "Puts every edited point back to the game's original height", ActionId::TerrainSculptReset, "RESET"),
+            makeAct("Check Ground Here", "Checks the collision pieces under the brush without changing anything and writes the result to ShadesScene.log (how far you can raise/lower here)", ActionId::TerrainSculptCheck, "CHECK"),
+            makeInf("Last Result", "What the last stroke / check did", [](const HudSnapshot&) {
+                return shades::features::terrain_sculpt::statusLine();
+            }),
+        })));
         v.push_back(markNew(makeTog("Show Director Flight HUD", "Shows compact top bar with scene status & flight controls when Studio UI is hidden", &s.sceneShowDirectorHud)));
         v.push_back(markNew(makeInf("Active Scene", "Current studio scene name & staging mode", [](const HudSnapshot& h) {
             char b[96];
@@ -2371,6 +3114,17 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeTog("Session Telemetry & Script Log", "Zero-lag log of actions, toasts, mission scripts (1Hz) & perf to ShadesSession.log", &s.sessionTelemetryLog)));
         v.push_back(markNew(makeAct("Mark Bug Snapshot (F10)", "Saves coords, active scripts, aimed & nearby entities to ShadesSession.log", ActionId::MarkBugSnapshot, "Mark")));
         v.push_back(markNew(makeAct("Dump Active Game Scripts", "Writes all running GtaThread script hashes to ShadesSession.log", ActionId::DumpActiveScripts, "Dump")));
+        v.push_back(markNew(makeTog("Hash Check Override", "Debug. Hooks one game check of the form BOOL NATIVE(Hash) and makes it return TRUE for every hash in scripts\\config\\hash_overrides.txt; other hashes go to the game. Default target MISC::_IS_CONTENT_COLLECTION_AVAILABLE (GTA VI has no IS_DLC_PRESENT); a native = line in the file picks another. Each new hash the game asks about is logged as HASHCHK in ShadesScene.log", &s.hashCheckOverride)));
+        v.push_back(markNew(makeInf("Hash Override Hook", "Which native is hooked, or why it could not be", [](const HudSnapshot& h) {
+            return std::string(h.hashOvrStatus);
+        })));
+        v.push_back(markNew(makeInf("Hash Override Activity", "Calls seen while on / calls answered TRUE from the list / last hash asked", [](const HudSnapshot& h) {
+            return std::string(h.hashOvrActivity);
+        })));
+        v.push_back(markNew(makeInf("Hash Override List", "Hashes loaded from scripts\\config\\hash_overrides.txt", [](const HudSnapshot& h) {
+            return std::string(h.hashOvrList);
+        })));
+        v.push_back(markNew(makeAct("Reload Hash List", "Re-reads scripts\\config\\hash_overrides.txt (hashes and the native = line) without restarting", ActionId::HashOverrideReload, "Reload")));
         v.push_back(makeAct("Reload *.asi Plugins", "shviReloadPlugins()", ActionId::ReloadAsiPlugins, "Reload"));
         v.push_back(makeAct("Unload ScriptHookVI", "shviRequestUnload()", ActionId::UnloadScriptHook, "Unload"));
         g_tabs.push_back(std::move(tab));
@@ -2381,24 +3135,28 @@ void buildMenuTreeLocked() {
     struct FolderMeta { const char* secKey; const char* title; const char* sub; bool adv; uint32_t icon; };
     static constexpr FolderMeta kFolderMeta[] = {
         { "SURVIVAL & VITALS", "Health & Protection", "God mode, immunity, buffs, stamina, stealth", false, NOD_ICON_HEART },
-        { "BODY STATS & ATTRIBUTES (SAVE-PERSISTENT)", "Body Stats", "Muscle, weight, strength - kept between sessions", false, NOD_ICON_STAR },
+        { "BODY STATS & ATTRIBUTES (SAVE-PERSISTENT)", "Body Stats", "Muscle, fat, strength - shown on the body, kept between sessions", false, NOD_ICON_STAR },
         { "WARDROBE STUDIO (9,987 ITEMS & 353 OUTFITS)", "Clothing & Outfits", "Every clothing item, story outfits, bags", false, NOD_ICON_STAR },
         { "TATTOO STUDIO (1,458 TATTOOS)", "Tattoos", "Add or remove tattoos by body zone", false, NOD_ICON_STAR },
-        { "BODY MORPH STUDIO (27 SLIDERS & SCALE)", "Body Shape", "Muscle, fat and frame sliders, body size", false, NOD_ICON_HEART },
+        { "BODY MORPH STUDIO (27 SLIDERS & SCALE)", "Body Shape", "Body Shaper Engine (every face & body part) and the Legacy Body Sculptor", false, NOD_ICON_HEART },
         { "ANIMATIONS (113), EMOTES, WALKS & VOCALS", "Animations & Emotes", "Dances, emotes, facial moods, walk styles", false, NOD_ICON_BOLT },
         { "STATS EDITOR (214) & RELATIONSHIP / TEMPERAMENT", "Relationship & Stats", "Jason & Lucia bond, temperament, game stats", true, NOD_ICON_WRENCH },
         { "CURATED LOCATIONS (152)", "Popular Locations", "Hand-picked landmarks, safehouses and hangouts", false, NOD_ICON_HOUSE },
         { "MLO INTERIORS (1,357) & WORLD LOCATIONS (879)", "Interiors & Streets", "Go inside buildings or to any street or region", false, NOD_ICON_HOUSE },
-        { "DIRECT ARMORY (142 WEAPONS) & INVENTORY ITEMS", "Get Weapons & Items", "Every weapon, attachments and inventory items", false, NOD_ICON_GUN },
-        { "LIVE WEAPON BALLISTICS STUDIO (META TUNER)", "Weapon Tuning", "Damage, fire rate, recoil and projectile editor", true, NOD_ICON_GUN },
-        { "VEHICLE CUSTOMIZER & TUNING STUDIO", "Customize Vehicle", "Parts, paint, neon, liveries and custom builds", false, NOD_ICON_WRENCH },
-        { "LIVE VEHICLE HANDLING STUDIO (CHandlingData)", "Handling Editor", "Fine-tune grip, gravity, downforce and drift", true, NOD_ICON_CAR },
+        { "GIVE WEAPONS", "Give Weapons", "Any gun, a whole type or all of them, ammo, pickups", false, NOD_ICON_GUN },
+        { "INVENTORY ITEMS & CONSUMABLES", "Items & Consumables", "Food, drinks, meds, tools and loot items", false, NOD_ICON_STAR },
+        { "LIVE WEAPON BALLISTICS STUDIO (META TUNER)", "Weapon Tuning", "Ballistics, ammo, special guns, aim and defense", false, NOD_ICON_GUN },
+        { "CUSTOMIZE", "Customize", "Parts shop, paint, factory looks, sirens, upgrades and wear", false, NOD_ICON_WRENCH },
+        { "PERFORMANCE & HANDLING", "Performance & Handling", "Boost, brakes, gears, cruise and the handling editor", false, NOD_ICON_CAR },
         { "SHADESDATA OBJECT STUDIO (26,531 PROPS)", "All Props Library", "Every prop in the game, snapped to the ground", false, NOD_ICON_STAR },
         { "WEATHER, ATMOSPHERE & TIMECYCLES (168 / 4,564)", "Weather & Sky", "Weather types, storms, wind, rain and visual filters", false, NOD_ICON_WEATHER },
-        { "OCEAN & FLOOD STUDIO", "Ocean & Flooding", "Raise or drain the sea, waves and floods", false, NOD_ICON_WORLD },
+        { "OCEAN & FLOOD STUDIO", "Ocean & Flooding", "Sea level, waves, floods and Real Water (swimmable water anywhere)", false, NOD_ICON_WORLD },
         { "STORY MISSION LAUNCHER (145 MISSIONS)", "Story Missions", "Start, skip, restart or quit story missions", false, NOD_ICON_STAR },
         { "ENCOUNTERS & SIDE CONTENT", "Encounters & Side Content", "352 random encounters, strangers, robberies, hideouts, activities", false, NOD_ICON_WORLD },
         { "MACRO SCRIPT RUNNER (.MS SCRIPTS)", "Macro Scripts", "Run your own .ms automation scripts", true, NOD_ICON_WRENCH },
+        { "LUA SCRIPTS (.LUA)", "Lua Scripts", "Run your own .lua scripts: wait, toasts, natives", true, NOD_ICON_WRENCH },
+        { "ADDONS", "Addons", "Heavy Weight (14 body-fat stages for Jason and Lucia) and other Kerosene-format addons", false, NOD_ICON_STAR },
+        { "IN-GAME PHONE", "In-Game Phone", "Turn the phone in your hand sideways", true, NOD_ICON_STAR },
         { "MOVEMENT POWERS & COMBAT", "Movement & Powers", "Super run, super jump, melee powers", false, NOD_ICON_BOLT },
         { "WANTED, LAW & FACTIONS", "Wanted Level & Gangs", "Never wanted, police, gang relations", false, NOD_ICON_GUN },
         { "PARTNER AI (JASON / LUCIA)", "Partner (Jason / Lucia)", "Make your partner invincible, armed, give orders", false, NOD_ICON_HEART },
@@ -2411,13 +3169,14 @@ void buildMenuTreeLocked() {
         { "MAP PINS & ON-SCREEN MARKERS", "Map Pins", "Drop up to 8 pins, GPS route or warp to them, see them on screen", false, NOD_ICON_WAYPOINT },
         { "KEYPAD & SAFE CODES (21 LOCATIONS)", "Keypad & Safe Codes", "Show codes nearby, warp to locked doors and safes", false, NOD_ICON_STAR },
         { "NOCLIP, MAP & LIVE COORDS", "Noclip & Map", "Fly through walls, reveal the map, coordinates", false, NOD_ICON_BOLT },
-        { "LOADOUTS, AMMO & EXPLOSIONS", "Loadouts & Ammo", "Weapon kits, infinite ammo, explosive rounds", false, NOD_ICON_GUN },
-        { "SPECIAL GUNS & TELEKINESIS", "Special Guns", "Gravity gun, telekinesis and fun guns", false, NOD_ICON_BOLT },
-        { "AIM ASSIST & CROSSHAIR", "Aim & Gun Handling", "Aim assist, crosshair, gun handling", false, NOD_ICON_WAYPOINT },
-        { "ADVANCED COMBAT & BALLISTICS", "Advanced Combat", "One-hit kills, triggerbot, hit markers", true, NOD_ICON_GUN },
-        { "PROTECTION, SHADERS & REPAIR", "Protection & Repair", "Invincible, fuel, upgrades, repair and cleaning", false, NOD_ICON_WRENCH },
-        { "HANDLING, BOOST, STUNTS & AUTOPILOT", "Driving, Boost & Stunts", "Boost, fly mode, stunts, cruise and autopilot", false, NOD_ICON_BOLT },
-        { "UTILITIES, SEATS, DOORS, ELS & TOW", "Doors, Seats & Lights", "Doors, windows, sirens, seats and towing", false, NOD_ICON_CAR },
+        { "ADVANCED COMBAT & BALLISTICS", "Combat Modes", "One-hit kills, fire/stun/vampire rounds, cash per kill", false, NOD_ICON_GUN },
+        { "PROTECTION & REPAIR", "Protection & Repair", "Invincible, auto care, repair and cleaning", false, NOD_ICON_WRENCH },
+        { "FUN & CHAOS", "Fun & Chaos", "Stunts, fly mode, ramming, destruction and traffic AI", false, NOD_ICON_BOLT },
+        { "GARAGE & BUILDS", "Garage & Builds", "Shades Garage (20 cars), Unhinged Builds 3.0, quick and saved builds", false, NOD_ICON_CAR },
+        { "SKIN SWAP (ANY CHARACTER)", "Skin Swap", "Give anyone around you a new body, story characters included", false, NOD_ICON_STAR },
+        { "UNHINGED MORPHS (EXPERIMENTAL)", "Unhinged Morphs", "Animal fusions, giants, tiny people and glitching bodies", false, NOD_ICON_STAR },
+        { "EXPERIMENTAL STUFF", "Experimental Stuff", "Features still being tested: Terrain Probe", false, NOD_ICON_STAR },
+        { "DOORS, SEATS & UTILITY", "Doors, Seats & Utility", "Doors, windows, seats, security, towing, boats and aircraft", false, NOD_ICON_CAR },
         { "PHYSICS & TIME", "Calm, Slow-Mo & Gravity", "Calm the city, slow motion, gravity", false, NOD_ICON_BOLT },
         { "CROWD & CHAOS SANDBOX (SUBFOLDERS)", "Chaos & Crowds", "Vortexes, explosions, crowd waves and more", false, NOD_ICON_STAR },
         { "CAMERA, FILTERS & VISUALS", "Camera & Filters", "Field of view, night vision, detail and camera", false, NOD_ICON_STAR },
@@ -2430,7 +3189,7 @@ void buildMenuTreeLocked() {
         { "NPCS & SPAWNED BODYGUARDS", "Spawn People & Bodyguards", "Spawn NPCs or armed bodyguards", false, NOD_ICON_HEART },
         { "ANIMALS SPAWNER", "Spawn Animals", "Spawn any animal species", false, NOD_ICON_WORLD },
         { "OBJECTS & PROPS SPAWNER", "Spawn Props", "Spawn props and loot objects", false, NOD_ICON_STAR },
-        { "WEAPONS, PICKUPS & CLEANUP", "Pickups & Cleanup", "Drop weapon kits, delete what you spawned", false, NOD_ICON_GUN },
+        { "CLEANUP", "Cleanup", "Delete what you spawned", false, NOD_ICON_GUN },
         { "OBJECT SPOONER & ATTACHMENT", "Edit & Attach Objects", "Move, freeze or attach spawned objects", true, NOD_ICON_WRENCH },
         { "CLOCK & CALENDAR", "Time of Day", "Set the time, freeze the clock, seasons", false, NOD_ICON_STAR },
         { "RADIO STUDIO (143 STATIONS)", "Radio Stations", "Every station including hidden ones, music cues", false, NOD_ICON_RADIO },
@@ -2983,9 +3742,10 @@ static void buildDisplayRows() {
     int hidden = 0;
     for (auto& it : items) {
         if (it.type != ItemType::Section && !itemVisible(it)) {
-            if (!it.mergedHidden) ++hidden;
+            if (!it.mergedHidden && !it.hidePtr) ++hidden;
             continue;
         }
+        if (it.type == ItemType::Section && it.hidePtr && *it.hidePtr) continue;   // an addon's header it has hidden
         // Drop a section header that ended up with nothing under it
         if (it.type == ItemType::Section && !g_viewRows.empty() && rowIsSection(g_viewRows.back())) g_viewRows.pop_back();
         g_viewRows.push_back(DisplayRow{ &it, nullptr, "", ActionId::None, nullptr, nullptr });
@@ -3047,7 +3807,7 @@ const char* labelForAction(ActionId id) {
 }
 
 void initMenuTree() {
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     if (!g_treeBuilt) buildMenuTreeLocked();
 }
 
@@ -3065,8 +3825,31 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
     static bool g_rbUsedForCombo = false;
     const auto& pad = g_uiPad.poll(dt);
 
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
+    // A hosted addon added its pages (once, soon after the game starts): build the tree again with them in it.
+    if (g_treeBuilt && g_addonTreeVersion != features::addon_host::version()) {
+        closeDropdown();
+        g_folderStack.clear();
+        g_dragSlider = nullptr;
+        g_bindingItem = nullptr;
+        g_viewRows.clear();
+        g_scrollY = g_targetScrollY = 0.0f;
+        g_treeBuilt = false;
+    }
     if (!g_treeBuilt) buildMenuTreeLocked();
+
+    // Every draw this frame goes through the budget proxy: ScriptHookVI's overlay holds 32768 vertices per frame and
+    // silently skips whatever comes after (that is what made the Details panel, dropdowns and the confirm vanish).
+    d = shades::ui::core::budget::begin(d, inRaw->screenW, inRaw->screenH);
+    // The deferred top layer is always drawn last (inside the reserved budget), whatever path this frame returns through.
+    struct OverlayFlush {
+        const NodDrawApi* d;
+        ~OverlayFlush() {
+            shades::ui::core::budget::enterTopLayer();
+            try { shades::ui::core::flushOverlay(d); } catch (...) { shades::ui::core::discardOverlay(); }
+            shades::ui::core::budget::end();
+        }
+    } overlayFlush{ d };
 
     g_time += dt;
     g_hud.controllerConnected = pad.connected;
@@ -3101,6 +3884,14 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
         g_rbHeld = false;
         g_rbUsedForCombo = false;
     }
+    // Controller pointer (touchpad / right stick) for the mouse-driven Studio, then one keyboard snapshot +
+    // input-blocker swap per frame (shared by the Studio and the Sequencer; it reads the pointer's injected keys).
+    {
+        const bool wsVis = g_menuOpen.load() && g_state.sceneWorkspaceOpen;
+        const float psc = std::clamp((inRaw->dpiScale > 0.0f ? inRaw->dpiScale : 1.0f) * g_state.uiScale, 0.70f, 2.2f);
+        shades::ui::padptr::apply(effIn, pad, dt, wsVis, psc);
+    }
+    shades::ui::core::beginFrame(&effIn);
     const NodInput* in = &effIn;
 
     // Handle host or controller toggle input
@@ -3147,13 +3938,15 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
             studio::onClose();
             return;
         }
-        const bool padX = pad.connected && pad.pressed(shades::engine::gamepad::kBtnX);
+        // Square is the right mouse button while the controller pointer is active
+        const bool padX = pad.connected && !shades::ui::padptr::ownsFaceButtons() && pad.pressed(shades::engine::gamepad::kBtnX);
         const bool padY = pad.connected && pad.pressed(shades::engine::gamepad::kBtnY);
         bool exitStudio = false;
         if (!sehRenderStudioWorkspace(d, in, g_hud, dt, g_time, pad.connected, padX, padY, exitStudio) || exitStudio) {
             g_state.sceneWorkspaceOpen = false;
             studio::onClose();
         }
+        shades::ui::padptr::drawPointer(d, std::clamp((inRaw->dpiScale > 0.0f ? inRaw->dpiScale : 1.0f) * g_state.uiScale, 0.70f, 2.2f));
         return;
     }
 

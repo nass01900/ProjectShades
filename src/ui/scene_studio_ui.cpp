@@ -10,7 +10,12 @@
 #include "data/anim_library.h"
 #include "ui/asset_preview.h"
 #include "ui/sequencer_ui.h"
+#include "ui/ui_core.h"
+#include "ui/pad_pointer.h"
+#include "ui/draw_budget.h"
+#include "features/sequencer_fx.h"
 #include "features/scene_water.h"
+#include "features/building_catalog_fx.h"
 #include "engine/scene_log.h"
 
 #ifndef NOMINMAX
@@ -31,6 +36,9 @@
 
 namespace shades::ui::studio {
 
+namespace UC = shades::ui::core;
+namespace SQ = shades::sequencer;
+
 namespace {
 
 // ============================================================================
@@ -40,9 +48,9 @@ inline NodColor rgba(float r, float g, float b, float a) { return NodColor{ r, g
 inline NodColor withA(NodColor c, float a) { return NodColor{ c.r, c.g, c.b, c.a * a }; }
 
 const NodColor kUeChrome   = rgba(0.082f, 0.082f, 0.086f, 0.96f); // #151515 Menu/Tab Well/Status Bar
-const NodColor kUePanel    = rgba(0.122f, 0.122f, 0.126f, 0.93f); // #1F1F1F Primary Panel Surface
-const NodColor kUePanelLo  = rgba(0.102f, 0.102f, 0.106f, 0.94f); // #1A1A1A Tree / Zebra Alt
-const NodColor kUePanelAlt = rgba(0.138f, 0.138f, 0.142f, 0.94f); // #232323 Outliner Zebra Row
+const NodColor kUePanel    = rgba(0.122f, 0.122f, 0.126f, 0.97f); // #1F1F1F Primary Panel Surface
+const NodColor kUePanelLo  = rgba(0.102f, 0.102f, 0.106f, 0.97f); // #1A1A1A Tree / Zebra Alt
+const NodColor kUePanelAlt = rgba(0.138f, 0.138f, 0.142f, 0.97f); // #232323 Outliner Zebra Row
 const NodColor kUeRaised   = rgba(0.168f, 0.168f, 0.174f, 0.96f); // #2B2B2B Buttons / Category Headers
 const NodColor kUeRaisedHi = rgba(0.220f, 0.220f, 0.230f, 0.97f); // #383838 Hover Surface
 const NodColor kUeInput    = rgba(0.062f, 0.062f, 0.066f, 0.97f); // #101010 Inset Dropdown / Track
@@ -64,6 +72,7 @@ const NodColor kUePink     = rgba(0.960f, 0.420f, 0.690f, 1.00f); // FX / Voice 
 const NodColor kUeText     = rgba(0.920f, 0.925f, 0.940f, 1.00f); // #EBECEF Primary Text
 const NodColor kUeMuted    = rgba(0.680f, 0.690f, 0.715f, 1.00f); // #ADB0B6 Muted Labels (raised for readability on #1F1F1F)
 const NodColor kUeWater    = rgba(0.300f, 0.760f, 0.960f, 1.00f); // Water FX accent
+const NodColor kUeBuilding = rgba(0.820f, 0.720f, 0.560f, 1.00f); // Buildings folder accent (sandstone)
 
 inline NodColor kindColor(int kind) {
     switch (kind) {
@@ -215,6 +224,7 @@ static bool guardPanel(const NodDrawApi* d, const char* where, Fn&& fn) {
     ClipGuardDraw g; g.inner = d;
     const NodDrawApi api = makeGuardApi(g);
     bool ok = true;
+    const uint32_t v0 = UC::budget::used();
     try {
         fn(&api);
     } catch (const std::exception& e) {
@@ -223,6 +233,7 @@ static bool guardPanel(const NodDrawApi* d, const char* where, Fn&& fn) {
         ok = false; logUiFault(where, "non-C++ exception");
     }
     unwindGuard(g);
+    if (where && std::strncmp(where, "UI:", 3) != 0) UC::budget::notePanel(where, UC::budget::used() - v0);
     return ok;
 }
 
@@ -245,8 +256,13 @@ struct UeConfirm {
     char     okLabel[24]{};
 };
 static UeConfirm g_confirm;
+static uint64_t g_ddLastSeen = 0;        // ui_core frame the floating dropdown last drew (watchdog)
+static uint64_t g_confirmLastSeen = 0;   // same for the confirm modal
+static uint64_t g_backPendingFrame = 0;  // a Back / Esc waiting one frame to see whether a panel used the key
 
+static void closeDropdown();
 static void openConfirm(ActionId act, const char* title, const char* body, const char* okLabel) {
+    closeDropdown();   // the modal is only drawn with no dropdown open: never leave it active but hidden
     g_confirm.active = true;
     g_confirm.justOpened = true;
     g_confirm.act = act;
@@ -254,6 +270,7 @@ static void openConfirm(ActionId act, const char* title, const char* body, const
     std::snprintf(g_confirm.title, sizeof(g_confirm.title), "%s", title ? title : "Are you sure?");
     std::snprintf(g_confirm.body, sizeof(g_confirm.body), "%s", body ? body : "");
     std::snprintf(g_confirm.okLabel, sizeof(g_confirm.okLabel), "%s", okLabel ? okLabel : "OK");
+    shades::engine::scene_log::event("STUDIO-UI", "asking: %s", g_confirm.title);
 }
 
 // Every Studio button / menu pick goes through here so destructive actions ask first.
@@ -271,11 +288,17 @@ static void queueUiAction(ActionId a) {
             "Delete");
         return;
     }
+    if (a == ActionId::TerrainSculptReset) {
+        openConfirm(a, "Remove all landscape edits?",
+            "Puts every ground point you sculpted back to the game's original height. This can't be undone.", "Reset Ground");
+        return;
+    }
     if (g_pendingActions.size() < 256) g_pendingActions.push_back(a);
 }
 
 static void renderConfirm(const NodDrawApi* d, const NodInput* in, float W, float H, float sc) {
     if (!g_confirm.active) return;
+    g_confirmLastSeen = UC::frameNo();
     const bool hasPtr = (in->hasPointer != 0);
     const float mx = in->mouseX, my = in->mouseY;
     const bool live = !g_confirm.justOpened;
@@ -320,7 +343,7 @@ static void renderConfirm(const NodDrawApi* d, const NodInput* in, float W, floa
     if (live) {
         if (in->navLeft || in->navRight || in->navUp || in->navDown) g_confirm.focus ^= 1;
     }
-    bool doCancel = live && in->navBack;
+    bool doCancel = live && ((in->navBack && !UC::kb::consumedHold(VK_ESCAPE)) || UC::kb::pressed(VK_ESCAPE));
     bool doOk = false;
     const bool hovC = hasPtr && hitRect(mx, my, cancelX, btnY, btnW, btnH);
     const bool hovO = hasPtr && hitRect(mx, my, okX, btnY, btnW, btnH);
@@ -341,13 +364,18 @@ static void renderConfirm(const NodDrawApi* d, const NodInput* in, float W, floa
     if (live && in->navAccept) { if (g_confirm.focus == 1) doOk = true; else doCancel = true; }
     drawTextCenter(d, bx + bw * 0.5f, by + bh + 6.0f * sc, 8.4f * sc, kUeMuted, "Enter / A = choose   Esc / B = cancel   Arrows = switch");
 
+    if (doOk || doCancel) { UC::kb::consume(VK_ESCAPE); UC::kb::consume(VK_BACK); UC::kb::consume(VK_RETURN); }
     if (doOk) {
         if (g_pendingActions.size() < 256) g_pendingActions.push_back(g_confirm.act);
         shades::engine::scene_log::event("STUDIO-UI", "confirmed %s", g_confirm.title);
         g_confirm = UeConfirm{};
         return;
     }
-    if (doCancel) { g_confirm = UeConfirm{}; return; }
+    if (doCancel) {
+        shades::engine::scene_log::event("STUDIO-UI", "cancelled %s", g_confirm.title);
+        g_confirm = UeConfirm{};
+        return;
+    }
     g_confirm.justOpened = false;
 }
 
@@ -405,40 +433,12 @@ static uint32_t g_animLibGen = 0xFFFFFFFFu;
 static uint32_t g_animLibTotal = 0;
 static bool  g_prevSearchKeys[256]{};
 
+// Search boxes type through the shared keyboard core (user layout, Backspace repeat, Ctrl+Backspace word delete,
+// Ctrl+V paste); every key it reads is consumed, so typing never triggers a shortcut or "Back".
+static int g_lastTypeFlags = 0;   // UC::kb::TypeResult flags of the last pollTypingInput call
 static bool pollTypingInput(char* buf, size_t cap) {
-    bool changed = false;
-    auto edge = [&](int vk) -> bool {
-        bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-        bool trig = down && !g_prevSearchKeys[vk & 0xFF];
-        g_prevSearchKeys[vk & 0xFF] = down;
-        return trig;
-    };
-    size_t len = std::strlen(buf);
-    if (edge(VK_BACK)) {
-        if (len > 0) { buf[len - 1] = '\0'; changed = true; }
-    }
-    if (edge(VK_SPACE)) {
-        if (len + 1 < cap) { buf[len++] = ' '; buf[len] = '\0'; changed = true; }
-    }
-    if (edge(VK_OEM_MINUS)) {
-        bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (len + 1 < cap) { buf[len++] = shift ? '_' : '-'; buf[len] = '\0'; changed = true; }
-    }
-    for (int vk = 'A'; vk <= 'Z'; ++vk) {
-        if (edge(vk) && len + 1 < cap) {
-            buf[len++] = static_cast<char>('a' + (vk - 'A'));
-            buf[len] = '\0';
-            changed = true;
-        }
-    }
-    for (int vk = '0'; vk <= '9'; ++vk) {
-        if (edge(vk) && len + 1 < cap) {
-            buf[len++] = static_cast<char>(vk);
-            buf[len] = '\0';
-            changed = true;
-        }
-    }
-    return changed;
+    g_lastTypeFlags = UC::kb::typeInto(buf, cap, true);
+    return (g_lastTypeFlags & UC::kb::TR_Changed) != 0;
 }
 
 static bool ddContainsCI(const std::string& hay, const char* needle) {
@@ -517,7 +517,7 @@ static float  g_dragMinV = 0.0f, g_dragMaxV = 1.0f, g_dragStep = 0.1f;
 static int    g_gizmoDragAxis = -1; // -1=none, 0=X, 1=Y, 2=Z
 static int    g_gizmoHoverAxis = -1;
 static float  g_gizmoPrevMx = 0.0f, g_gizmoPrevMy = 0.0f;
-static bool   g_prevKeyCtrlZ = false, g_prevKeyCtrlY = false, g_prevKeyCtrlD = false;
+static bool   g_prevKeyCtrlZ = false, g_prevKeyCtrlY = false, g_prevKeyCtrlD = false, g_prevKeyDel = false;
 
 // ============================================================================
 // Floating Scrollable UE5 Dropdown System (Mouse + Controller)
@@ -539,6 +539,7 @@ struct UeDropdown {
     bool                     justOpened = false;
 };
 static UeDropdown g_dd;
+static int g_ddPickedId = 0;   // id of the int dropdown the user just picked from (consumed after the frame)
 
 static void rebuildDropdownFilter() {
     g_dd.filtered.clear();
@@ -553,6 +554,7 @@ static void rebuildDropdownFilter() {
 }
 
 static void closeDropdown() {
+    g_ddLastSeen = 0;
     g_dd.mode = UeDdMode::None;
     g_dd.id = 0;
     g_dd.targetPtr = nullptr;
@@ -760,15 +762,22 @@ static void renderFloatingDropdown(const NodDrawApi* d, const NodInput* in, floa
     if (g_dd.mode == UeDdMode::None || g_dd.items.empty()) return;
 
     // Live keyboard search filter whenever searchable dropdown (>18 items) is open!
+    g_lastTypeFlags = 0;
     if (g_dd.searchable && !g_dd.justOpened) {
         if (pollTypingInput(g_dd.searchBuf, sizeof(g_dd.searchBuf))) {
             rebuildDropdownFilter();
         }
     }
 
+    g_ddLastSeen = UC::frameNo();
     if (!g_dd.justOpened) {
-        const bool bsDown = (GetAsyncKeyState(VK_BACK) & 0x8000) != 0;
-        if (in->navBack && !(g_dd.searchable && bsDown)) {
+        const bool typedEsc = g_dd.searchable && (g_lastTypeFlags & UC::kb::TR_Escape) != 0;
+        const bool escNow = typedEsc || UC::kb::pressed(VK_ESCAPE);
+        // the host's Back can arrive a frame apart from our key edge: a press we already used is ignored
+        const bool backNow = in->navBack && !UC::kb::consumedHold(VK_ESCAPE) && !(g_dd.searchable && UC::kb::consumedHold(VK_BACK));
+        if (escNow || backNow) {
+            UC::kb::consume(VK_ESCAPE);
+            UC::kb::consume(VK_BACK);
             if (g_dd.searchable && g_dd.searchBuf[0] != '\0') {
                 g_dd.searchBuf[0] = '\0';
                 rebuildDropdownFilter();
@@ -808,16 +817,11 @@ static void renderFloatingDropdown(const NodDrawApi* d, const NodInput* in, floa
     const float maxSc = (float)std::max(0, cnt - maxVis);
 
     // Controller / Keyboard Dropdown Navigation (D-Pad / arrows, LB-RB style paging, PgUp/PgDn, Home/End)
-    static bool s_prevPg[4]{};
     bool pgKey[4]{};
-    {
-        const int vks[4] = { VK_PRIOR, VK_NEXT, VK_HOME, VK_END };
-        for (int k = 0; k < 4; ++k) {
-            const bool down = (GetAsyncKeyState(vks[k]) & 0x8000) != 0;
-            pgKey[k] = down && !s_prevPg[k];
-            s_prevPg[k] = down;
-        }
-    }
+    pgKey[0] = UC::kb::repeat(VK_PRIOR);
+    pgKey[1] = UC::kb::repeat(VK_NEXT);
+    pgKey[2] = UC::kb::pressed(VK_HOME);
+    pgKey[3] = UC::kb::pressed(VK_END);
     if (!g_dd.justOpened) {
         if (cnt > 0) {
             g_dd.hoverIdx = std::clamp(g_dd.hoverIdx, 0, cnt - 1);
@@ -837,6 +841,7 @@ static void renderFloatingDropdown(const NodDrawApi* d, const NodInput* in, floa
                 int chosenReal = g_dd.filtered[std::clamp(g_dd.hoverIdx, 0, cnt - 1)];
                 if (g_dd.mode == UeDdMode::IntPicker && g_dd.targetPtr) {
                     *g_dd.targetPtr = chosenReal;
+                    g_ddPickedId = g_dd.id;
                 } else if (g_dd.mode == UeDdMode::ActionMenu && chosenReal >= 0 && chosenReal < (int)g_dd.actions.size()) {
                     const ActionId a = g_dd.actions[chosenReal];
                     closeDropdown();
@@ -922,6 +927,7 @@ static void renderFloatingDropdown(const NodDrawApi* d, const NodInput* in, floa
                 ActionId picked = ActionId::None;
                 if (g_dd.mode == UeDdMode::IntPicker && g_dd.targetPtr) {
                     *g_dd.targetPtr = realIdx;
+                    g_ddPickedId = g_dd.id;
                 } else if (g_dd.mode == UeDdMode::ActionMenu && realIdx >= 0 && realIdx < (int)g_dd.actions.size()) {
                     picked = g_dd.actions[realIdx];
                 }
@@ -977,12 +983,12 @@ void renderViewportOverlays(const NodDrawApi* d, const NodInput* in, const HudSn
     const float sc = std::clamp(in->dpiScale, 0.75f, 2.0f);
 
     // A. 3D Placement Ground Ring + Facing Arrow (UE5 Cobalt Blue Ring + Green Heading Arrow)
-    if (g_state.sceneShowReticle && hud.sceneReticleValid) {
+    if (g_state.sceneShowReticle && hud.sceneReticleValid && !(hud.terrainOverlay.active && studioVisible)) {
         const float rx = hud.sceneReticleSX * W;
         const float ry = hud.sceneReticleSY * H;
         const float pulse = 0.80f + 0.20f * std::sin(animTime * 4.2f);
 
-        if (hud.sceneReticleRingValid) {
+        if (hud.sceneReticleRingValid && !hud.terrainOverlay.active) {
             NodColor ringCol = withA(kUeBlueHi, 0.90f * pulse);
             for (int k = 0; k < 8; ++k) {
                 int kn = (k + 1) & 7;
@@ -1011,6 +1017,54 @@ void renderViewportOverlays(const NodDrawApi* d, const NodInput* in, const HudSn
         d->fillRect(d->user, rx - tw * 0.5f, ry + rSz + 6.0f * sc, tw, 15.0f * sc, kUeChrome, 2.5f);
         d->strokeRect(d->user, rx - tw * 0.5f, ry + rSz + 6.0f * sc, tw, 15.0f * sc, kUeBorder, 1.0f, 2.5f);
         drawTextCenter(d, rx, ry + rSz + 8.5f * sc, 9.2f * sc, kUeText, rTag);
+    }
+
+    // T. Terrain Sculpt (EXPERIMENTAL): collision wireframe, collision points in the brush, brush ring + key hints
+    if (hud.terrainOverlay.active && hud.terrainOverlay.brushValid) {
+        const TerrainOverlay& to = hud.terrainOverlay;
+        // Height change colour: green = raised, red = lowered, cyan = untouched collision
+        auto deltaCol = [](float dz, float baseA) {
+            const float m = std::clamp(std::fabs(dz) / 4.0f, 0.0f, 1.0f);
+            if (dz > 0.05f)  return rgba(0.30f, 0.95f, 0.35f, baseA + 0.45f * m);
+            if (dz < -0.05f) return rgba(1.00f, 0.38f, 0.28f, baseA + 0.45f * m);
+            return rgba(0.30f, 0.86f, 0.95f, baseA);
+        };
+        if (to.showMesh) {
+            for (size_t i = 0; i + 4 < to.segs.size(); i += 5) {
+                const float dz = to.segs[i + 4];
+                d->drawLine(d->user, to.segs[i] * W, to.segs[i + 1] * H, to.segs[i + 2] * W, to.segs[i + 3] * H,
+                            std::fabs(dz) > 0.05f ? 1.6f * sc : 1.0f, deltaCol(dz, 0.36f));
+            }
+        }
+        const float ds = 2.6f * sc;
+        for (size_t i = 0; i + 3 < to.dots.size(); i += 4) {
+            const float dz = to.dots[i + 3];
+            const NodColor dc = std::fabs(dz) > 0.05f ? deltaCol(dz, 0.55f) : rgba(1.0f, 1.0f, 1.0f, 0.90f);
+            d->fillRect(d->user, to.dots[i] * W - ds, to.dots[i + 1] * H - ds, ds * 2.0f, ds * 2.0f, dc, ds);
+        }
+        const float pulse = 0.80f + 0.20f * std::sin(animTime * 3.6f);
+        const NodColor rc = to.painting ? rgba(1.0f, 0.95f, 0.55f, 1.0f) : rgba(1.0f, 0.82f, 0.25f, 0.90f * pulse);
+        auto ring = [&](const float* xs, const float* ys, float thick, NodColor c) {
+            for (int k = 0; k < TerrainOverlay::kRing; ++k) {
+                const int kn = (k + 1) % TerrainOverlay::kRing;
+                if (xs[k] < 0.0f || xs[kn] < 0.0f) continue;
+                d->drawLine(d->user, xs[k] * W, ys[k] * H, xs[kn] * W, ys[kn] * H, thick, c);
+            }
+        };
+        if (to.ringValid) ring(to.ringX, to.ringY, (to.painting ? 2.8f : 2.2f) * sc, rc);
+        if (to.innerValid) ring(to.innX, to.innY, 1.2f * sc, withA(rc, 0.55f));
+        if (to.centerValid) {
+            const float cx = to.cx * W, cy = to.cy * H, cs = 5.0f * sc;
+            d->drawLine(d->user, cx - cs, cy, cx + cs, cy, 1.4f, rc);
+            d->drawLine(d->user, cx, cy - cs, cx, cy + cs, 1.4f, rc);
+            if (to.label[0]) {
+                const float ly = cy - 30.0f * sc;
+                const float tw = d->measureText(d->user, 9.2f * sc, to.label) + 12.0f * sc;
+                d->fillRect(d->user, cx - tw * 0.5f, ly, tw, 15.0f * sc, kUeChrome, 2.5f);
+                d->strokeRect(d->user, cx - tw * 0.5f, ly, tw, 15.0f * sc, withA(rc, 0.85f), 1.0f, 2.5f);
+                drawTextCenter(d, cx, ly + 2.5f * sc, 9.2f * sc, rgba(1.0f, 0.90f, 0.50f, 1.0f), to.label);
+            }
+        }
     }
 
     // B. 3D Niagara-Style FX Emitter Beacons
@@ -1123,6 +1177,120 @@ void renderViewportOverlays(const NodDrawApi* d, const NodInput* in, const HudSn
 }
 
 // ============================================================================
+// Landscape mode panel (UE5 "Landscape > Sculpt" style): tools, brush settings, readouts. Returns its height.
+// ============================================================================
+static float renderLandscapePanel(const NodDrawApi* d, const HudSnapshot& hud, float px, float py, float pw, float maxH, float sc,
+                                  bool ptrOk, float mx, float my, bool clicked)
+{
+    auto& s = g_state;
+    const TerrainOverlay& to = hud.terrainOverlay;
+    const float pad = 8.0f * sc;
+    const float innerW = pw - pad * 2.0f;
+    const float panelH = std::min(maxH, 352.0f * sc);
+    d->fillRect(d->user, px + 2.0f, py + 3.0f, pw, panelH, rgba(0.0f, 0.0f, 0.0f, 0.40f), 4.0f * sc);
+    d->fillRect(d->user, px, py, pw, panelH, withA(kUePanel, 0.97f), 4.0f * sc);
+    d->strokeRect(d->user, px, py, pw, panelH, withA(kUeGreen, 0.75f), 1.2f, 4.0f * sc);
+    d->pushClip(d->user, px, py, pw, panelH);
+
+    float y = py + 6.0f * sc;
+    d->drawText(d->user, px + pad, y, 11.0f * sc, kUeText, "LANDSCAPE  -  SCULPT");
+    if (ueButton(d, px + pw - pad - 18.0f * sc, y - 1.0f * sc, 18.0f * sc, 16.0f * sc, sc, "X", kUeMuted, false, false, ptrOk, mx, my, clicked, false))
+        s.terrainSculptMode = false;
+    y += 15.0f * sc;
+    drawTextFit(d, px + pad, y, innerW, 8.4f * sc, kUeOrange, "Experimental: shapes the ground you walk and drive on");
+    y += 15.0f * sc;
+
+    // Tools
+    static const char* kTools[4] = { "Raise", "Lower", "Flatten", "Smooth" };
+    const float tg = 3.0f * sc, tw = (innerW - tg * 3.0f) / 4.0f, th = 24.0f * sc;
+    for (int t = 0; t < 4; ++t) {
+        if (ueButton(d, px + pad + t * (tw + tg), y, tw, th, sc, kTools[t], kUeGreen, false, s.terrainTool == t, ptrOk, mx, my, clicked, false))
+            s.terrainTool = t;
+    }
+    y += th + 8.0f * sc;
+
+    // Brush settings
+    const float lblW = 58.0f * sc, rowH = 18.0f * sc, sw = innerW - lblW;
+    auto sliderRow = [&](const char* lbl, const char* tag, NodColor col, float* v, float lo, float hi, float step, const char* fmt) {
+        drawTextFit(d, px + pad, y + 3.0f * sc, lblW - 4.0f * sc, 9.2f * sc, kUeText, lbl);
+        ueAxisSlider(d, px + pad + lblW, y, sw, rowH, sc, tag, col, v, lo, hi, step, step * 5.0f, fmt,
+                     false, ptrOk, mx, my, clicked, true, false, false, false);
+        y += rowH + 5.0f * sc;
+    };
+    sliderRow("Brush Size", "R", kUeBlue, &s.terrainRadius, 5.0f, 150.0f, 1.0f, "%.0f m");
+    sliderRow("Strength", "S", kUeOrange, &s.terrainStrength, 0.1f, 10.0f, 0.1f, "%.1f m/s");
+    sliderRow("Falloff", "F", kUeViolet, &s.terrainFalloff, 0.0f, 1.0f, 0.05f, "%.2f");
+
+    // What the brush may move
+    drawTextFit(d, px + pad, y + 4.0f * sc, lblW - 4.0f * sc, 9.2f * sc, kUeText, "Affects");
+    {
+        static const char* kAff[3] = { "Terrain", "+ Roads", "All" };
+        const float aw = (sw - tg * 2.0f) / 3.0f;
+        for (int a = 0; a < 3; ++a) {
+            if (ueButton(d, px + pad + lblW + a * (aw + tg), y, aw, 19.0f * sc, sc, kAff[a], kUeBlue, false, s.terrainAffects == a, ptrOk, mx, my, clicked, false))
+                s.terrainAffects = a;
+        }
+    }
+    y += 19.0f * sc + 6.0f * sc;
+
+    // Toggles + actions
+    {
+        const float hw = (innerW - tg) * 0.5f, bh = 19.0f * sc;
+        if (ueButton(d, px + pad, y, hw, bh, sc, s.terrainShowMesh ? "Wireframe: ON" : "Wireframe: OFF", kUeBlue, false, s.terrainShowMesh, ptrOk, mx, my, clicked, false))
+            s.terrainShowMesh = !s.terrainShowMesh;
+        if (ueButton(d, px + pad + hw + tg, y, hw, bh, sc, s.terrainKeepEdits ? "Keep Edits: ON" : "Keep Edits: OFF", kUeBlue, false, s.terrainKeepEdits, ptrOk, mx, my, clicked, false))
+            s.terrainKeepEdits = !s.terrainKeepEdits;
+        y += bh + 4.0f * sc;
+        const float bw3 = (innerW - tg * 2.0f) / 3.0f;
+        char uBuf[32]; std::snprintf(uBuf, sizeof(uBuf), "Undo (%d)", to.undoSteps);
+        if (ueButton(d, px + pad, y, bw3, bh, sc, uBuf, kUeBlue, false, false, ptrOk, mx, my, clicked, false)) queueUiAction(ActionId::TerrainSculptUndo);
+        if (ueButton(d, px + pad + bw3 + tg, y, bw3, bh, sc, "Check Ground", kUeBlue, false, false, ptrOk, mx, my, clicked, false)) queueUiAction(ActionId::TerrainSculptCheck);
+        if (ueButton(d, px + pad + (bw3 + tg) * 2.0f, y, bw3, bh, sc, "Reset All", kUeRed, false, false, ptrOk, mx, my, clicked, false)) queueUiAction(ActionId::TerrainSculptReset);
+        y += bh + 8.0f * sc;
+    }
+
+    // Readouts
+    d->fillRect(d->user, px + pad, y, innerW, 66.0f * sc, kUeInput, 3.0f * sc);
+    float ly = y + 4.0f * sc;
+    char b1[128];
+    if (to.unsupported) {
+        drawTextFit(d, px + pad + 5.0f * sc, ly, innerW - 10.0f * sc, 9.0f * sc, kUeRed, "This game version is not supported");
+    } else if (!to.brushValid) {
+        drawTextFit(d, px + pad + 5.0f * sc, ly, innerW - 10.0f * sc, 9.0f * sc, kUeMuted, "Move the mouse over the ground");
+    } else {
+        std::snprintf(b1, sizeof(b1), "Ground points under brush: %d", to.ptsInBrush);
+        drawTextFit(d, px + pad + 5.0f * sc, ly, innerW - 10.0f * sc, 9.0f * sc, to.ptsInBrush < 3 ? kUeOrange : kUeGreenHi, b1);
+        if (to.ptsInBrush < 3) {
+            ly += 12.0f * sc;
+            drawTextFit(d, px + pad + 5.0f * sc, ly, innerW - 10.0f * sc, 8.6f * sc, kUeOrange, "Few points here: use a bigger brush");
+        } else if (to.roomUp >= 0.0f) {
+            ly += 12.0f * sc;
+            std::snprintf(b1, sizeof(b1), "Room here: up %.1f m, down %.1f m", to.roomUp, to.roomDown);
+            drawTextFit(d, px + pad + 5.0f * sc, ly, innerW - 10.0f * sc, 8.6f * sc, kUeMuted, b1);
+        }
+    }
+    ly = y + 30.0f * sc;
+    std::snprintf(b1, sizeof(b1), "Edited points: %d", to.editedPts);
+    drawTextFit(d, px + pad + 5.0f * sc, ly, innerW - 10.0f * sc, 8.6f * sc, kUeMuted, b1);
+    ly += 12.0f * sc;
+    drawTextFit(d, px + pad + 5.0f * sc, ly, innerW - 10.0f * sc, 8.6f * sc, to.painting ? kUeGreenHi : kUeText, to.status);
+    y += 66.0f * sc + 6.0f * sc;
+
+    drawTextFit(d, px + pad, y, innerW, 8.6f * sc, kUeText, "Left-drag: paint   Shift: invert   Wheel: size");
+    y += 12.0f * sc;
+    drawTextFit(d, px + pad, y, innerW, 8.6f * sc, kUeText, "Ctrl+Z: undo stroke   [ / ]: size");
+    y += 13.0f * sc;
+    drawTextFit(d, px + pad, y, innerW, 8.0f * sc, kUeMuted, "Collision only: the drawn ground stays the same.");
+    y += 11.0f * sc;
+    drawTextFit(d, px + pad, y, innerW, 8.0f * sc, kUeMuted, "Green / red wireframe = your raised / lowered ground.");
+    d->popClip(d->user);
+    return panelH;
+}
+
+static bool g_terrainDrag = false;   // a left-drag that started on the ground in Landscape mode
+static bool g_prevKeyLB = false, g_prevKeyRB = false;
+
+// ============================================================================
 // 2. Full 1:1 Unreal Engine 5 Level Editor Workspace
 // ============================================================================
 static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud, float dt, float animTime,
@@ -1164,11 +1332,42 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         if (g_lookPicking && !(g_dd.mode != UeDdMode::None && g_dd.id == 9004) && s.sceneEnvPresetIdx == g_envPrevIdx) g_lookPicking = false;
     }
 
-    const bool hasPtr   = (in->hasPointer != 0);
+    // ---- Popup watchdog: a dropdown / modal that has not been drawn for a few frames (its frame was cut short)
+    //      is closed, so it can never sit invisible and swallow every click ("the UI stopped responding") ----
+    {
+        const uint64_t fn = UC::frameNo();
+        if (g_dd.mode != UeDdMode::None) {
+            if (g_ddLastSeen == 0) g_ddLastSeen = fn;
+            else if (fn - g_ddLastSeen > 3) { logUiFault("Studio:Watchdog", "dropdown not drawn for 3 frames - closed"); closeDropdown(); }
+        }
+        if (g_confirm.active) {
+            if (g_confirmLastSeen == 0) g_confirmLastSeen = fn;
+            if (fn - g_confirmLastSeen > 3) { logUiFault("Studio:Watchdog", "confirm modal not drawn for 3 frames - closed"); g_confirm = UeConfirm{}; }
+        } else {
+            g_confirmLastSeen = 0;
+        }
+        // The renderer ran out of room even for the popup layer: an invisible popup must never keep the input
+        static int s_starved = 0;
+        const bool popupOpen = g_dd.mode != UeDdMode::None || g_confirm.active;
+        s_starved = (popupOpen && UC::budget::lastTopStarved()) ? s_starved + 1 : 0;
+        if (s_starved >= 3) {
+            logUiFault("Studio:Watchdog", "popup could not be drawn (overlay vertex budget full) - closed");
+            closeDropdown();
+            g_confirm = UeConfirm{};
+            s_starved = 0;
+        }
+    }
+
     const float mx      = in->mouseX;
     const float my      = in->mouseY;
+    // A popup on the shared top layer (Sequencer menus / item picker, the asset card) covers the pointer: nothing
+    // underneath hovers or clicks. A drag that is already running keeps the pointer.
+    const bool dragLive = g_dragSlider != nullptr || g_gizmoDragAxis >= 0 || g_outDragging || g_terrainDrag;
+    const bool ptrBlocked = in->hasPointer != 0 && !dragLive && UC::pointerBlocked(mx, my);
+    const bool hasPtr   = (in->hasPointer != 0) && !ptrBlocked;
     const bool ddOpen   = (g_dd.mode != UeDdMode::None) || g_confirm.active;   // any popup owns the input
     const bool clicked  = hasPtr && (in->mousePressed != 0) && !ddOpen;
+    (void)ptrBlocked;
     const bool tipOk    = !ddOpen && hasPtr && !in->mouseDown;
 
     // Continuous drag for active UE5 XYZ / Rotation / FX Slider bar
@@ -1184,17 +1383,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
     // The Sequencer panel owns the keyboard while a text card / search box there is being typed in
     const bool seqTyping = shades::ui::seqpanel::wantsKeyboard();
 
-    // Scene Studio 2.0: Keyboard shortcuts (Ctrl+Z Undo, Ctrl+Y Redo, Ctrl+D Duplicate)
-    if (!ddOpen && !g_scenSearchFocused && !seqTyping) {
-        bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-        bool kz = ctrl && ((GetAsyncKeyState('Z') & 0x8000) != 0);
-        bool ky = ctrl && ((GetAsyncKeyState('Y') & 0x8000) != 0);
-        bool kd = ctrl && ((GetAsyncKeyState('D') & 0x8000) != 0);
-        if (kz && !g_prevKeyCtrlZ) g_pendingActions.push_back(ActionId::SceneUndo);
-        if (ky && !g_prevKeyCtrlY) g_pendingActions.push_back(ActionId::SceneRedo);
-        if (kd && !g_prevKeyCtrlD) g_pendingActions.push_back(ActionId::SceneCloneSelected);
-        g_prevKeyCtrlZ = kz; g_prevKeyCtrlY = ky; g_prevKeyCtrlD = kd;
-    }
+    // (Keyboard shortcuts run at the END of the frame, after every panel had the chance to use the key.)
 
     // Live keyboard capture for inline Scenario Search Box!
     if (!ddOpen && g_scenSearchFocused) {
@@ -1208,9 +1397,9 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         } else if (pollTypingInput(s.sceneScenSearch, sizeof(s.sceneScenSearch))) {
             s.sceneActorScenIdx = 0;
         }
-        const bool bsDown = (GetAsyncKeyState(VK_BACK) & 0x8000) != 0;
-        const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-        if ((in->navBack && !bsDown) || escDown || (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0) {
+        // Enter / Esc / Tab finish typing; the pad's B too (a keyboard Backspace / Esc was consumed by the field)
+        const bool padBack = in->navBack && !UC::kb::consumedHold(VK_BACK) && !UC::kb::consumedHold(VK_ESCAPE);
+        if ((g_lastTypeFlags & (UC::kb::TR_Enter | UC::kb::TR_Escape | UC::kb::TR_Tab)) || padBack) {
             g_scenSearchFocused = false;
         }
     }
@@ -1244,9 +1433,12 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             g_zone = (g_zone + 3) % 4;
             if (g_zone == 1) g_drawerOpen = true;
         }
-        if (in->navBack) exitToMenu = true;
-        if (padXPressed) g_pendingActions.push_back((g_drawerOpen && g_bottomTab == 0 && g_drawerTab == 8) ? ActionId::SceneWaterPlace : ActionId::SceneQuickPlace);
-        if (padYPressed) g_pendingActions.push_back(ActionId::SceneToggleFreeze);
+        if (in->navBack && g_backPendingFrame == 0) g_backPendingFrame = UC::frameNo();   // decided at the end of the next frame
+        const bool seqHasPad = (g_zone == 1 && g_drawerOpen && g_bottomTab == 1);   // Square / Triangle are Sequencer buttons then
+        if (padXPressed && !seqHasPad) g_pendingActions.push_back((g_drawerOpen && g_bottomTab == 0 && g_drawerTab == 8) ? ActionId::SceneWaterPlace
+                                                  : (g_drawerOpen && g_bottomTab == 0 && g_drawerTab == 9) ? ActionId::SceneBuildingPlace
+                                                                                                             : ActionId::SceneQuickPlace);
+        if (padYPressed && !seqHasPad) g_pendingActions.push_back(ActionId::SceneToggleFreeze);
     }
 
     const bool zTop  = (g_zone == 0);
@@ -1275,7 +1467,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
     // ========================================================================
     // 1. UE5 TOP MENU BAR (22px — File v | Edit v | Actor v | Scenarios | Drawer | < SHADES)
     // ========================================================================
-    {
+    guardPanel(d, "Studio:MenuBar", [&](const NodDrawApi* d) {
         d->fillRect(d->user, 0.0f, 0.0f, W, menuBarH, kUeChrome, 0.0f);
         d->drawLine(d->user, 0.0f, menuBarH - 1.0f, W, menuBarH - 1.0f, 1.0f, kUeSeam);
 
@@ -1327,10 +1519,18 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             g_lookPicking = false;
             if (fromLookMenu && s.sceneEnvPresetIdx > 0) g_pendingActions.push_back(ActionId::SceneApplyEnvPreset);
         }
+        {   // Landscape mode switch (UE5 "Modes > Landscape"): the brush panel opens in the viewport
+            const float lx = mx0, lw = 70.0f * sc;
+            if (s.terrainSculptMode) {
+                d->fillRect(d->user, lx, 2.0f, lw, menuBarH - 4.0f, withA(kUeGreen, 0.30f), 2.0f);
+                d->strokeRect(d->user, lx, 2.0f, lw, menuBarH - 4.0f, withA(kUeGreen, 0.90f), 1.0f, 2.0f);
+            }
+            if (menuBarBtn("Landscape", lw, false, 0)) s.terrainSculptMode = !s.terrainSculptMode;
+        }
         if (menuBarBtn("Scenarios", 56.0f * sc, false, 0)) { g_drawerTab = 5; g_drawerOpen = true; g_zone = 1; }
         if (menuBarBtn("Drawer", 44.0f * sc, false, 0))    { if (g_drawerOpen && g_bottomTab == 0) g_drawerOpen = false; else { g_drawerOpen = true; g_bottomTab = 0; } }
         if (menuBarBtn("Sequencer", 62.0f * sc, g_drawerOpen && g_bottomTab == 1, 0)) {
-            if (g_drawerOpen && g_bottomTab == 1) g_drawerOpen = false; else { g_drawerOpen = true; g_bottomTab = 1; }
+            if (g_drawerOpen && g_bottomTab == 1) g_drawerOpen = false; else { g_drawerOpen = true; g_bottomTab = 1; g_zone = 1; }
         }
 
         // Scene File Tab Badge
@@ -1347,12 +1547,12 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         if (ueButton(d, W - exW - 6.0f * sc, 2.5f * sc, exW, menuBarH - 5.0f * sc, sc, "< SHADES", kUeBlue, zTop && g_topFocus == 12, false, !ddOpen && hasPtr, mx, my, clicked, navAccept)) {
             exitToMenu = true;
         }
-    }
+    });
 
     // ========================================================================
     // 2. ZONE 0 — UE5 MAIN TOOLBAR (34px — Save, Place, PIE Play/Pause/Stop, SlowMo v, Pilot Cam, C1..C6)
     // ========================================================================
-    {
+    guardPanel(d, "Studio:Toolbar", [&](const NodDrawApi* d) {
         const float ty = menuBarH;
         d->fillRect(d->user, 0.0f, ty, W, toolBarH, kUePanel, 0.0f);
         d->drawLine(d->user, 0.0f, ty + toolBarH - 1.0f, W, ty + toolBarH - 1.0f, 1.0f, kUeSeam);
@@ -1453,12 +1653,12 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 g_pendingActions.push_back(ActionId::SceneSaveCamBookmark);
             }
         }
-    }
+    });
 
     // ========================================================================
     // 3. OPEN CENTER 3D VIEWPORT — UE5 FLOATING VIEWPORT PILLS, SNAP DROPDOWNS & CORNER AXES
     // ========================================================================
-    {
+    guardPanel(d, "Studio:Viewport", [&](const NodDrawApi* d) {
         const float vTop = bodyY + 6.0f * sc;
         const float ph = 20.0f * sc;
 
@@ -1503,7 +1703,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         const float seqY = vTop + ph + 5.0f * sc;
         float sx = 8.0f * sc;
         if (ueButton(d, sx, seqY, 84.0f * sc, ph, sc, "Sequencer", kUeOrange, false, g_drawerOpen && g_bottomTab == 1, !ddOpen && hasPtr, mx, my, clicked, false)) {
-            if (g_drawerOpen && g_bottomTab == 1) g_drawerOpen = false; else { g_drawerOpen = true; g_bottomTab = 1; }
+            if (g_drawerOpen && g_bottomTab == 1) g_drawerOpen = false; else { g_drawerOpen = true; g_bottomTab = 1; g_zone = 1; }
         }
         sx += 88.0f * sc;
         {
@@ -1515,7 +1715,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             if (!hasSeq) std::snprintf(plLbl, sizeof(plLbl), "> Play");
             if (ueButton(d, sx, seqY, 96.0f * sc, ph, sc, plLbl, kUeBlue, false, seqPlaying, !ddOpen && hasPtr, mx, my, clicked, false)) {
                 if (hasSeq) guardPanel(d, "Seq:TogglePlay", [&](const NodDrawApi*) { shades::ui::seqpanel::togglePlay(); });
-                else { g_drawerOpen = true; g_bottomTab = 1; }
+                else { g_drawerOpen = true; g_bottomTab = 1; g_zone = 1; }
             }
         }
         sx += 100.0f * sc;
@@ -1536,7 +1736,40 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         const float openVpH = std::max(20.0f, (bodyY + vpH) - openVpY);
         const bool inOpenVp = !ddOpen && hasPtr && !g_dragSlider && hitRect(mx, my, 0.0f, openVpY, vpW, openVpH);
         g_gizmoHoverAxis = -1;
-        if (hud.sceneGizmoValid && (inOpenVp || g_gizmoDragAxis >= 0)) {
+
+        // Landscape mode: the brush panel sits at the left of the viewport and the mouse paints the ground
+        const bool landscape = s.terrainSculptMode;
+        if (landscape) {
+            const float pw = 236.0f * sc, px = 8.0f * sc, py = openVpY;
+            const float ph2 = renderLandscapePanel(d, hud, px, py, pw, std::max(60.0f * sc, (bodyY + vpH) - py - 6.0f * sc), sc,
+                                                   !ddOpen && hasPtr, mx, my, clicked);
+            const bool overPanel = hasPtr && hitRect(mx, my, px, py, pw, ph2);
+            const bool onGround = inOpenVp && !overPanel;
+            if (clicked && onGround) g_terrainDrag = true;
+            if (!in->mouseDown || ddOpen || !hasPtr) g_terrainDrag = false;
+            s.terrainMouseValid = onGround || (g_terrainDrag && hasPtr);
+            if (s.terrainMouseValid) {
+                s.terrainMouseNX = mx / std::max(1.0f, W);
+                s.terrainMouseNY = my / std::max(1.0f, H);
+            }
+            s.terrainPaintDown = g_terrainDrag;
+            s.terrainPaintInvert = UC::kb::shift();
+            if (onGround && !g_terrainDrag && std::fabs(in->mouseWheel) > 0.01f)
+                s.terrainRadius = std::clamp(s.terrainRadius * (in->mouseWheel > 0.0f ? 1.12f : 1.0f / 1.12f), 5.0f, 150.0f);
+            const bool kLB = onGround && UC::kb::down(VK_OEM_4);
+            const bool kRB = onGround && UC::kb::down(VK_OEM_6);
+            if (kLB && !g_prevKeyLB) s.terrainRadius = std::clamp(s.terrainRadius - 5.0f, 5.0f, 150.0f);
+            if (kRB && !g_prevKeyRB) s.terrainRadius = std::clamp(s.terrainRadius + 5.0f, 5.0f, 150.0f);
+            g_prevKeyLB = kLB; g_prevKeyRB = kRB;
+        } else {
+            g_terrainDrag = false;
+            s.terrainMouseValid = false;
+            s.terrainPaintDown = false;
+        }
+
+        if (landscape) {
+            // selection and the move gizmo are off while sculpting
+        } else if (hud.sceneGizmoValid && (inOpenVp || g_gizmoDragAxis >= 0)) {
             const float ox = hud.sceneGizmoOX * W, oy = hud.sceneGizmoOY * H;
             const float tips[3][2] = {
                 { hud.sceneGizmoXX * W, hud.sceneGizmoXY * H },
@@ -1564,7 +1797,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 float dmy = my - g_gizmoPrevMy;
                 g_gizmoPrevMx = mx;
                 g_gizmoPrevMy = my;
-                const bool fineMod = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) || (kPosSnaps[g_posSnapIdx] <= 0.025f);
+                const bool fineMod = (UC::kb::shift()) || (kPosSnaps[g_posSnapIdx] <= 0.025f);
                 if (g_gizmoMode == 1) {
                     s.sceneDragRotYaw += dmx * (fineMod ? 0.12f : 0.45f);
                 } else {
@@ -1585,13 +1818,15 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         }
 
         // Top-Right Viewport Gizmo & Real UE5 Snap Dropdowns (Move | Rot | Grid v | Rot v | Speed v)
-        const float gizW = 290.0f * sc;
+        const float gizW = 366.0f * sc;
         float gx = vpW - gizW - 8.0f * sc;
         if (gx > vx + 80.0f * sc) {
-            if (ueButton(d, gx, vTop, 40.0f * sc, ph, sc, "Move", kUeBlue, false, g_gizmoMode == 0, !ddOpen && hasPtr, mx, my, clicked, false)) g_gizmoMode = 0;
+            if (ueButton(d, gx, vTop, 40.0f * sc, ph, sc, "Move", kUeBlue, false, !landscape && g_gizmoMode == 0, !ddOpen && hasPtr, mx, my, clicked, false)) { g_gizmoMode = 0; s.terrainSculptMode = false; }
             gx += 43.0f * sc;
-            if (ueButton(d, gx, vTop, 34.0f * sc, ph, sc, "Rot",  kUeBlue, false, g_gizmoMode == 1, !ddOpen && hasPtr, mx, my, clicked, false)) g_gizmoMode = 1;
+            if (ueButton(d, gx, vTop, 34.0f * sc, ph, sc, "Rot",  kUeBlue, false, !landscape && g_gizmoMode == 1, !ddOpen && hasPtr, mx, my, clicked, false)) { g_gizmoMode = 1; s.terrainSculptMode = false; }
             gx += 38.0f * sc;
+            if (ueButton(d, gx, vTop, 72.0f * sc, ph, sc, "Landscape", kUeGreen, false, landscape, !ddOpen && hasPtr, mx, my, clicked, false)) s.terrainSculptMode = !s.terrainSculptMode;
+            gx += 76.0f * sc;
 
             static const std::vector<const char*> kPosOpts = {
                 "0.005m (5mm Ultra)", "0.01m (1cm Micro)", "0.025m (2.5cm)", "0.05m (5cm Fine)",
@@ -1631,13 +1866,15 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         d->drawText(d->user, triX + 18.0f * sc, triY - 2.0f * sc,  8.0f * sc, kUeAxisX, "X");
         d->drawText(d->user, triX + 12.0f * sc, triY - 12.0f * sc, 8.0f * sc, kUeAxisY, "Y");
         d->drawText(d->user, triX - 3.0f * sc,  triY - 26.0f * sc, 8.0f * sc, kUeAxisZ, "Z");
-    }
+    });
 
     // ========================================================================
     // 4. ZONE 1 — COLLAPSIBLE UE5 BOTTOM CONTENT DRAWER (Folder Tree + Dropdowns + Visual Asset Tiles)
     // ========================================================================
+    guardPanel(d, "Studio:BottomDock", [&](const NodDrawApi* d) {
     if (g_drawerOpen && drawerH > 20.0f && g_bottomTab == 1) {
         // Guarded: a throw inside the Sequencer (e.g. a toast taking g_mutex again) skips only this panel for one frame
+        shades::ui::seqpanel::setPadFocus(g_zone == 1);
         const bool seqOk = guardPanel(d, "Seq:Panel", [&](const NodDrawApi* gd) {
             shades::ui::seqpanel::render(gd, in, hud, 0.0f, bodyY + vpH, vpW, drawerH, sc, !ddOpen && !g_scenSearchFocused);
         });
@@ -1657,13 +1894,13 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         d->fillRect(d->user, dx, dy + 2.0f * sc, dw, hdrH, kUeChrome, 0.0f);
         d->drawLine(d->user, dx, dy + 2.0f * sc + hdrH, dx + dw, dy + 2.0f * sc + hdrH, 1.0f, kUeSeam);
 
-        constexpr int kNumFolders = 9;
-        static const char* kFolderNames[kNumFolders] = { "12 Scenarios", "Vehicles", "NPCs / Actors", "Animals", "Props (Pool)", "Pyro / FX", "26k Props", "1.3k MLOs", "Water FX" };
-        static const int   kFolderIds[kNumFolders]   = { 5, 0, 1, 2, 3, 4, 6, 7, 8 };
-        static const char* kFolderTags[kNumFolders]  = { "SET", "VEH", "NPC", "ANM", "PRP", "FX", "26K", "MLO", "H2O" };
-        const NodColor     kFolderCols[kNumFolders]  = { kUeOrange, kUeBlueHi, kUeViolet, kUeGreenHi, kUeOrange, kUePink, kUeGreenHi, kUeBlueHi, kUeWater };
+        constexpr int kNumFolders = 10;
+        static const char* kFolderNames[kNumFolders] = { "12 Scenarios", "Vehicles", "NPCs / Actors", "Animals", "Props (Pool)", "Pyro / FX", "26k Props", "Buildings", "1.3k MLOs", "Water FX" };
+        static const int   kFolderIds[kNumFolders]   = { 5, 0, 1, 2, 3, 4, 6, 9, 7, 8 };
+        static const char* kFolderTags[kNumFolders]  = { "SET", "VEH", "NPC", "ANM", "PRP", "FX", "26K", "BLD", "MLO", "H2O" };
+        const NodColor     kFolderCols[kNumFolders]  = { kUeOrange, kUeBlueHi, kUeViolet, kUeGreenHi, kUeOrange, kUePink, kUeGreenHi, kUeBuilding, kUeBlueHi, kUeWater };
 
-        if (g_drawerTab < 0 || g_drawerTab > 8) g_drawerTab = 5;
+        if (g_drawerTab < 0 || g_drawerTab > 9) g_drawerTab = 5;
         int curFolderSlot = 0;
         for (int f = 0; f < kNumFolders; ++f) if (kFolderIds[f] == g_drawerTab) curFolderSlot = f;
 
@@ -1676,7 +1913,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             if (g_drawerFocus == 0) {
                 if (navDown) { curFolderSlot = (curFolderSlot + 1) % kNumFolders; g_drawerTab = kFolderIds[curFolderSlot]; if (g_drawerTab < 5) s.scenePlaceKindIdx = g_drawerTab; g_drawerScroll = 0.0f; }
                 if (navUp)   { curFolderSlot = (curFolderSlot + kNumFolders - 1) % kNumFolders; g_drawerTab = kFolderIds[curFolderSlot]; if (g_drawerTab < 5) s.scenePlaceKindIdx = g_drawerTab; g_drawerScroll = 0.0f; }
-                if (navRight || navAccept) { g_drawerFocus = (g_drawerTab < 4 || g_drawerTab == 5 || g_drawerTab == 6) ? 1 : 2; }
+                if (navRight || navAccept) { g_drawerFocus = (g_drawerTab < 4 || g_drawerTab == 5 || g_drawerTab == 6 || g_drawerTab == 9) ? 1 : 2; }
             } else if (g_drawerFocus == 1) {
                 if (navDown) g_drawerFocus = 2;
                 if (navUp)   g_drawerFocus = 0;
@@ -1708,6 +1945,29 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 g_pendingActions.push_back(ActionId::SceneJumpInteriorMlo);
             }
             rx -= 98.0f * sc;
+        } else if (g_drawerTab == 9) {
+            tipIf(tipOk, mx, my, rx - 100.0f * sc, hby, 100.0f * sc, hbh, "Spawn the picked building at the blue ring (pad X). Its map area must be loaded");
+            if (ueButton(d, rx - 100.0f * sc, hby, 100.0f * sc, hbh, sc, "+ Place Building", kUeBuilding, false, true, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                g_pendingActions.push_back(ActionId::SceneBuildingPlace);
+            }
+            rx -= 104.0f * sc;
+            tipIf(tipOk, mx, my, rx - 60.0f * sc, hby, 60.0f * sc, hbh, "Go to where the game placed this building (loads its area so it can be spawned)");
+            if (ueButton(d, rx - 60.0f * sc, hby, 60.0f * sc, hbh, sc, "Go There", kUeBlue, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                g_pendingActions.push_back(ActionId::SceneBuildingGoThere);
+            }
+            rx -= 64.0f * sc;
+            tipIf(tipOk, mx, my, rx - 62.0f * sc, hby, 62.0f * sc, hbh, "Also spawn the pieces that stand on the same spot (details, glass, decals), attached");
+            if (ueButton(d, rx - 62.0f * sc, hby, 62.0f * sc, hbh, sc, s.sceneBuildingWithParts ? "Parts: ON" : "Parts: OFF", kUeOrange, false,
+                         s.sceneBuildingWithParts, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                s.sceneBuildingWithParts = !s.sceneBuildingWithParts;
+            }
+            rx -= 66.0f * sc;
+            if (!std::isfinite(s.sceneBuildingYaw)) s.sceneBuildingYaw = 0.0f;
+            char yBuf[20]; std::snprintf(yBuf, sizeof(yBuf), "Yaw %.0fd", std::fmod(s.scenePlaceHeading + s.sceneBuildingYaw + 720.0f, 360.0f));
+            if (ueButton(d, rx - 56.0f * sc, hby, 56.0f * sc, hbh, sc, yBuf, kUeBlue, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                s.sceneBuildingYaw = std::fmod(s.sceneBuildingYaw + 45.0f, 360.0f);
+            }
+            rx -= 60.0f * sc;
         } else if (g_drawerTab == 8) {
             tipIf(tipOk, mx, my, rx - 92.0f * sc, hby, 92.0f * sc, hbh, "Place the picked water prop / water effect at the blue ring (pad X)");
             if (ueButton(d, rx - 92.0f * sc, hby, 92.0f * sc, hbh, sc, "+ Place Water", kUeWater, false, true, !ddOpen && hasPtr, mx, my, clicked, false)) {
@@ -1810,6 +2070,15 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                     openIntDropdown(106, ddX, hby, ddW, hbh, &s.metaObjGroupIdx, grps);
                     g_drawerScroll = 0.0f;
                 }
+            } else if (g_drawerTab == 9) {
+                const auto& cats = features::buildings::categoryLabels();
+                const int nCat = std::max(1, (int)cats.size());
+                s.sceneBuildingCatIdx = std::clamp(s.sceneBuildingCatIdx, 0, nCat - 1);
+                if (ueDropdownBox(d, ddX, hby, ddW, hbh, sc, cats[s.sceneBuildingCatIdx].c_str(), 109, zDraw && g_drawerFocus == 1,
+                                  !ddOpen && hasPtr, mx, my, clicked, navAccept, &s.sceneBuildingCatIdx, nCat, navLeft, navRight)) {
+                    openIntDropdown(109, ddX, hby, ddW, hbh, &s.sceneBuildingCatIdx, cats);
+                    g_drawerScroll = 0.0f;
+                }
             } else if (g_drawerTab == 5) {
                 const auto& slots = features::scene_creator::g_diskSceneLabels;
                 int nSlots = std::max(1, (int)slots.size());
@@ -1883,12 +2152,41 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             if (!std::isfinite(s.sceneWaveLevel))  s.sceneWaveLevel = -1.0f;
             ueAxisSlider(d, gridX, gridY, half, rowH, sc, "Lv", kUeWater, &s.sceneWaterLevel, -20.0f, 30.0f, 0.5f, 2.5f, "%+.1fm",
                          false, inGrid, mx, my, clicked, inGrid, false, false, navFast);
-            ueAxisSlider(d, gridX + half + 6.0f * sc, gridY, half, rowH, sc, "Wv", kUeBlueHi, &s.sceneWaveLevel, -1.0f, 12.0f, 1.0f, 3.0f,
+            ueAxisSlider(d, gridX + half + 6.0f * sc, gridY, half, rowH, sc, "Wv", kUeBlueHi, &s.sceneWaveLevel, -1.0f, 58.0f, 1.0f, 3.0f,
                          s.sceneWaveLevel < -0.5f ? "Auto" : "%.0f", false, inGrid, mx, my, clicked, inGrid, false, false, navFast);
             s.sceneWaterLevel = std::clamp(s.sceneWaterLevel, -20.0f, 30.0f);
-            s.sceneWaveLevel  = std::clamp(std::round(s.sceneWaveLevel), -1.0f, 12.0f);
+            s.sceneWaveLevel  = std::clamp(std::round(s.sceneWaveLevel), -1.0f, 58.0f);
             tipIf(tipOk, mx, my, gridX, gridY, half, rowH, "Sea level offset (m) on top of the World menu setting - turn Water & Waves ON to apply");
             tipIf(tipOk, mx, my, gridX + half + 6.0f * sc, gridY, half, rowH, "Ocean wave strength 0-12 (Beaufort); Auto keeps the World / weather waves");
+            gridY += rowH + 4.0f * sc;
+        }
+
+        // ---- Buildings folder: catalog status + Survey (finds buildings away from you by moving the streaming focus) ----
+        if (g_drawerTab == 9) {
+            const float rowH = 19.0f * sc;
+            float bx = gridX + gridW - 6.0f * sc;
+            if (features::buildings::g_uiSurveyActive) {
+                const float bw = 82.0f * sc;
+                tipIf(tipOk, mx, my, bx - bw, gridY, bw, rowH, "Stop the survey (what it found so far is kept)");
+                if (ueButton(d, bx - bw, gridY, bw, rowH, sc, "Stop Survey", kUeRed, false, true, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                    g_pendingActions.push_back(ActionId::SceneBuildingSurveyStop);
+                }
+                bx -= bw + 4.0f * sc;
+            } else {
+                const float bw1 = 74.0f * sc, bw2 = 78.0f * sc;
+                tipIf(tipOk, mx, my, bx - bw2, gridY, bw2, rowH, "Sweep the whole map for buildings (long; you can stop it any time)");
+                if (ueButton(d, bx - bw2, gridY, bw2, rowH, sc, "Survey Map", kUeOrange, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                    g_pendingActions.push_back(ActionId::SceneBuildingSurveyMap);
+                }
+                bx -= bw2 + 4.0f * sc;
+                tipIf(tipOk, mx, my, bx - bw1, gridY, bw1, rowH, "Find the buildings within 2 km without moving you (a few minutes)");
+                if (ueButton(d, bx - bw1, gridY, bw1, rowH, sc, "Survey 2 km", kUeBuilding, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                    g_pendingActions.push_back(ActionId::SceneBuildingSurveyNear);
+                }
+                bx -= bw1 + 4.0f * sc;
+            }
+            drawTextFit(d, gridX + 2.0f * sc, gridY + 5.0f * sc, std::max(20.0f * sc, bx - gridX - 6.0f * sc), 8.2f * sc,
+                        features::buildings::g_uiSurveyActive ? kUeBuilding : kUeMuted, features::buildings::g_statusText.c_str());
             gridY += rowH + 4.0f * sc;
         }
 
@@ -1936,6 +2234,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         else if (g_drawerTab == 2) { itemCount = (int)features::spawner::g_animalLabels.size();         idxPtr = &s.spawnerAnimalIdx; }
         else if (g_drawerTab == 3) { itemCount = (int)features::spawner::g_propLabels.size();           idxPtr = &s.spawnerPropIdx; }
         else if (g_drawerTab == 8) { itemCount = features::scene_creator::waterKitCount();             idxPtr = &s.sceneWaterKitIdx; }
+        else if (g_drawerTab == 9) { itemCount = (int)features::buildings::g_labels.size();            idxPtr = &s.sceneBuildingIdx; }
         else if (s.sceneFxTypeIdx == 1) { itemCount = features::scene_creator::fxPresetCount(1); idxPtr = &s.sceneLightPresetIdx; }
         else if (s.sceneFxTypeIdx == 2) { itemCount = features::scene_creator::fxPresetCount(2); idxPtr = &s.sceneFogPresetIdx; }
         else if (s.sceneFxTypeIdx == 3) { itemCount = (int)features::meta_tuning::g_timecycleLabels.size(); idxPtr = &s.scenePpTcIdx; }
@@ -1953,6 +2252,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             if (g_drawerTab == 2) return vs(features::spawner::g_animalLabels);
             if (g_drawerTab == 3) return vs(features::spawner::g_propLabels);
             if (g_drawerTab == 8) return features::scene_creator::waterKitLabel(i);
+            if (g_drawerTab == 9) return vs(features::buildings::g_labels);
             if (fxTileType == 1 || fxTileType == 2) return features::scene_creator::fxPresetLabel(fxTileType, i);
             if (fxTileType == 3) return vs(features::meta_tuning::g_timecycleLabels);
             constexpr int kOs = (int)(sizeof(data::kPtfxOneShots) / sizeof(data::kPtfxOneShots[0]));
@@ -1999,7 +2299,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 }
                 if (navDown) np = std::min(nPos - 1, cp + cols);
                 if (navUp) {
-                    if (cp < cols) g_drawerFocus = (g_drawerTab < 4 || g_drawerTab == 5) ? 1 : 0;
+                    if (cp < cols) g_drawerFocus = (g_drawerTab < 4 || g_drawerTab == 5 || g_drawerTab == 9) ? 1 : 0;
                     else np = cp - cols;
                 }
                 if (np != cp || (curPos < 0 && (navRight || navDown))) {
@@ -2011,6 +2311,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                     else if (g_drawerTab == 6) g_pendingActions.push_back(ActionId::SceneSpawnShadesObject);
                     else if (g_drawerTab == 7) g_pendingActions.push_back(ActionId::SceneJumpInteriorMlo);
                     else if (g_drawerTab == 8) g_pendingActions.push_back(ActionId::SceneWaterPlace);
+                    else if (g_drawerTab == 9) g_pendingActions.push_back(ActionId::SceneBuildingPlace);
                     else g_pendingActions.push_back(ActionId::SceneQuickPlace);
                 }
             }
@@ -2048,6 +2349,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                                 : (g_drawerTab == 6) ? kUeGreenHi
                                 : (g_drawerTab == 7) ? kUeBlueHi
                                 : (g_drawerTab == 8) ? kUeWater
+                                : (g_drawerTab == 9) ? ((i < (int)features::buildings::g_hereNow.size() && features::buildings::g_hereNow[i]) ? kUeGreenHi : kUeBuilding)
                                                      : kindColor(g_drawerTab);
 
                 d->fillRect(d->user, tx, ty, tileW, tileH, isSel ? rgba(0.11f, 0.21f, 0.33f, 0.96f) : (hov ? kUeRaisedHi : kUeRaised), 3.0f * sc);
@@ -2060,6 +2362,11 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 if (g_drawerTab == 8) {
                     drawTextFit(d, tx + 6.0f * sc, ty + 18.5f * sc, tileW - 46.0f * sc, 7.8f * sc,
                         features::scene_creator::waterKitIsEmitter(i) ? kUeWater : kUeMuted, features::scene_creator::waterKitSubLabel(i));
+                } else if (g_drawerTab == 9) {
+                    const auto& subs = features::buildings::g_subLabels;
+                    const bool here = i < (int)features::buildings::g_hereNow.size() && features::buildings::g_hereNow[i];
+                    drawTextFit(d, tx + 6.0f * sc, ty + 18.5f * sc, tileW - 46.0f * sc, 7.8f * sc, here ? kUeGreenHi : kUeMuted,
+                                (i >= 0 && i < (int)subs.size()) ? subs[i].c_str() : "");
                 } else if (g_drawerTab == 5) {
                     drawTextFit(d, tx + 6.0f * sc, ty + 21.0f * sc, tileW - 46.0f * sc, 8.0f * sc, kUeMuted, kScenarioMeta[i % 12]);
                 } else if (g_drawerTab == 6) {
@@ -2101,6 +2408,8 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                         g_pendingActions.push_back(ActionId::SceneJumpInteriorMlo);
                     } else if (g_drawerTab == 8 && wasSel) {
                         g_pendingActions.push_back(ActionId::SceneWaterPlace);
+                    } else if (g_drawerTab == 9 && wasSel) {
+                        g_pendingActions.push_back(ActionId::SceneBuildingPlace);
                     } else if (wasSel) {
                         g_pendingActions.push_back(ActionId::SceneQuickPlace);
                     }
@@ -2108,6 +2417,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 if (hov && tipOk) {
                     g_tipText = (g_drawerTab == 5) ? "Click to stage this scenario"
                               : (g_drawerTab == 7) ? "Click to pick, click again to warp inside"
+                              : (g_drawerTab == 9) ? "Click to pick, click again (or press X) to place. Green = loaded around you now"
                               : "Click to pick, click again (or press X) to place";
                     g_tipX = mx; g_tipY = std::min(ty + tileH, gridY + gridH);
                 }
@@ -2124,20 +2434,23 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         } else {
             // Empty state: say why there is nothing to show and what to do about it
             const char* l1 = (itemCount > 0 && filtering) ? "No items match the filter"
+                           : (g_drawerTab == 9) ? "No buildings found in this category yet"
                            : (g_drawerTab == 6 || g_drawerTab == 7 || fxTileType == 3) ? "This list is still loading..."
                            : "Nothing in this folder yet";
             const char* l2 = (itemCount > 0 && filtering) ? "Press X next to the filter box to clear it"
+                           : (g_drawerTab == 9) ? "Fly around with the Studio camera, or press Survey 2 km / Survey Map above"
                            : (g_drawerTab == 6 || g_drawerTab == 7 || fxTileType == 3) ? "ShadesData loads in the background - give it a few seconds"
                            : "Pick another category or folder on the left";
             drawTextCenter(d, gridX + gridW * 0.5f, gridY + gridH * 0.32f, 9.6f * sc, kUeText, l1);
             drawTextCenter(d, gridX + gridW * 0.5f, gridY + gridH * 0.32f + 15.0f * sc, 8.6f * sc, kUeMuted, l2);
         }
     }
+    });
 
     // ========================================================================
     // 5. RIGHT DOCK — UE5 WORLD OUTLINER (TOP 38%) + UE5 DETAILS INSPECTOR (BOTTOM 62%)
     // ========================================================================
-    {
+    guardPanel(d, "Studio:RightDock", [&](const NodDrawApi* d) {
         const float rx = vpW, ry = bodyY, rw = rightW, rh = bodyH;
         const float outH = std::max(145.0f * sc, rh * 0.38f);
         const float detY = ry + outH;
@@ -2277,8 +2590,9 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
 
         d->pushClip(d->user, rx + 1.0f, listY, rw - 2.0f, listH);
         if (nOut == 0) {
-            drawTextCenter(d, rx + rw * 0.5f, listY + listH * 0.36f, 9.5f * sc, kUeMuted, "World Outliner is empty");
-            drawTextCenter(d, rx + rw * 0.5f, listY + listH * 0.54f, 8.8f * sc, kUeBlueHi, "Place from Content Drawer or press Pick");
+            const float ecy = listY + listH * 0.42f;
+            drawTextCenter(d, rx + rw * 0.5f, ecy - 12.0f * sc, 9.5f * sc, kUeMuted, "World Outliner is empty");
+            drawTextCenter(d, rx + rw * 0.5f, ecy + 4.0f * sc, 8.6f * sc, kUeBlueHi, "Place from the Content Drawer, or aim and press Pick");
         } else {
             for (int i = 0; i < nOut; ++i) {
                 float iy = listY + i * rowH - g_outlinerScroll;
@@ -2352,8 +2666,15 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         d->popClip(d->user);
 
         // Complete Outliner Drag-and-Drop Attach / Detach on mouse release!
+        // Dropped on the Sequencer (UE: drag an actor into the track list) = Transform track keyed at the playhead.
+        const bool overSeq = g_outDragging && g_drawerOpen && g_bottomTab == 1 && drawerH > 20.0f &&
+                             hitRect(mx, my, 0.0f, bodyY + vpH, vpW, drawerH);
         if ((g_outDragArmed || g_outDragging) && (!in->mouseDown || ddOpen)) {
-            if (g_outDragging && !ddOpen && g_outDragSrcUid > 0 && g_outDropDstUid >= 0) {
+            if (overSeq && !ddOpen && g_outDragSrcUid > 0) {
+                SQ::Cmd c; c.type = SQ::CmdType::AddTracksForItem; c.uid = g_outDragSrcUid; c.param = SQ::kAddXform; c.frame = -1;
+                SQ::pushCmd(c);
+                shades::engine::scene_log::event("STUDIO-UI", "outliner drop on Sequencer: uid %d", g_outDragSrcUid);
+            } else if (g_outDragging && !ddOpen && g_outDragSrcUid > 0 && g_outDropDstUid >= 0) {
                 s.sceneBpDragSrcUid = g_outDragSrcUid;
                 s.sceneBpDragDstUid = g_outDropDstUid;
                 s.sceneBpDragPending = true;
@@ -2408,6 +2729,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 d->strokeRect(d->user, cx, cy, cardW, cardH, kUeBorder, 1.0f, 4.0f * sc);
                 drawTextFit(d, cx + 6.0f * sc, cy + 4.0f * sc, cardW - 12.0f * sc, 8.4f * sc, kUeMuted, title);
                 PV::draw(d, cx + 6.0f * sc, cy + 16.0f * sc, cardW - 12.0f * sc, pk, ph, 1.0f);
+                UC::addBlocker(cx, cy, cardW, cardH);   // the viewport under the card never takes its clicks
             }
         }
 
@@ -2418,9 +2740,18 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         d->drawLine(d->user, rx + 1.0f, banY + banH - 1.0f, rx + rw, banY + banH - 1.0f, 1.0f, kUeSeam);
 
         if (selKind < 0) {
-            d->drawText(d->user, rx + 10.0f * sc, banY + 7.0f * sc, 9.2f * sc, kUeMuted, "Select an actor in the Outliner");
-            drawTextCenter(d, rx + rw * 0.5f, detY + detH * 0.54f, 9.5f * sc, kUeMuted, "Select any placed actor or press Pick");
-            drawTextCenter(d, rx + rw * 0.5f, detY + detH * 0.64f, 8.8f * sc, kUeBlueHi, "to edit UE5 Transform, AI & Voice.");
+            d->drawText(d->user, rx + 10.0f * sc, banY + 7.0f * sc, 9.2f * sc, kUeMuted, "No actor selected");
+            // Empty state: what this panel does + the two ways to fill it
+            const float ecy = banY + banH + std::max(40.0f * sc, (detY + detH - banY - banH) * 0.30f);
+            drawTextCenter(d, rx + rw * 0.5f, ecy, 9.5f * sc, kUeText, "Details");
+            drawTextCenter(d, rx + rw * 0.5f, ecy + 16.0f * sc, 8.6f * sc, kUeMuted, "Transform, AI, voice and look of the selected actor");
+            const float ebw = std::min(120.0f * sc, (rw - 30.0f * sc) * 0.5f), ebh = 20.0f * sc, eby = ecy + 36.0f * sc;
+            if (ueButton(d, rx + rw * 0.5f - ebw - 4.0f * sc, eby, ebw, ebh, sc, "Pick Aimed", kUeBlue, false, false, !ddOpen && hasPtr, mx, my, clicked, false))
+                g_pendingActions.push_back(ActionId::SceneSelectAimed);
+            if (ueButton(d, rx + rw * 0.5f + 4.0f * sc, eby, ebw, ebh, sc, "Content Drawer", kUeOrange, false, g_drawerOpen && g_bottomTab == 0, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                g_drawerOpen = true; g_bottomTab = 0;
+            }
+            drawTextCenter(d, rx + rw * 0.5f, eby + ebh + 12.0f * sc, 8.2f * sc, withA(kUeMuted, 0.8f), "or click a row in the World Outliner above");
         } else {
             drawTextFit(d, rx + 8.0f * sc, banY + 6.5f * sc, rw - 118.0f * sc, 9.6f * sc, kUeText, hud.sceneSelSummary);
 
@@ -3009,6 +3340,9 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                     const int spMax = std::max(1, (int)spList.size());
                     s.sceneActorSpeechIdx = ((s.sceneActorSpeechIdx % spMax) + spMax) % spMax;
 
+                    d->drawText(d->user, ix, cy + 1.0f * sc, 8.0f * sc, kUeMuted, "Picks apply right away - no Apply button needed");
+                    cy += 13.0f * sc;
+
                     // Row 7: Faction / Team Dropdown
                     d->drawText(d->user, ix, cy + 5.0f * sc, 9.0f * sc, kUeMuted, "Faction / Team");
                     if (ueDropdownBox(d, ctlX, cy, ctlW, propH - 2.0f, sc, facs[s.sceneActorFactionIdx], 201, zDet && g_detailsRow == 7,
@@ -3135,22 +3469,30 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                     }
                     cy += 27.0f * sc;
 
-                    // World Scenarios: Live Search Box + Per-Actor Compatibility Scanner + Searchable Dropdown!
+                    // World Scenarios: filtered by the game's own scenario rules for this actor (instant, nothing is
+                    // test-played), grouped into categories, with step / random / stop controls.
                     d->drawLine(d->user, ix, cy - 2.0f * sc, ix + iw, cy - 2.0f * sc, 1.0f, kUeSeam);
                     cy += 3.0f * sc;
-                    const char* scStatus = hud.sceneScenStatus[0] ? hud.sceneScenStatus : "1,536 Scenarios";
-                    drawTextFit(d, ix, cy + 2.0f * sc, iw - 86.0f * sc, 8.2f * sc,
-                        (hud.sceneScenValidCount > 0 || hud.sceneScenScanning) ? kUeGreenHi : kUeMuted, scStatus);
-                    if (hud.sceneScenScanning) {
-                        if (ueButton(d, ix + iw - 82.0f * sc, cy, 82.0f * sc, 17.0f * sc, sc, "Stop Scan", kUeRed, false, true, ptrInDet, mx, my, clicked, false)) {
-                            g_pendingActions.push_back(ActionId::SceneActorStopScanScenarios);
-                        }
-                    } else {
-                        if (ueButton(d, ix + iw - 82.0f * sc, cy, 82.0f * sc, 17.0f * sc, sc, "Scan Compat", kUeOrange, false, hud.sceneScenValidCount > 0, ptrInDet, mx, my, clicked, false)) {
-                            g_pendingActions.push_back(ActionId::SceneActorScanScenarios);
-                        }
+                    const char* scStatus = hud.sceneScenStatus[0] ? hud.sceneScenStatus : "Scenarios";
+                    drawTextFit(d, ix, cy + 2.0f * sc, iw - 70.0f * sc, 8.6f * sc,
+                        hud.sceneScenValidCount > 0 ? kUeGreenHi : kUeMuted, scStatus);
+                    if (ueButton(d, ix + iw - 66.0f * sc, cy, 66.0f * sc, 17.0f * sc, sc, "Recheck", kUeOrange, false, false, ptrInDet, mx, my, clicked, false)) {
+                        g_pendingActions.push_back(ActionId::SceneActorScanScenarios);
                     }
                     cy += 21.0f * sc;
+
+                    {
+                        const auto& cats = features::scene_creator::g_actorScenCatLabels;
+                        const int nCat = std::max(1, (int)cats.size());
+                        features::scene_creator::g_actorScenCat = std::clamp(features::scene_creator::g_actorScenCat, 0, nCat - 1);
+                        d->drawText(d->user, ix, cy + 5.0f * sc, 8.8f * sc, kUeMuted, "Category");
+                        const char* catLbl = cats.empty() ? "All" : cats[features::scene_creator::g_actorScenCat].c_str();
+                        if (ueDropdownBox(d, ctlX, cy, ctlW, propH - 2.0f, sc, catLbl, 262, false,
+                                          ptrInDet, mx, my, clicked, false, &features::scene_creator::g_actorScenCat, nCat, false, false)) {
+                            openIntDropdown(262, ctlX, cy, ctlW, propH - 2.0f, &features::scene_creator::g_actorScenCat, cats);
+                        }
+                        cy += propH + 2.0f * sc;
+                    }
 
                     // Inline Live Search Box for 1,536 Scenarios (Click & type: sit, lean, gator, dog, smoke...)
                     {
@@ -3186,20 +3528,47 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                         cy += sbH + 3.0f * sc;
                     }
 
-                    // Filtered / Scanned Scenario Dropdown (also supports typing inside the popup!) + Run Button
                     const auto& actorScens = features::scene_creator::g_actorScenarioLabels;
-                    int nScen = std::max(1, (int)actorScens.size());
+                    const int nScen = std::max(1, (int)actorScens.size());
+                    const bool scenReal = !actorScens.empty() && actorScens[0].c_str()[0] == '[';
                     s.sceneActorScenIdx = std::clamp(s.sceneActorScenIdx, 0, nScen - 1);
-                    d->drawText(d->user, ix, cy + 5.0f * sc, 8.6f * sc, kUeGreenHi, "Scenario");
+                    d->drawText(d->user, ix, cy + 5.0f * sc, 8.8f * sc, kUeGreenHi, "Scenario");
                     const char* curScLbl = actorScens.empty() ? "Loading..." : actorScens[s.sceneActorScenIdx].c_str();
-                    if (ueDropdownBox(d, ctlX, cy, ddSubW, propH - 2.0f, sc, curScLbl, 209, false,
+                    if (ueDropdownBox(d, ctlX, cy, ctlW, propH - 2.0f, sc, curScLbl, 209, false,
                                       ptrInDet, mx, my, clicked, false, &s.sceneActorScenIdx, nScen, false, false)) {
-                        openIntDropdown(209, ctlX, cy, ddSubW, propH - 2.0f, &s.sceneActorScenIdx, actorScens);
+                        openIntDropdown(209, ctlX, cy, std::max(ctlW, 280.0f * sc), propH - 2.0f, &s.sceneActorScenIdx, actorScens);
                     }
-                    if (ueButton(d, ctlX + ddSubW + 3.0f * sc, cy, miniBtnW, propH - 2.0f, sc, "Run", kUeGreen, false, false, ptrInDet, mx, my, clicked, false)) {
-                        g_pendingActions.push_back(ActionId::SceneApplyWorldScenario);
+                    cy += propH + 2.0f * sc;
+                    {
+                        const float g5 = 3.0f * sc;
+                        const float b5 = (iw - g5 * 4.0f) / 5.0f;
+                        float bx = ix;
+                        if (ueButton(d, bx, cy, b5, 20.0f * sc, sc, "< Prev", kUeBlue, false, false, ptrInDet, mx, my, clicked, false) && scenReal) {
+                            s.sceneActorScenIdx = (s.sceneActorScenIdx - 1 + nScen) % nScen;
+                            g_pendingActions.push_back(ActionId::SceneApplyWorldScenario);
+                        }
+                        bx += b5 + g5;
+                        if (ueButton(d, bx, cy, b5, 20.0f * sc, sc, "Play", kUeGreen, false, false, ptrInDet, mx, my, clicked, false) && scenReal) {
+                            g_pendingActions.push_back(ActionId::SceneApplyWorldScenario);
+                        }
+                        bx += b5 + g5;
+                        if (ueButton(d, bx, cy, b5, 20.0f * sc, sc, "Next >", kUeBlue, false, false, ptrInDet, mx, my, clicked, false) && scenReal) {
+                            s.sceneActorScenIdx = (s.sceneActorScenIdx + 1) % nScen;
+                            g_pendingActions.push_back(ActionId::SceneApplyWorldScenario);
+                        }
+                        bx += b5 + g5;
+                        if (ueButton(d, bx, cy, b5, 20.0f * sc, sc, "Random", kUeViolet, false, false, ptrInDet, mx, my, clicked, false) && scenReal) {
+                            static uint32_t s_rng = 0x9E3779B9u;
+                            s_rng ^= (uint32_t)GetTickCount64(); s_rng ^= s_rng << 13; s_rng ^= s_rng >> 17; s_rng ^= s_rng << 5;
+                            s.sceneActorScenIdx = (int)(s_rng % (uint32_t)nScen);
+                            g_pendingActions.push_back(ActionId::SceneApplyWorldScenario);
+                        }
+                        bx += b5 + g5;
+                        if (ueButton(d, bx, cy, b5, 20.0f * sc, sc, "Stop", kUeRed, false, false, ptrInDet, mx, my, clicked, false)) {
+                            g_pendingActions.push_back(ActionId::SceneAnimLibStop);
+                        }
+                        cy += 24.0f * sc + 4.0f * sc;
                     }
-                    cy += propH + 6.0f * sc;
 
                     // Animation Library: search 478k GTA VI clips, play on the selected actor
                     d->drawLine(d->user, ix, cy - 2.0f * sc, ix + iw, cy - 2.0f * sc, 1.0f, kUeSeam);
@@ -3259,6 +3628,46 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                             AL::requestSearch("");
                         }
                         cy += sbH + 3.0f * sc;
+
+                        // Quick searches for this actor (one click fills the search)
+                        {
+                            static const char* kHumanQuick[8] = { "idle", "dance", "sit", "phone", "smoke", "fight", "injured", "wave" };
+                            const char* quick[8];
+                            std::string species;
+                            if (selKind == 2) {
+                                // animal: its species word (last word of the name) + common behaviours
+                                std::string l = hud.sceneSelSummary;
+                                for (const char* cut : { " [", " #", " (" }) {
+                                    const size_t pos = l.find(cut);
+                                    if (pos != std::string::npos) l.resize(pos);
+                                }
+                                const size_t sp = l.find_last_of(' ');
+                                species = (sp == std::string::npos) ? l : l.substr(sp + 1);
+                                for (auto& ch : species) ch = (char)std::tolower((unsigned char)ch);
+                                static const char* kAniQuick[7] = { "idle", "sleep", "eat", "attack", "walk", "sit", "death" };
+                                quick[0] = species.empty() ? "creatures" : species.c_str();
+                                for (int q = 0; q < 7; ++q) quick[q + 1] = kAniQuick[q];
+                            } else {
+                                for (int q = 0; q < 8; ++q) quick[q] = kHumanQuick[q];
+                            }
+                            const float qg = 3.0f * sc;
+                            const float qw = (iw - qg * 3.0f) / 4.0f;
+                            for (int q = 0; q < 8; ++q) {
+                                const float qx = ix + (q % 4) * (qw + qg);
+                                const float qy = cy + (q / 4) * (17.0f * sc + qg);
+                                char qBuf[48];
+                                if (selKind == 2 && q > 0 && !species.empty()) std::snprintf(qBuf, sizeof(qBuf), "%s %s", species.c_str(), quick[q]);
+                                else std::snprintf(qBuf, sizeof(qBuf), "%s", quick[q]);
+                                const bool on = std::strcmp(s.sceneAnimSearch, qBuf) == 0;
+                                if (ueButton(d, qx, qy, qw, 17.0f * sc, sc, quick[q], kUeBlue, false, on, ptrInDet, mx, my, clicked, false)) {
+                                    std::snprintf(s.sceneAnimSearch, sizeof(s.sceneAnimSearch), "%s", qBuf);
+                                    s.sceneAnimLibIdx = 0;
+                                    AL::ensureLoading();
+                                    AL::requestSearch(s.sceneAnimSearch);
+                                }
+                            }
+                            cy += 2.0f * (17.0f * sc + qg) + 2.0f * sc;
+                        }
 
                         const int nAl = std::max(1, (int)g_animLibLabels.size());
                         s.sceneAnimLibIdx = std::clamp(s.sceneAnimLibIdx, 0, nAl - 1);
@@ -3426,12 +3835,12 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 d->fillRect(d->user, sbX, thY, 3.5f * sc, thH, zDet ? kUeBlue : kUeBorder, 2.0f);
             }
         }
-    }
+    });
 
     // ========================================================================
     // 6. UE5 BOTTOM STATUS BAR (24px — [Content Drawer] + Output Log + Controls)
     // ========================================================================
-    {
+    guardPanel(d, "Studio:StatusBar", [&](const NodDrawApi* d) {
         const float sy = H - statusH;
         d->fillRect(d->user, 0.0f, sy, W, statusH, kUeChrome, 0.0f);
         d->drawLine(d->user, 0.0f, sy, W, sy, 1.0f, kUeSeam);
@@ -3447,7 +3856,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         if (ueButton(d, 112.0f * sc, sy + 3.0f * sc, 86.0f * sc, statusH - 6.0f * sc, sc,
                      sqOpen ? "Sequencer v" : "Sequencer ^", kUeOrange, false, sqOpen,
                      !ddOpen && hasPtr, mx, my, clicked, false)) {
-            if (sqOpen) g_drawerOpen = false; else { g_drawerOpen = true; g_bottomTab = 1; }
+            if (sqOpen) g_drawerOpen = false; else { g_drawerOpen = true; g_bottomTab = 1; g_zone = 1; }
         }
 
         // Live Output Log (shows latest real toast message just like UE5 Output Log!)
@@ -3460,26 +3869,38 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         drawTextFit(d, logX + 60.0f * sc, sy + 6.5f * sc, std::max(40.0f * sc, logW - 64.0f * sc), 8.8f * sc, kUeBlueHi, lastLog);
 
         // Right Controls Hint
-        const char* padHint = padConnected
-            ? "LB/RB: Dock | D-Pad: Nav | A: Dropdown/Act | X: Place | Y: Freeze | B: Exit"
-            : "Click Dropdowns & Bars | Wheel: Scroll | Tab: Dock | Esc: Exit";
+        const char* padHint = !padConnected
+            ? "Click Dropdowns & Bars | Wheel: Scroll | Tab: Dock | Esc: Exit"
+            : shades::ui::padptr::active()
+                ? "Cursor: Touchpad / R-Stick (L2 slow) | Cross: Click | Square: Right-Click | Circle: Esc | D-Pad: Nav"
+                : (g_zone == 1 && g_drawerOpen && g_bottomTab == 1)
+                    ? "Sequencer has the pad (Create: help) | LB/RB: Dock | Touchpad / R-Stick: Cursor | Circle: Back"
+                    : "LB/RB: Dock | D-Pad: Nav | A: Act | X: Place | Y: Freeze | Touchpad / R-Stick: Cursor | B: Exit";
         drawTextRight(d, W - 8.0f * sc, sy + 6.5f * sc, 8.6f * sc, kUeMuted, padHint);
-    }
+    });
 
     // ========================================================================
     // 7. FLOATING BLUEPRINT DRAG GHOST & SCROLLABLE UE5 DROPDOWN OVERLAY (DRAWN LAST!)
+    //    From here on the frame may use the overlay's reserved vertices: popups and the confirm always get drawn.
     // ========================================================================
+    UC::budget::enterTopLayer();
+    guardPanel(d, "Studio:DragGhost", [&](const NodDrawApi* d) {
     if (g_outDragging && hasPtr && !ddOpen) {
         char ghostBuf[120];
         NodColor gCol = kUeViolet;
-        if (g_outDropDstUid == 0) {
+        const bool overSeqNow = g_drawerOpen && g_bottomTab == 1 && drawerH > 20.0f && hitRect(mx, my, 0.0f, bodyY + vpH, vpW, drawerH);
+        if (overSeqNow) {
+            std::snprintf(ghostBuf, sizeof(ghostBuf), "Add '%s' to the Sequencer (Transform track)", g_outDragSrcLbl);
+            gCol = kUeGreen;
+            d->strokeRect(d->user, 1.0f, bodyY + vpH + 1.0f, vpW - 2.0f, drawerH - 2.0f, kUeGreen, 2.0f, 0.0f);
+        } else if (g_outDropDstUid == 0) {
             std::snprintf(ghostBuf, sizeof(ghostBuf), "Detach '%s' -> World Root", g_outDragSrcLbl);
             gCol = kUeOrange;
         } else if (g_outDropDstUid > 0) {
             std::snprintf(ghostBuf, sizeof(ghostBuf), "Attach '%s' -> '%s'", g_outDragSrcLbl, g_outDropDstLbl);
             gCol = kUeViolet;
         } else {
-            std::snprintf(ghostBuf, sizeof(ghostBuf), "Drag '%s' onto any row to attach...", g_outDragSrcLbl);
+            std::snprintf(ghostBuf, sizeof(ghostBuf), g_drawerOpen && g_bottomTab == 1 ? "Drag '%s' onto a row to attach, or into the Sequencer" : "Drag '%s' onto any row to attach...", g_outDragSrcLbl);
             gCol = kUeBlueHi;
         }
         float gw = std::clamp(d->measureText(d->user, 9.0f * sc, ghostBuf) + 18.0f * sc, 130.0f * sc, 310.0f * sc);
@@ -3491,11 +3912,69 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         d->strokeRect(d->user, gx, gy, gw, gh, gCol, 1.4f, 4.0f * sc);
         drawTextCenterFit(d, gx + gw * 0.5f, gy + 5.0f * sc, gw - 10.0f * sc, 9.0f * sc, kUeText, ghostBuf);
     }
+    });
 
+    // ---- Keyboard shortcuts: after every panel, so a key a panel used (Delete / Ctrl+Z over the Sequencer,
+    //      Backspace in a field) never also fires here ----
+    guardPanel(d, "Studio:Shortcuts", [&](const NodDrawApi*) {
+        const bool ddNow = (g_dd.mode != UeDdMode::None) || g_confirm.active;
+        if (ddNow || g_scenSearchFocused || shades::ui::seqpanel::wantsKeyboard()) return;
+        const bool ctrl = UC::kb::ctrl();
+        if (ctrl && UC::kb::pressed('Z')) {
+            UC::kb::consume('Z');
+            if (UC::kb::shift()) g_pendingActions.push_back(ActionId::SceneRedo);
+            else g_pendingActions.push_back(s.terrainSculptMode ? ActionId::TerrainSculptUndo : ActionId::SceneUndo);
+        }
+        if (ctrl && UC::kb::pressed('Y')) { UC::kb::consume('Y'); g_pendingActions.push_back(ActionId::SceneRedo); }
+        if (ctrl && UC::kb::pressed('D')) { UC::kb::consume('D'); g_pendingActions.push_back(ActionId::SceneCloneSelected); }
+        // Delete = delete the selected item (asks first), like UE5
+        if (!ctrl && UC::kb::pressed(VK_DELETE) && hud.sceneSelKind >= 0 && !s.terrainSculptMode) {
+            UC::kb::consume(VK_DELETE);
+            queueUiAction(ActionId::SceneDeleteSelected);
+        }
+    });
+
+    // ---- Top layer: Sequencer menus / item picker / tooltip, above every dock (drawn before the Studio's own
+    //      dropdown + modal, which are always the very top) ----
+    try { UC::flushOverlay(d); } catch (...) { UC::discardOverlay(); logUiFault("Studio:Overlay", "exception"); }
+
+    guardPanel(d, "Studio:Dropdown", [&](const NodDrawApi* d) {
     renderFloatingDropdown(d, in, W, H, sc);
-    if (g_dd.mode == UeDdMode::None) renderConfirm(d, in, W, H, sc);   // modal sits above everything
+    // Actor Director: a pick applies right away (before, picks only took effect after a separate Apply / Play
+    // button, so the dropdowns looked broken).
+    if (g_ddPickedId != 0) {
+        const int pid = g_ddPickedId;
+        g_ddPickedId = 0;
+        const int sk = hud.sceneSelKind;
+        if (sk == 1 || sk == 2) {
+            switch (pid) {
+                case 201: case 202: case 203: g_pendingActions.push_back(ActionId::SceneApplyActorDirector); break;
+                case 204: g_pendingActions.push_back(ActionId::SceneActorPlayEmoteNow); break;
+                case 205: if (sk == 1) g_pendingActions.push_back(ActionId::SceneActorSpeakNow); break;
+                case 209: g_pendingActions.push_back(ActionId::SceneApplyWorldScenario); break;
+                case 262: s.sceneActorScenIdx = 0; break;
+                case 261: g_pendingActions.push_back(ActionId::SceneAnimLibPlay); break;
+                default: break;
+            }
+        }
+    }
+    });
+    guardPanel(d, "Studio:Modal", [&](const NodDrawApi* d) {
+    if (g_confirm.active && g_dd.mode != UeDdMode::None) closeDropdown();   // the modal wins over a dropdown
+    renderConfirm(d, in, W, H, sc);   // modal sits above everything
     if (!ddOpen) renderTooltip(d, W, H, sc);
+
+    });
     g_tipText = nullptr;
+
+    // ---- Back / Esc / pad B: decided one frame later, after every panel had the chance to use the key
+    //      (Esc closing a Sequencer menu, clearing a selection or leaving a search box never exits the Studio) ----
+    if (g_backPendingFrame != 0 && UC::frameNo() > g_backPendingFrame) {
+        const bool used = UC::kb::consumedHold(VK_ESCAPE) || UC::kb::consumedHold(VK_BACK) || shades::ui::seqpanel::padBackUsed();
+        const bool busy = (g_dd.mode != UeDdMode::None) || g_confirm.active || g_scenSearchFocused || shades::ui::seqpanel::wantsKeyboard();
+        if (!used && !busy) exitToMenu = true;
+        g_backPendingFrame = 0;
+    }
 
     return exitToMenu;
 }
@@ -3528,6 +4007,8 @@ bool renderStudioWorkspace(const NodDrawApi* d, const NodInput* in, const HudSna
 void onClose() {
     closeDropdown();
     g_confirm = UeConfirm{};
+    g_confirmLastSeen = 0;
+    g_backPendingFrame = 0;
     g_tipText = nullptr;
     g_drawerFilter[0] = '\0';
     g_detMeasuredH = 0.0f;

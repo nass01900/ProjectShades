@@ -11,6 +11,9 @@
 #endif
 
 #include "ui/sequencer_ui.h"
+#include "ui/ui_core.h"
+#include "ui/pad_pointer.h"
+#include "engine/gamepad.h"
 #include "features/sequencer_fx.h"
 #include "data/anim_library.h"
 #include "engine/scene_log.h"
@@ -28,6 +31,7 @@
 namespace shades::ui::seqpanel {
 
 namespace SQ = shades::sequencer;
+namespace UC = shades::ui::core;
 
 namespace {
 
@@ -38,9 +42,9 @@ inline NodColor rgba(float r, float g, float b, float a) { return NodColor{ r, g
 inline NodColor withA(NodColor c, float a) { return NodColor{ c.r, c.g, c.b, c.a * a }; }
 
 const NodColor kChrome   = rgba(0.082f, 0.082f, 0.086f, 0.97f);
-const NodColor kPanel    = rgba(0.122f, 0.122f, 0.126f, 0.95f);
-const NodColor kPanelLo  = rgba(0.102f, 0.102f, 0.106f, 0.95f);
-const NodColor kPanelAlt = rgba(0.135f, 0.135f, 0.140f, 0.95f);
+const NodColor kPanel    = rgba(0.122f, 0.122f, 0.126f, 0.97f);
+const NodColor kPanelLo  = rgba(0.102f, 0.102f, 0.106f, 0.97f);
+const NodColor kPanelAlt = rgba(0.135f, 0.135f, 0.140f, 0.97f);
 const NodColor kRaised   = rgba(0.168f, 0.168f, 0.174f, 0.97f);
 const NodColor kRaisedHi = rgba(0.220f, 0.220f, 0.230f, 0.98f);
 const NodColor kInput    = rgba(0.062f, 0.062f, 0.066f, 0.98f);
@@ -113,7 +117,8 @@ void tri(const NodDrawApi* d, float cx, float cy, float s, int dir, NodColor c) 
 // ============================================================================
 // State
 // ============================================================================
-enum class Drag { None, Scrub, Keys, SecMove, SecL, SecR, RangeStart, RangeEnd, ViewPan, ViewL, ViewR, Value, Events, FrameSpin };
+enum class Drag { None, Scrub, Keys, SecMove, SecL, SecR, RangeStart, RangeEnd, ViewPan, ViewL, ViewR, Value, Events, FrameSpin,
+                  Marquee, CurveKeys, CurveMarquee, BarValue };
 
 float g_viewStart = -6.0f, g_viewEnd = 320.0f;
 bool  g_viewInit = false;
@@ -121,8 +126,34 @@ float g_scrollY = 0.0f;
 char  g_search[32] = "";
 bool  g_searchFocus = false;
 bool  g_prevKeys[256]{};
-bool  g_prevRmb = false;
-bool  g_prevMmb = false;
+uint64_t        g_lastRenderFrame = 0;      // ui_core frame the panel last drew (focus is dropped once it is hidden)
+UC::DrawList    g_curFrame, g_lastFrame;    // this frame's draw calls / the last complete frame (replayed while busy)
+float           g_lastRect[4]{};
+uint64_t        g_lastFrameNo = 0;
+uint32_t        g_busyFrames = 0;
+
+// ---- Curve editor (the timeline area shows the selected track's value curves) ----
+bool     g_curveView = false;
+uint32_t g_curveHide = 0;            // channel bits hidden in the curve view
+bool     g_curveNorm = true;         // each curve fills the height (else one shared value axis)
+float    g_cvLo[8]{}, g_cvHi[8]{};   // value range per channel (frozen while a key is dragged)
+float    g_cvPlotY = 0.0f, g_cvPlotH = 1.0f;
+float    g_cvMy0 = 0.0f;
+bool     g_dragMoved = false;
+struct OrigKey { int track = 0; int ch = 0; int frame = 0; float value = 0.0f; };
+std::vector<OrigKey> g_cvOrig;       // selected keys' values when a value drag started
+// ---- Marquee (box) selection: start frame / start y (content y for lanes, screen y for the graph) / start x ----
+float    g_mqF0 = 0.0f, g_mqY0 = 0.0f, g_mqX0 = 0.0f;
+// ---- Key details bar ----
+bool     g_helpOpen = false;         // shortcut cheat sheet
+bool     g_padFocus = false;         // the Studio gave this dock the controller (set every frame)
+bool     g_padSeen = false;          // a controller was connected last frame (hint text / focus frame)
+uint64_t g_padBackFrame = 0;         // frame Circle was used here (the Studio must not treat it as Back)
+float    g_helpRect[4]{};            // its last rect (clicks there never reach the lanes)
+float    g_tbSlot[4]{};              // toolbar free space (x, y, w, h): the key bar sits there when it fits
+float    g_kbRect[4]{};              // last frame's bar rect (clicks there never reach the lanes)
+int      g_numField = 0;             // 0 = none, 1 = frame, 2 = value being typed
+char     g_numBuf[24]{};
 
 Drag  g_drag = Drag::None;
 float g_dragMx0 = 0.0f;
@@ -211,7 +242,8 @@ void openPopup(float x, float y, int kind, std::vector<std::string> items, std::
                int track = 0, int ch = -1, int frame = 0, int idx = -1);
 
 enum PopupKind { PK_AddTrack = 1, PK_Key, PK_Section, PK_Event, PK_Lane, PK_Ruler, PK_TrackRow, PK_AddEvent, PK_CutCamera,
-                 PK_Confirm, PK_ItemAdd, PK_ChannelRow, PK_TextStyle, PK_FpsMenu = 100, PK_InterpMenu = 101 };
+                 PK_Confirm, PK_ItemAdd, PK_ChannelRow, PK_TextStyle, PK_FpsMenu = 100, PK_InterpMenu = 101,
+                 PK_RateMenu = 102, PK_SelInterp = 103, PK_CurveMenu = 104 };
 
 // Track-row / channel-row popup action ids
 enum RowAct {
@@ -226,56 +258,32 @@ struct Pending {
     bool any = false;
 };
 
-bool keyEdge(int vk) {
-    const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-    const bool trig = down && !g_prevKeys[vk & 0xFF];
-    g_prevKeys[vk & 0xFF] = down;
-    return trig;
+// Keys come from the shared per-frame snapshot (ui_core): every panel sees the same edges, keys are ignored while
+// the game is not the foreground window, and a key this panel uses is consumed so it never also reaches the Studio.
+bool keyEdge(int vk) { return UC::kb::pressed(vk); }
+bool keyUse(int vk) {
+    if (!UC::kb::pressed(vk)) return false;
+    UC::kb::consume(vk);
+    return true;
+}
+bool keyRep(int vk) {   // press + auto-repeat while held
+    if (!UC::kb::repeat(vk)) return false;
+    UC::kb::consume(vk);
+    return true;
 }
 
 void pollSearch() {
-    size_t len = std::strlen(g_search);
-    if (keyEdge(VK_BACK) && len > 0) g_search[--len] = '\0';
-    for (int vk = 'A'; vk <= 'Z'; ++vk) {
-        if (keyEdge(vk) && len + 1 < sizeof(g_search)) { g_search[len++] = static_cast<char>('a' + (vk - 'A')); g_search[len] = '\0'; }
-    }
-    for (int vk = '0'; vk <= '9'; ++vk) {
-        if (keyEdge(vk) && len + 1 < sizeof(g_search)) { g_search[len++] = static_cast<char>(vk); g_search[len] = '\0'; }
-    }
-    if (keyEdge(VK_SPACE) && len + 1 < sizeof(g_search)) { g_search[len++] = ' '; g_search[len] = '\0'; }
-    if (keyEdge(VK_RETURN) || keyEdge(VK_ESCAPE)) g_searchFocus = false;
+    const int r = UC::kb::typeInto(g_search, sizeof(g_search), true);
+    if (r & (UC::kb::TR_Enter | UC::kb::TR_Escape | UC::kb::TR_Tab)) g_searchFocus = false;
 }
 
-// Free text typing for text cards (US layout). Returns 1 = Enter (save), -1 = Esc (cancel), 0 = still typing.
+// Free text typing for text cards (user keyboard layout, Backspace repeat, Ctrl+V paste).
+// Returns 1 = Enter (save), -1 = Esc (cancel), 0 = still typing.
 int pollText(char* buf, size_t cap) {
     if (!buf || cap < 2) return -1;
-    size_t len = 0;
-    while (len < cap - 1 && buf[len] != '\0') ++len;
-    buf[len] = '\0';
-    const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-    const bool caps = (GetKeyState(VK_CAPITAL) & 1) != 0;
-    auto put = [&](char c) { if (len + 1 < cap) { buf[len++] = c; buf[len] = '\0'; } };
-    const bool erase1 = keyEdge(VK_BACK);
-    const bool erase2 = keyEdge(VK_DELETE);
-    if ((erase1 || erase2) && len > 0) buf[--len] = '\0';
-    for (int vk = 'A'; vk <= 'Z'; ++vk) {
-        if (keyEdge(vk)) put(static_cast<char>((shift != caps) ? vk : ('a' + (vk - 'A'))));
-    }
-    static const char kShiftDigits[11] = ")!@#$%^&*(";
-    for (int vk = '0'; vk <= '9'; ++vk) {
-        if (keyEdge(vk)) put(shift ? kShiftDigits[vk - '0'] : static_cast<char>(vk));
-    }
-    for (int vk = VK_NUMPAD0; vk <= VK_NUMPAD9; ++vk) {
-        if (keyEdge(vk)) put(static_cast<char>('0' + (vk - VK_NUMPAD0)));
-    }
-    struct Oem { int vk; char lo, hi; };
-    static const Oem kOem[] = { { VK_OEM_PERIOD, '.', '>' }, { VK_OEM_COMMA, ',', '<' }, { VK_OEM_MINUS, '-', '_' },
-                                { VK_OEM_PLUS, '=', '+' }, { VK_OEM_1, ';', ':' }, { VK_OEM_2, '/', '?' },
-                                { VK_OEM_7, '\'', '"' }, { VK_OEM_4, '[', '{' }, { VK_OEM_6, ']', '}' } };
-    for (const auto& o : kOem) if (keyEdge(o.vk)) put(shift ? o.hi : o.lo);
-    if (keyEdge(VK_SPACE)) put(' ');
-    if (keyEdge(VK_RETURN)) return 1;
-    if (keyEdge(VK_ESCAPE)) return -1;
+    const int r = UC::kb::typeInto(buf, cap, false);
+    if (r & UC::kb::TR_Enter) return 1;
+    if (r & UC::kb::TR_Escape) return -1;
     return 0;
 }
 
@@ -564,6 +572,15 @@ bool neighbourKey(const SQ::Sequence& q, int trackId, float from, int dir, int& 
     return found;
 }
 
+// Scroll the time view (zoom kept) so frame f is inside it with a small margin.
+void revealFrame(float f) {
+    if (!std::isfinite(f)) return;
+    const float span = std::max(10.0f, g_viewEnd - g_viewStart);
+    const float m = span * 0.08f;
+    if (f < g_viewStart + m) { g_viewStart = f - m; g_viewEnd = g_viewStart + span; }
+    else if (f > g_viewEnd - m) { g_viewEnd = f + m; g_viewStart = g_viewEnd - span; }
+}
+
 void fitView(const SQ::Sequence& q) {
     const float s = static_cast<float>(q.startFrame), e = static_cast<float>(q.endFrame);
     const float pad = std::max(4.0f, (e - s) * 0.04f);
@@ -793,11 +810,132 @@ void openPopup(float x, float y, int kind, std::vector<std::string> items, std::
     g_pop.track = track; g_pop.ch = ch; g_pop.frame = frame; g_pop.idx = idx;
 }
 
+// Remembers the selected keys' values (one track, or every track when trackId == 0) for a value drag.
+void captureSelectedValues(const SQ::Sequence& q, int trackId) {
+    g_cvOrig.clear();
+    for (const auto& t : q.tracks) {
+        if (t.locked || (trackId != 0 && t.id != trackId)) continue;
+        for (int c = 0; c < SQ::channelCount(t.type); ++c)
+            for (const auto& k : t.ch[c].keys) if (k.selected) g_cvOrig.push_back(OrigKey{ t.id, c, k.frame, k.value });
+    }
+}
+
+// Sets every captured key to (original + deltaFor(track, channel)). Frames do not change during a value drag.
+template <class Fn>
+void applyValueDelta(Fn&& deltaFor) {
+    for (const auto& o : g_cvOrig) {
+        SQ::Track* t = SQ::findTrack(o.track);
+        if (!t || t->locked || o.ch < 0 || o.ch >= SQ::channelCount(t->type)) continue;
+        auto& keys = t->ch[o.ch].keys;
+        auto it = std::lower_bound(keys.begin(), keys.end(), o.frame, [](const SQ::Key& a, int f) { return a.frame < f; });
+        if (it == keys.end() || it->frame != o.frame) continue;
+        const float nv = clampChannel(t->type, o.ch, o.value + deltaFor(*t, o.ch));
+        if (std::isfinite(nv)) it->value = nv;
+    }
+    SQ::markDirty();
+}
+
+// What is selected, for the key details bar.
+struct SelInfo {
+    int   keys = 0;
+    int   track = 0;
+    int   ch = -1;
+    int   frame = 0;
+    int   minFrame = 0;
+    float value = 0.0f;
+    bool  sameFrame = true, sameValue = true, oneChannel = true, sameInterp = true;
+    int   interp = 0;
+};
+SelInfo selectionInfo(const SQ::Sequence& q) {
+    SelInfo si;
+    for (const auto& t : q.tracks) {
+        for (int c = 0; c < SQ::channelCount(t.type); ++c) {
+            for (const auto& k : t.ch[c].keys) {
+                if (!k.selected) continue;
+                if (si.keys == 0) {
+                    si.track = t.id; si.ch = c; si.frame = k.frame; si.minFrame = k.frame; si.value = k.value;
+                    si.interp = static_cast<int>(k.interp);
+                } else {
+                    if (k.frame != si.frame) si.sameFrame = false;
+                    if (std::fabs(k.value - si.value) > 1e-4f) si.sameValue = false;
+                    if (t.id != si.track || c != si.ch) si.oneChannel = false;
+                    if (static_cast<int>(k.interp) != si.interp) si.sameInterp = false;
+                    si.minFrame = std::min(si.minFrame, k.frame);
+                }
+                ++si.keys;
+            }
+        }
+    }
+    return si;
+}
+
+// Keeps a typed number sane: digits, one leading '-', one '.' (a ',' becomes '.').
+void sanitizeNumber(char* b) {
+    char out[24]; size_t n = 0; bool dot = false;
+    for (const char* p = b; *p && n + 1 < sizeof(out); ++p) {
+        char c = *p == ',' ? '.' : *p;
+        if (c >= '0' && c <= '9') out[n++] = c;
+        else if (c == '-' && n == 0) out[n++] = c;
+        else if (c == '.' && !dot) { dot = true; out[n++] = c; }
+    }
+    out[n] = '\0';
+    std::memcpy(b, out, n + 1);
+}
+
+// Copy of a curve with its selected keys shifted by `delta` frames (drag preview; selected keys win collisions).
+void shiftedCurve(const SQ::Curve& src, int delta, SQ::Curve& out) {
+    out.keys = src.keys;
+    for (auto& k : out.keys) if (k.selected) k.frame += delta;
+    std::stable_sort(out.keys.begin(), out.keys.end(), [](const SQ::Key& a, const SQ::Key& b) {
+        if (a.frame != b.frame) return a.frame < b.frame;
+        return a.selected && !b.selected;
+    });
+    out.keys.erase(std::unique(out.keys.begin(), out.keys.end(), [](const SQ::Key& a, const SQ::Key& b) { return a.frame == b.frame; }), out.keys.end());
+}
+
+void formatRate(float r, char* out, size_t cap) {
+    if (std::fabs(r - std::round(r)) < 0.01f) std::snprintf(out, cap, "%dx", static_cast<int>(std::lround(r)));
+    else std::snprintf(out, cap, "%gx", static_cast<double>(std::round(r * 100.0f) / 100.0f));
+}
+
+// Viewport motion path of the selected camera / transform track (points projected by the script tick).
+void drawMotionPath(const NodDrawApi* d, const NodInput* in, const SQ::Transport& tp) {
+    const SQ::PathView& pv = SQ::pathView();
+    if (pv.trackId == 0 || pv.trackId != tp.selTrackId) return;
+    if (pv.camera && tp.camLive && tp.liveCamTrackId == pv.trackId) return;   // looking through that camera
+    const float W = in->screenW, H = in->screenH;
+    const float sc = std::clamp(in->dpiScale, 0.75f, 2.0f);
+    const NodColor col = pv.camera ? kYellow : kViolet;
+    for (int i = 1; i < pv.n && i < SQ::kPathMax; ++i) {
+        if (!pv.ok[i - 1] || !pv.ok[i]) continue;
+        d->drawLine(d->user, pv.x[i - 1] * W, pv.y[i - 1] * H, pv.x[i] * W, pv.y[i] * H, 2.0f, withA(col, 0.80f));
+    }
+    const bool labels = pv.nk <= 16;
+    for (int i = 0; i < pv.nk && i < SQ::kPathKeysMax; ++i) {
+        if (!pv.kok[i]) continue;
+        const float kx = pv.kx[i] * W, ky = pv.ky[i] * H, r = 3.5f * sc;
+        d->fillRect(d->user, kx - r - 1.0f, ky - r - 1.0f, 2.0f * r + 2.0f, 2.0f * r + 2.0f, kBlack, 1.0f);
+        d->fillRect(d->user, kx - r, ky - r, 2.0f * r, 2.0f * r, pv.ksel[i] ? kOrange : col, 1.0f);
+        if (labels) {
+            char b[16]; std::snprintf(b, sizeof(b), "%d", pv.kframe[i]);
+            const float tw = d->measureText(d->user, 8.4f * sc, b) + 6.0f * sc;   // dark pill: readable over sky and snow
+            d->fillRect(d->user, kx + 5.0f * sc, ky - 6.5f * sc, tw, 12.0f * sc, rgba(0, 0, 0, 0.62f), 3.0f * sc);
+            d->drawText(d->user, kx + 8.0f * sc, ky - 5.5f * sc, 8.4f * sc, pv.ksel[i] ? kOrange : kText, b);
+        }
+    }
+    if (pv.headOk) {
+        const float hx = pv.hx * W, hy = pv.hy * H;
+        diamond(d, hx, hy, 6.5f * sc, kBlack);
+        diamond(d, hx, hy, 5.0f * sc, kRed);
+    }
+}
+
 struct Row {
     int trackIdx = 0;
     int ch = -1;        // -1 = track row
 };
 std::vector<Row> g_rows;   // rebuilt every frame, capacity kept (no per-frame allocation)
+std::vector<int> g_padTrackRows;   // controller track stepping scratch
 
 // Draws one line of text centred / left-aligned with an optional shadow, wrapping once at a space if too wide.
 void drawCardText(const NodDrawApi* d, float x, float y, float maxW, float sz, NodColor c, const char* txt, bool center, float sc) {
@@ -887,6 +1025,9 @@ bool cinemaActive() {
     return g && SQ::transport().cinema;
 }
 
+void setPadFocus(bool focused) { g_padFocus = focused; }
+bool padBackUsed() { return g_padBackFrame != 0 && UC::frameNo() - g_padBackFrame <= 2; }
+
 void togglePlay() {
     SQ::Guard g(3000);
     if (!g) return;
@@ -907,7 +1048,12 @@ bool statusLine(char* buf, size_t cap, bool& playing) {
 }
 
 void onClose() {
+    g_lastFrame.clear();
     g_drag = Drag::None;
+    g_dragDelta = 0;
+    g_numField = 0;
+    g_cvOrig.clear();
+    g_kbRect[2] = 0.0f;
     g_pop.open = false;
     g_searchFocus = false;
     g_picker.open = false;
@@ -916,7 +1062,22 @@ void onClose() {
 }
 
 bool wantsKeyboard() {
-    return g_searchFocus || g_textEdit.active;
+    if (UC::frameNo() - g_lastRenderFrame > 2) {
+        // The panel is not on screen (tab switched / dock closed): it must not keep the keyboard, a popup or a drag.
+        g_searchFocus = false;
+        g_textEdit.active = false;
+        g_pop.open = false;
+        g_picker.open = false;
+        g_drag = Drag::None;
+        g_dragDelta = 0;
+        g_numField = 0;
+        g_cvOrig.clear();
+        return false;
+    }
+    // A live edit drag also owns the keyboard, so the Studio's own Delete / Ctrl+Z never fire under it.
+    const bool editDrag = g_drag != Drag::None && g_drag != Drag::ViewPan && g_drag != Drag::ViewL && g_drag != Drag::ViewR &&
+                          g_drag != Drag::Scrub && g_drag != Drag::FrameSpin;
+    return g_searchFocus || g_textEdit.active || g_numField != 0 || editDrag;
 }
 
 void renderViewOverlay(const NodDrawApi* d, const NodInput* in, bool menuVisible) {
@@ -926,6 +1087,8 @@ void renderViewOverlay(const NodDrawApi* d, const NodInput* in, bool menuVisible
     const auto& tp = SQ::transport();
     const float fade = tp.fade;
     const bool live = tp.camLive, cinema = tp.cinema, letterbox = tp.letterbox;
+    // Motion path of the selected camera / transform track while the Sequencer panel is on screen
+    if (menuVisible && !cinema && tp.showPath && UC::frameNo() - g_lastRenderFrame <= 2) drawMotionPath(d, in, tp);
     if (!(live || tp.playing) || cinema) return;   // cinema mode draws its own overlay
     const float W = in->screenW, H = in->screenH;
     const bool bars = !menuVisible && letterbox && live;
@@ -965,12 +1128,12 @@ bool renderCinema(const NodDrawApi* d, const NodInput* in, float sc) {
         g_cinemaMx = in->mouseX; g_cinemaMy = in->mouseY;
         g_cinemaHintUntil = now + 2500;
     }
-    if (keyEdge(VK_SPACE)) {
+    if (keyUse(VK_SPACE)) {
         if (tp.playing) tp.playing = false; else startPlayback(q, tp, 1);
         g_cinemaHintUntil = now + 2500;
     }
-    bool exit = keyEdge(VK_ESCAPE);
-    exit = keyEdge(VK_BACK) || exit;
+    bool exit = keyUse(VK_ESCAPE);
+    exit = keyUse(VK_BACK) || exit;
     // Reaching the end of a non-looping sequence leaves the preview (like UE's fullscreen play)
     if (g_cinemaWasPlaying && !tp.playing && !tp.loop && tp.frame >= static_cast<float>(q.endFrame) - 0.5f) exit = true;
     g_cinemaWasPlaying = tp.playing;
@@ -991,7 +1154,7 @@ bool renderCinema(const NodDrawApi* d, const NodInput* in, float sc) {
     return true;
 }
 
-void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
+void render(const NodDrawApi* dReal, const NodInput* in, const HudSnapshot& hud,
             float x, float y, float w, float h, float sc, bool inputEnabled)
 {
     if (!g_deferredToast.empty()) {   // from last frame, now that no sequencer lock is held
@@ -1000,15 +1163,41 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
         toastUnderUiLock(m);
     }
     g_tip = nullptr;
-    if (!d || !in || w < 200.0f || h < 80.0f) return;
+    if (!dReal || !in || w < 200.0f || h < 80.0f) return;
+    g_lastRenderFrame = UC::frameNo();
+
+    SQ::Guard guard(6000);
+    if (!guard) {
+        // The script thread holds the sequence for a moment (load / save / evaluate): redraw the last good frame
+        // (same dock rect, recent) instead of letting the panel blink out.
+        const bool sameRect = std::fabs(g_lastRect[0] - x) < 0.5f && std::fabs(g_lastRect[1] - y) < 0.5f &&
+                              std::fabs(g_lastRect[2] - w) < 0.5f && std::fabs(g_lastRect[3] - h) < 0.5f;
+        if (sameRect && !g_lastFrame.empty() && UC::frameNo() - g_lastFrameNo < 240) {
+            g_lastFrame.replay(dReal);
+        } else {
+            dReal->fillRect(dReal->user, x, y, w, h, kPanel, 0.0f);
+            dReal->fillRect(dReal->user, x, y, w, 2.0f * sc, kBlue, 0.0f);
+            textCenter(dReal, x + w * 0.5f, y + h * 0.5f - 6.0f * sc, 10.0f * sc, kMuted, "Sequencer busy...");
+        }
+        ++g_busyFrames;
+        return;
+    }
+    // Everything this frame draws is also recorded (see above); popups / the picker / the tooltip go to the
+    // shared top layer so the Studio's docks drawn after this panel can never cover them.
+    g_curFrame.clear();
+    const NodDrawApi recApi = g_curFrame.recorder(dReal, true);
+    const NodDrawApi* d = &recApi;
+    const NodDrawApi* od = UC::overlayApi(dReal);
 
     d->fillRect(d->user, x, y, w, h, kPanel, 0.0f);
     d->fillRect(d->user, x, y, w, 2.0f * sc, kBlue, 0.0f);
 
-    SQ::Guard guard(4000);
-    if (!guard) {
-        textCenter(d, x + w * 0.5f, y + h * 0.5f - 6.0f * sc, 10.0f * sc, kMuted, "Sequencer busy...");
-        return;
+    if (!inputEnabled) {
+        // A Studio dropdown / search box owns the input now: our popups close, our search box lets go
+        g_pop.open = false;
+        g_picker.open = false;
+        g_searchFocus = false;
+        g_numField = 0;
     }
     auto& q = SQ::seq();
     auto& tp = SQ::transport();
@@ -1020,14 +1209,12 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
     const bool popupHover = g_pop.open && hasPtr;
     bool lmbPressed = hasPtr && in->mousePressed != 0;
     const bool lmbDown = in->mouseDown != 0;
-    const bool rmbDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-    const bool rmbPressed = hasPtr && rmbDown && !g_prevRmb;
-    g_prevRmb = rmbDown;
-    const bool mmbDown = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
-    const bool mmbPressed = hasPtr && mmbDown && !g_prevMmb;
-    g_prevMmb = mmbDown;
-    const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-    const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool rmbDown = UC::kb::down(VK_RBUTTON);
+    const bool rmbPressed = hasPtr && UC::kb::pressed(VK_RBUTTON);
+    const bool mmbDown = UC::kb::down(VK_MBUTTON);
+    const bool mmbPressed = hasPtr && UC::kb::pressed(VK_MBUTTON);
+    const bool shift = UC::kb::shift();
+    const bool ctrl = UC::kb::ctrl();
 
     if (!g_viewInit) { fitView(q); g_viewInit = true; }
 
@@ -1075,7 +1262,17 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
     }
     const bool pickerClick = g_picker.open && pickerHover && lmbPressed;
     if (pickerHover) lmbPressed = false;           // the timeline under the picker never sees it
-    const bool overlayHover = g_pop.open || pickerHover;
+    // Key details bar (drawn later, bottom of the timeline; last frame's rect): its clicks never reach the lanes
+    const bool kbHover = hasPtr && !pickerHover && !g_pop.open && g_kbRect[2] > 0.0f &&
+                         hitRect(mx, my, g_kbRect[0], g_kbRect[1], g_kbRect[2], g_kbRect[3]);
+    const bool kbClick = kbHover && lmbPressed;
+    if (kbHover) lmbPressed = false;
+    if (g_numField != 0 && hasPtr && in->mousePressed && !kbHover) g_numField = 0;   // clicked elsewhere: cancel typing
+    const bool helpHover = g_helpOpen && hasPtr && g_helpRect[2] > 0.0f && hitRect(mx, my, g_helpRect[0], g_helpRect[1], g_helpRect[2], g_helpRect[3]);
+    bool helpClosedNow = false;
+    if (g_helpOpen && hasPtr && in->mousePressed && !helpHover && !g_pop.open) { g_helpOpen = false; helpClosedNow = true; }   // click elsewhere closes it
+    if (helpHover) lmbPressed = false;
+    const bool overlayHover = g_pop.open || pickerHover || kbHover || helpHover;
     const bool rmbUsable = rmbPressed && !popupEatsClick && !g_pop.open && !pickerHover;
 
     auto button = [&](float bx, float by, float bw, float bh, const char* label, NodColor accent, bool active) -> bool {
@@ -1110,7 +1307,7 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
         d->fillRect(d->user, x, y + 2.0f * sc, w, toolH - 2.0f * sc, kChrome, 0.0f);
         d->drawLine(d->user, x, y + toolH, x + w, y + toolH, 1.0f, kSeam);
         const float by = y + 5.0f * sc, bh = toolH - 9.0f * sc;
-        const float ts = std::clamp((w - 150.0f * sc) / (900.0f * sc), 0.6f, 1.0f);
+        const float ts = std::clamp((w - 150.0f * sc) / (1010.0f * sc), 0.55f, 1.0f);
         auto BW = [&](float px) { return px * sc * ts; };
         const float gap = 4.0f * sc * ts;
         float bx = x + 6.0f * sc;
@@ -1169,6 +1366,17 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             openPopup(bx, by + bh + 2.0f * sc, PK_InterpMenu, std::move(it), std::move(ids));
         }
         bx += BW(84) + gap;
+        tip(hovered(bx, by, BW(56), bh), "Curve Editor: the timeline shows the selected track's value curves. Drag keys up / down / sideways, box-select, double-click a curve to add a key. Shift while dragging locks the axis.");
+        if (button(bx, by, BW(56), bh, "Curves", kTeal, g_curveView)) {
+            g_curveView = !g_curveView; g_drag = Drag::None;
+            if (g_curveView) {   // a sections-only track has no curves: show the first track that has some
+                const SQ::Track* cur = SQ::findTrack(tp.selTrackId);
+                if (!cur || SQ::channelCount(cur->type) == 0) {
+                    for (const auto& t : q.tracks) if (SQ::channelCount(t.type) > 0) { tp.selTrackId = t.id; g_curveHide = 0; break; }
+                }
+            }
+        }
+        bx += BW(56) + gap;
         sep();
         tip(hovered(bx, by, BW(74), bh), "Cam Lock: look through the sequencer camera while stopped / scrubbing. Moving with WASD unlocks it to pilot.");
         if (button(bx, by, BW(74), bh, tp.lockCam ? "Cam Lock: ON" : "Cam Lock: OFF", kBlueHi, tp.lockCam)) tp.lockCam = !tp.lockCam;
@@ -1181,6 +1389,9 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
         tip(hovered(bx, by, BW(50), bh), "Cinematic 2.39:1 letterbox bars while the camera is live (menu closed) and in Cinema.");
         if (button(bx, by, BW(50), bh, "2.39:1", kMuted, tp.letterbox)) tp.letterbox = !tp.letterbox;
         bx += BW(50) + gap;
+        tip(hovered(bx, by, BW(44), bh), "Motion Path: draws the selected camera / item track's path in the viewport (keys as squares, the playhead in red).");
+        if (button(bx, by, BW(44), bh, "Path", kYellow, tp.showPath)) tp.showPath = !tp.showPath;
+        bx += BW(44) + gap;
         tip(hovered(bx, by, BW(76), bh), "Fullscreen preview from the start of the range. Space plays / pauses, Esc exits.");
         if (button(bx, by, BW(76), bh, "Cinema >", kGreen, false)) {
             if (q.tracks.empty()) toast = "Add a camera first (+ Camera)";
@@ -1200,10 +1411,32 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
         d->fillRect(d->user, rx, by + 1.0f * sc, bw, bh - 2.0f * sc, withA(kOrange, 0.22f), 3.0f * sc);
         d->strokeRect(d->user, rx, by + 1.0f * sc, bw, bh - 2.0f * sc, kOrange, 1.0f, 3.0f * sc);
         textCenter(d, rx + bw * 0.5f, by + (bh - 9.0f * sc) * 0.5f, 8.6f * sc, kOrange, "BETA");
-        const float stW = rx - bx - 10.0f * sc;
-        if (stW > 40.0f * sc) {
+        // "?" = shortcut cheat sheet
+        const float hw = 22.0f * sc, hx = rx - hw - 4.0f * sc;
+        if (button(hx, by, hw, bh, "?", kBlue, g_helpOpen) && !helpClosedNow) g_helpOpen = true;
+        if (hovered(hx, by, hw, bh)) tip(true, "Keyboard and mouse shortcuts");
+        const float stW = hx - bx - 10.0f * sc;
+        g_tbSlot[0] = bx + 2.0f * sc; g_tbSlot[1] = by - 1.0f * sc; g_tbSlot[2] = stW; g_tbSlot[3] = bh + 2.0f * sc;
+        const bool keyBarHere = stW >= 400.0f * sc && !g_textEdit.active && countSelected(q) > 0;
+        if (stW > 40.0f * sc && !keyBarHere) {
             const NodColor stc = tp.camLive ? (tp.camScript ? kGreenHi : kYellow) : kMuted;
-            textFit(d, bx + 4.0f * sc, by + (bh - 9.0f * sc) * 0.5f, stW, 8.8f * sc, stc, tp.status[0] ? tp.status : "Ready");
+            const char* idle = (g_padFocus && g_padSeen)
+                ? "Pad: Cross Key   Square Play   Triangle Select (+D-pad nudge)   L2/R2 Scrub   L-stick Keys/Zoom   Options Curves   Create Help"
+                : "Ready";
+            // An unkeyed hand move outranks everything: it is the one thing that can still be lost
+            const SQ::ItemRef* unk = nullptr;
+            {
+                int n = 0;
+                if (const SQ::ItemRef* refs = SQ::itemRefs(n)) for (int i = 0; i < n && !unk; ++i) if (refs[i].unkeyed) unk = &refs[i];
+            }
+            if (unk) {
+                char ub[160];
+                std::snprintf(ub, sizeof(ub), "%s moved, not keyed - Key (K) keeps it at %04d   Esc reverts   Play drops it", unk->label, curF);
+                textFit(d, bx + 4.0f * sc, by + (bh - 9.0f * sc) * 0.5f, stW, 8.8f * sc, kOrange, ub);
+            } else {
+                textFit(d, bx + 4.0f * sc, by + (bh - 9.0f * sc) * 0.5f, stW, 8.8f * sc, (!tp.status[0] && g_padFocus && g_padSeen) ? kBlueHi : stc,
+                        tp.status[0] ? tp.status : idle);
+            }
         }
     }
 
@@ -1489,6 +1722,12 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
                     for (int cc = cc0; cc < cc1 && !onKey; ++cc) for (const auto& k : t.ch[cc].keys) if (k.frame == curF) { onKey = true; break; }
                     for (const auto& s : t.sections) if (s.start == curF) onKey = true;
                     for (const auto& e : t.events) if (e.frame == curF) onKey = true;
+                    // Bound item moved by hand and not keyed yet: orange ring + tip (click keys it here)
+                    const SQ::ItemRef* uir = (t.type == SQ::TrackType::Transform && isTrackRow) ? SQ::findItemRef(t.bindUid) : nullptr;
+                    if (uir && uir->unkeyed) {
+                        d->strokeRect(d->user, bx, by, btnW, bh, kOrange, 1.4f, 2.0f * sc);
+                        tip(bh2, "Moved by hand, not keyed yet - click to key it at the playhead (Esc reverts, Play drops it)");
+                    }
                     diamond(d, cx, cy, 4.0f * sc, onKey ? kOrange : (bh2 ? kText : kMuted));
                     if (!onKey) diamond(d, cx, cy, 2.2f * sc, bh2 ? kRaisedHi : kPanelLo);
                 }
@@ -1511,6 +1750,10 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             }
         }
         if (rowHover && lmbPressed && !clickHandled) {
+            if (g_curveView) {   // curve editor: a channel row shows only that curve, the track row shows them all
+                if (!isTrackRow && ch >= 0 && ch < 8) g_curveHide = (tp.selTrackId == t.id && g_curveHide == (0xFFu & ~(1u << ch))) ? 0u : (0xFFu & ~(1u << ch));
+                else if (tp.selTrackId != t.id || isTrackRow) g_curveHide = 0;
+            }
             tp.selTrackId = t.id;
             clickHandled = true;
         }
@@ -1552,7 +1795,8 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             openPopup(mx, my, PK_ChannelRow, { a, b2, c2 }, { RA_KeyChannel, RA_DelChannelAtPlayhead, RA_DelChannelAll }, t.id, ch, curF);
         }
 
-        // ---- timeline side ----
+        // ---- timeline side ---- (the Curve Editor draws its own graph over the whole area)
+        if (g_curveView) continue;
         d->pushClip(d->user, tlX, std::max(ry, rowsY), tlW, std::min(ry + rowH, rowsY + rowsH) - std::max(ry, rowsY));
         const float cy = ry + rowH * 0.5f;
         const bool laneHover = hasPtr && !overlayHover && hitRect(mx, my, tlX, ry, tlW, rowH) && my >= rowsY && my < rowsY + rowsH;
@@ -1766,6 +2010,8 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
                 if (!shift) clearSelection(q);
                 tp.selTrackId = t.id;
                 clickHandled = true;
+                // drag from empty lane space = box select (Shift adds to the selection)
+                g_drag = Drag::Marquee; g_mqX0 = mx; g_mqY0 = my - rowsY + g_scrollY; g_mqF0 = x2f(mx);
             }
             if (rmbUsable) {
                 const int fr = roundFrame(x2f(mx));
@@ -1790,6 +2036,225 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
                 openPopup(mx, my, PK_Lane, std::move(it), std::move(ids), t.id, ch, fr);
             }
             if (mmbPressed) { g_drag = Drag::Scrub; tp.playing = false; }
+        }
+        d->popClip(d->user);
+    }
+    // ========================================================================
+    // 5b. Curve Editor (replaces the lanes while on): the selected track's channels as value curves
+    // ========================================================================
+    if (g_curveView && !q.tracks.empty()) {
+        const float gx = tlX, gy = rowsY, gw = tlW, gh = rowsH;
+        d->pushClip(d->user, gx, gy, gw, gh);
+        d->fillRect(d->user, gx, gy, gw, gh, kPanelLo, 0.0f);
+        {
+            const float sxp = f2x(static_cast<float>(q.startFrame)), exp = f2x(static_cast<float>(q.endFrame));
+            if (sxp > gx) d->fillRect(d->user, gx, gy, std::min(gw, sxp - gx), gh, rgba(0, 0, 0, 0.22f), 0.0f);
+            if (exp < gx + gw) d->fillRect(d->user, std::max(gx, exp), gy, gx + gw - std::max(gx, exp), gh, rgba(0, 0, 0, 0.22f), 0.0f);
+        }
+        SQ::Track* ct = SQ::findTrack(tp.selTrackId);
+        const int nch = ct ? std::min(SQ::channelCount(ct->type), 8) : 0;
+        const bool graphHover = hasPtr && !overlayHover && hitRect(mx, my, gx, gy, gw, gh);
+        if (!ct || nch == 0) {
+            textCenter(d, gx + gw * 0.5f, gy + gh * 0.5f - 14.0f * sc, 10.4f * sc, kText, "Curve Editor");
+            textCenter(d, gx + gw * 0.5f, gy + gh * 0.5f + 3.0f * sc, 9.0f * sc, kMuted,
+                       ct ? "This track has no value curves (it uses sections / events) - pick a Camera, Transform, Fade, Time of Day, Slow Motion or Visibility track"
+                          : "Click a track name on the left to edit its curves here");
+            if (graphHover && lmbPressed) clickHandled = true;
+        } else {
+            const float top = 22.0f * sc;
+            const float plotY = gy + top, plotH = std::max(20.0f, gh - top - 10.0f * sc);
+            g_cvPlotY = plotY; g_cvPlotH = plotH;
+            const bool dragging = g_drag == Drag::CurveKeys;
+            if (!dragging) {   // value ranges (frozen while dragging so the view does not swim under the mouse)
+                float ulo = 1e30f, uhi = -1e30f;
+                for (int c = 0; c < nch; ++c) {
+                    const auto& keys = ct->ch[c].keys;
+                    float lo = 1e30f, hi = -1e30f;
+                    if (keys.empty()) { lo = hi = SQ::channelDefault(ct->type, c); }
+                    for (const auto& k : keys) { if (std::isfinite(k.value)) { lo = std::min(lo, k.value); hi = std::max(hi, k.value); } }
+                    if (keys.size() >= 2) {   // overshoot between keys stays in view
+                        const float f0 = static_cast<float>(keys.front().frame), f1 = static_cast<float>(keys.back().frame);
+                        const int steps = std::clamp(static_cast<int>(f1 - f0), 2, 96);
+                        for (int i = 0; i <= steps; ++i) {
+                            const float v = SQ::evalCurve(ct->ch[c], f0 + (f1 - f0) * static_cast<float>(i) / static_cast<float>(steps), lo);
+                            if (std::isfinite(v)) { lo = std::min(lo, v); hi = std::max(hi, v); }
+                        }
+                    }
+                    if (!(lo <= hi)) { lo = 0.0f; hi = 1.0f; }
+                    if (hi - lo < 1e-3f) { const float m = std::max(0.5f, std::fabs(hi) * 0.1f); lo -= m; hi += m; }
+                    const float padv = (hi - lo) * 0.08f;
+                    g_cvLo[c] = lo - padv; g_cvHi[c] = hi + padv;
+                    if (!(g_curveHide & (1u << c)) && !keys.empty()) { ulo = std::min(ulo, g_cvLo[c]); uhi = std::max(uhi, g_cvHi[c]); }
+                }
+                if (!g_curveNorm && ulo < uhi) for (int c = 0; c < nch; ++c) { g_cvLo[c] = ulo; g_cvHi[c] = uhi; }
+            }
+            auto v2y = [&](int c, float v) { return plotY + (1.0f - (v - g_cvLo[c]) / std::max(1e-6f, g_cvHi[c] - g_cvLo[c])) * plotH; };
+            // grid + value labels (shared axis, or the only visible curve)
+            int visCount = 0, firstVis = -1;
+            for (int c = 0; c < nch; ++c) if (!(g_curveHide & (1u << c)) && !ct->ch[c].keys.empty()) { ++visCount; if (firstVis < 0) firstVis = c; }
+            for (int i = 0; i <= 4; ++i) {
+                const float yy = plotY + plotH * static_cast<float>(i) / 4.0f;
+                d->drawLine(d->user, gx, yy, gx + gw, yy, 1.0f, withA(kBorder, i == 2 ? 0.55f : 0.30f));
+                if (firstVis >= 0 && (!g_curveNorm || visCount == 1)) {
+                    const float v = g_cvHi[firstVis] - (g_cvHi[firstVis] - g_cvLo[firstVis]) * static_cast<float>(i) / 4.0f;
+                    char vb[24]; formatValue(*ct, firstVis, v, vb, sizeof(vb));
+                    d->drawText(d->user, gx + 4.0f * sc, i == 0 ? yy + 2.0f * sc : yy - 10.0f * sc, 7.8f * sc, withA(kMuted, 0.9f), vb);
+                }
+            }
+            if (g_curveNorm && visCount > 1) textRight(d, gx + gw - 6.0f * sc, plotY + plotH - 11.0f * sc, 7.8f * sc, withA(kMuted, 0.8f), "normalized: every curve uses the full height");
+            // curves (selected keys drawn at their drag position)
+            const int ghost = dragging ? g_dragDelta : 0;
+            static SQ::Curve s_tmp;
+            for (int c = 0; c < nch; ++c) {
+                if (g_curveHide & (1u << c)) continue;
+                const SQ::Curve* cv = &ct->ch[c];
+                if (cv->keys.empty()) continue;
+                if (ghost != 0) {
+                    bool anySel = false;
+                    for (const auto& k : cv->keys) if (k.selected) { anySel = true; break; }
+                    if (anySel) { shiftedCurve(*cv, ghost, s_tmp); cv = &s_tmp; }
+                }
+                const NodColor cc = channelColor(c);
+                const int steps = std::clamp(static_cast<int>(gw / (3.0f * sc)), 24, 600);
+                float px0 = gx, py0 = 0.0f;
+                for (int i = 0; i <= steps; ++i) {
+                    const float px = gx + gw * static_cast<float>(i) / static_cast<float>(steps);
+                    const float v = SQ::evalCurve(*cv, x2f(px), SQ::channelDefault(ct->type, c));
+                    const float py = std::clamp(v2y(c, std::isfinite(v) ? v : 0.0f), gy - 4.0f, gy + gh + 4.0f);
+                    const bool dashed = (ct->type == SQ::TrackType::Camera || ct->type == SQ::TrackType::Transform) && c >= 3 && c <= 5 && ((i / 3) & 1);
+                    if (i > 0 && !dashed) d->drawLine(d->user, px0, py0, px, py, 1.6f, withA(cc, ct->muted ? 0.4f : 0.9f));
+                    px0 = px; py0 = py;
+                }
+            }
+            // keys (+ the one under the mouse)
+            int hovC = -1, hovF = 0;
+            float best = 7.0f * sc;
+            for (int c = 0; c < nch; ++c) {
+                if (g_curveHide & (1u << c)) continue;
+                for (const auto& k : ct->ch[c].keys) {
+                    const float kx = f2x(static_cast<float>(k.frame + (k.selected ? ghost : 0)));
+                    if (kx < gx - 8.0f || kx > gx + gw + 8.0f) continue;
+                    const float ky = v2y(c, k.value);
+                    const float dd = std::max(std::fabs(kx - mx), std::fabs(ky - my));
+                    if (graphHover && !dragging && dd <= best) { best = dd; hovC = c; hovF = k.frame; }
+                    const float r = 3.4f * sc;
+                    if (k.selected) d->fillRect(d->user, kx - r - 1.6f, ky - r - 1.6f, 2.0f * r + 3.2f, 2.0f * r + 3.2f, kOrange, 1.0f);
+                    d->fillRect(d->user, kx - r, ky - r, 2.0f * r, 2.0f * r, k.selected ? kText : channelColor(c), 1.0f);
+                }
+            }
+            if (hovC >= 0) {
+                const SQ::Key* hk = nullptr;
+                for (const auto& k : ct->ch[hovC].keys) if (k.frame == hovF) { hk = &k; break; }
+                if (hk) {
+                    const float kx = f2x(static_cast<float>(hk->frame)), ky = v2y(hovC, hk->value), r = 6.0f * sc;
+                    d->strokeRect(d->user, kx - r, ky - r, 2.0f * r, 2.0f * r, kText, 1.2f, 2.0f);
+                    static char s_kt[96];
+                    char vb[24]; formatValue(*ct, hovC, hk->value, vb, sizeof(vb));
+                    std::snprintf(s_kt, sizeof(s_kt), "%s   frame %d   value %s   (%s)", SQ::channelName(ct->type, hovC), hk->frame, vb, SQ::interpName(static_cast<int>(hk->interp)));
+                    tip(true, s_kt);
+                }
+            }
+            // legend chips: click = show / hide, Shift+click = solo; Normalized / Absolute toggle
+            bool legendClick = false;
+            {
+                float lx = gx + 6.0f * sc;
+                const float ly = gy + 4.0f * sc, lh = 14.0f * sc;
+                for (int c = 0; c < nch; ++c) {
+                    const char* nm = SQ::channelName(ct->type, c);
+                    const float lw = d->measureText(d->user, 8.2f * sc, nm) + 16.0f * sc;
+                    const bool on = !(g_curveHide & (1u << c));
+                    const bool hov = graphHover && hitRect(mx, my, lx, ly, lw, lh);
+                    d->fillRect(d->user, lx, ly, lw, lh, on ? withA(channelColor(c), 0.30f) : (hov ? kRaisedHi : kInput), 3.0f * sc);
+                    d->fillRect(d->user, lx + 4.0f * sc, ly + lh * 0.5f - 2.5f * sc, 5.0f * sc, 5.0f * sc, on ? channelColor(c) : kMuted, 1.0f);
+                    d->drawText(d->user, lx + 11.0f * sc, ly + (lh - 8.2f * sc) * 0.5f, 8.2f * sc, on ? kText : kMuted, nm);
+                    if (hov) tip(true, "Click: show / hide this curve. Shift+click: show only this curve.");
+                    if (hov && lmbPressed) {
+                        if (shift) g_curveHide = 0xFFu & ~(1u << c);
+                        else g_curveHide ^= (1u << c);
+                        legendClick = true;
+                    }
+                    lx += lw + 3.0f * sc;
+                }
+                const char* nl = g_curveNorm ? "Normalized" : "Absolute";
+                const float nw = d->measureText(d->user, 8.2f * sc, nl) + 12.0f * sc;
+                lx += 6.0f * sc;
+                const bool nh = graphHover && hitRect(mx, my, lx, ly, nw, lh);
+                d->fillRect(d->user, lx, ly, nw, lh, nh ? kRaisedHi : kRaised, 3.0f * sc);
+                textCenter(d, lx + nw * 0.5f, ly + (lh - 8.2f * sc) * 0.5f, 8.2f * sc, kText, nl);
+                if (nh) tip(true, "Normalized: every curve fills the height (compare timing). Absolute: one shared value axis (compare values).");
+                if (nh && lmbPressed) { g_curveNorm = !g_curveNorm; legendClick = true; }
+                textRight(d, gx + gw - 6.0f * sc, ly + 1.0f * sc, 8.2f * sc, ct->locked ? kRed : withA(trackColor(ct->type), 0.95f), ct->locked ? "LOCKED" : ct->name);
+            }
+            if (legendClick) clickHandled = true;
+            // mouse
+            if (graphHover && !legendClick) {
+                if (lmbPressed && hovC >= 0) {
+                    for (auto& k : ct->ch[hovC].keys) {
+                        if (k.frame != hovF) continue;
+                        if (!shift && !k.selected) clearSelection(q);
+                        k.selected = shift ? !k.selected : true;
+                        if (!ct->locked && k.selected) {
+                            SQ::undoCheckpoint("Edit curve keys");
+                            captureSelectedValues(q, ct->id);
+                            g_drag = Drag::CurveKeys; g_dragF0 = x2f(mx); g_dragMx0 = mx; g_cvMy0 = my;
+                            g_dragDelta = 0; g_dragAnchorF = hovF; g_dragTrack = ct->id;
+                        } else if (ct->locked) {
+                            toast = "Track is locked (right-click the track > Unlock Track)";
+                        }
+                        break;
+                    }
+                    clickHandled = true;
+                } else if (lmbPressed) {
+                    static uint64_t s_lastClick = 0;
+                    static float s_lx = 0.0f, s_ly = 0.0f;
+                    const uint64_t nowMs = GetTickCount64();
+                    const bool dbl = nowMs - s_lastClick < 380 && std::fabs(mx - s_lx) < 5.0f * sc && std::fabs(my - s_ly) < 5.0f * sc;
+                    s_lastClick = nowMs; s_lx = mx; s_ly = my;
+                    bool added = false;
+                    if (dbl && !ct->locked) {   // double-click on a curve: key it there (keeps its shape)
+                        const int fm = roundFrame(x2f(mx));
+                        int bc = -1; float bd = 10.0f * sc;
+                        for (int c = 0; c < nch; ++c) {
+                            if ((g_curveHide & (1u << c)) || ct->ch[c].keys.empty()) continue;
+                            const float v = SQ::evalCurve(ct->ch[c], static_cast<float>(fm), SQ::channelDefault(ct->type, c));
+                            const float dy = std::fabs(v2y(c, v) - my);
+                            if (dy < bd) { bd = dy; bc = c; }
+                        }
+                        if (bc >= 0) {
+                            SQ::undoCheckpoint("Add key");
+                            const float v = SQ::evalCurve(ct->ch[bc], static_cast<float>(fm), SQ::channelDefault(ct->type, bc));
+                            SQ::setKey(ct->ch[bc], fm, v, defInterp(tp));
+                            SQ::markDirty();
+                            toast = std::string("Key added on ") + SQ::channelName(ct->type, bc);
+                            added = true;
+                        }
+                    }
+                    if (!added) {
+                        if (!shift) clearSelection(q);
+                        g_drag = Drag::CurveMarquee; g_mqX0 = mx; g_mqY0 = my; g_dragTrack = ct->id;
+                    }
+                    clickHandled = true;
+                }
+                if (rmbUsable && hovC >= 0) {
+                    bool sel = false;
+                    for (const auto& k : ct->ch[hovC].keys) if (k.frame == hovF && k.selected) sel = true;
+                    if (!sel) { clearSelection(q); for (auto& k : ct->ch[hovC].keys) if (k.frame == hovF) k.selected = true; }
+                    const int nSel = countSelected(q);
+                    char hdr[48]; std::snprintf(hdr, sizeof(hdr), "%d key(s) selected", nSel);
+                    std::vector<std::string> it = { hdr };
+                    std::vector<int> ids = { -1 };
+                    for (int i = 0; i < SQ::kInterpCount; ++i) { it.push_back(std::string("Easing: ") + SQ::interpName(i)); ids.push_back(i); }
+                    it.push_back("Jump To This Key"); ids.push_back(20);
+                    it.push_back("Copy Key(s)  (Ctrl+C)"); ids.push_back(21);
+                    it.push_back("Delete Key(s)  (Del)"); ids.push_back(23);
+                    openPopup(mx, my, PK_Key, std::move(it), std::move(ids), ct->id, hovC, hovF);
+                } else if (rmbUsable) {
+                    openPopup(mx, my, PK_CurveMenu,
+                              { g_curveNorm ? "View: Absolute (one value axis)" : "View: Normalized (each curve full height)",
+                                "Show All Curves", "Frame All (F)", "Back To Dope Sheet (keys / sections)" },
+                              { 0, 1, 2, 3 });
+                }
+            }
         }
         d->popClip(d->user);
     }
@@ -1831,9 +2296,10 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
         d->fillRect(d->user, sbx, thY, sbW - 4.0f * sc, thH, kBorder, 2.0f * sc);
     }
 
-    // Click on empty space below rows clears selection
-    if (lmbPressed && !clickHandled && hasPtr && hitRect(mx, my, tlX, rowsY, tlW, rowsH) && g_drag == Drag::None) {
+    // Click on empty space below rows clears selection; dragging there box-selects
+    if (lmbPressed && !clickHandled && hasPtr && !g_curveView && hitRect(mx, my, tlX, rowsY, tlW, rowsH) && g_drag == Drag::None) {
         if (!shift) clearSelection(q);
+        g_drag = Drag::Marquee; g_mqX0 = mx; g_mqY0 = my - rowsY + g_scrollY; g_mqF0 = x2f(mx);
     }
 
     // ========================================================================
@@ -1842,8 +2308,10 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
     {
         d->fillRect(d->user, x, trnY, w, trnH, kChrome, 0.0f);
         d->drawLine(d->user, x, trnY, x + w, trnY, 1.0f, kSeam);
-        const float bs = trnH - 8.0f * sc;
-        const float by = trnY + 4.0f * sc;
+        // 8 transport buttons + Loop + fr/s + speed must fit the outliner column: shrink the square buttons first
+        const float fixedW = (40.0f + 4.0f + 26.0f + 4.0f + 34.0f + 6.0f) * sc;
+        const float bs = std::clamp((outW - 10.0f * sc - fixedW) / 8.0f - 3.0f * sc, 12.0f * sc, trnH - 8.0f * sc);
+        const float by = trnY + (trnH - bs) * 0.5f;
         float bx = x + 6.0f * sc;
         auto tbtn = [&](int icon, bool active) -> bool {
             const bool hov = hasPtr && !overlayHover && hitRect(mx, my, bx, by, bs, bs);
@@ -1895,6 +2363,28 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             textCenter(d, bx + lw * 0.5f, by + (bs - 9.0f * sc) * 0.5f, 8.6f * sc, kText, tp.showSecs ? "s" : "fr");
             tip(hov, "Show times in frames or seconds (ruler and readouts).");
             if (hov && lmbPressed) { tp.showSecs = !tp.showSecs; SQ::markDirty(); }
+            bx += lw + 4.0f * sc;
+        }
+        // playback speed
+        {
+            const float lw = 34.0f * sc;
+            const bool hov = hasPtr && !overlayHover && hitRect(mx, my, bx, by, lw, bs);
+            if (!std::isfinite(tp.playRate)) tp.playRate = 1.0f;
+            const bool off = std::fabs(tp.playRate - 1.0f) > 0.01f;
+            d->fillRect(d->user, bx, by, lw, bs, off ? withA(kOrange, 0.35f) : (hov ? kRaisedHi : kRaised), 3.0f * sc);
+            char rb[12]; formatRate(tp.playRate, rb, sizeof(rb));
+            textCenter(d, bx + lw * 0.5f, by + (bs - 9.0f * sc) * 0.5f, 8.6f * sc, off ? kText : kMuted, rb);
+            tip(hov, "Playback speed. Click: next speed (0.25x 0.5x 1x 2x). Right-click: all speeds. Slow speeds help to check fast moves.");
+            if (hov && lmbPressed) {
+                static const float kRates[4] = { 0.25f, 0.5f, 1.0f, 2.0f };
+                int at = 2;
+                for (int i = 0; i < 4; ++i) if (std::fabs(tp.playRate - kRates[i]) < 0.01f) at = i;
+                tp.playRate = kRates[(at + 1) % 4];
+            }
+            if (hov && rmbUsable) {
+                openPopup(bx, trnY - 8.0f * 19.0f * sc - 8.0f * sc, PK_RateMenu,
+                          { "Playback speed", "0.1x", "0.25x", "0.5x", "1x (real time)", "1.5x", "2x", "4x" }, { -1, 10, 25, 50, 100, 150, 200, 400 });
+            }
             bx += lw + 6.0f * sc;
         }
         char tb[96], c0[16], c1[16];
@@ -1904,10 +2394,11 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
         if (nSel > 0) std::snprintf(tb, sizeof(tb), "%s / %s   %d selected (Del, Ctrl+C)", c0, c1, nSel);
         else if (std::fabs(tp.timeScale - 1.0f) > 0.001f && tp.playing) std::snprintf(tb, sizeof(tb), "%s / %s   slow-mo %.2fx", c0, c1, tp.timeScale);
         else std::snprintf(tb, sizeof(tb), "%s / %s   %.2fs", c0, c1, SQ::frameToSec(curFrame, fps));
-        textFit(d, bx, trnY + (trnH - 9.0f * sc) * 0.5f, x + outW - bx - 4.0f * sc, 8.8f * sc, nSel > 0 ? kOrange : kMuted, tb);
+        const float rdW = std::min(tlW * 0.45f, d->measureText(d->user, 8.8f * sc, tb) + 14.0f * sc);
+        textFit(d, x + w - 6.0f * sc - rdW + 8.0f * sc, trnY + (trnH - 9.0f * sc) * 0.5f, rdW - 8.0f * sc, 8.8f * sc, nSel > 0 ? kOrange : kMuted, tb);
 
-        // Range slider (view window over the whole sequence)
-        const float rsx = tlX + 2.0f * sc, rsw = tlW - 4.0f * sc, rsy = trnY + 7.0f * sc, rsh = trnH - 14.0f * sc;
+        // Range slider (view window over the whole sequence); the readout sits to its right
+        const float rsx = tlX + 2.0f * sc, rsw = std::max(40.0f * sc, tlW + sbW - 8.0f * sc - rdW), rsy = trnY + 7.0f * sc, rsh = trnH - 14.0f * sc;
         const float total0 = std::min(static_cast<float>(q.startFrame), g_viewStart) - 10.0f;
         const float total1 = std::max({ static_cast<float>(q.endFrame), static_cast<float>(SQ::lastContentFrame()), g_viewEnd }) + 30.0f;
         const float tspan = std::max(20.0f, total1 - total0);
@@ -1951,8 +2442,9 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             d->drawLine(d->user, px, rulerY + hdrH * 0.4f, px, rowsY + rowsH, 1.5f, kRed);
             char fb[16]; std::snprintf(fb, sizeof(fb), "%04d", curF);
             const float tw = d->measureText(d->user, 8.6f * sc, fb) + 8.0f * sc;
-            d->fillRect(d->user, px - tw * 0.5f, rulerY + 2.0f * sc, tw, 13.0f * sc, kRed, 2.0f * sc);
-            textCenter(d, px, rulerY + 4.0f * sc, 8.6f * sc, kText, fb);
+            const float lx = std::clamp(px, tlX + tw * 0.5f, tlX + tlW - tw * 0.5f);   // the tab stays readable at the edges
+            d->fillRect(d->user, lx - tw * 0.5f, rulerY + 2.0f * sc, tw, 13.0f * sc, kRed, 2.0f * sc);
+            textCenter(d, lx, rulerY + 4.0f * sc, 8.6f * sc, kText, fb);
             d->popClip(d->user);
         }
     }
@@ -2028,6 +2520,114 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
                 }
                 break;
             }
+            case Drag::Marquee: {
+                const float y1c = my - rowsY + g_scrollY;
+                const float x0 = f2x(g_mqF0);
+                const float y0s = rowsY + g_mqY0 - g_scrollY;
+                const float rx0 = std::min(x0, mx), ry0 = std::min(y0s, my);
+                const float rw0 = std::fabs(mx - x0), rh0 = std::fabs(my - y0s);
+                if (rw0 > 2.0f || rh0 > 2.0f) {
+                    d->pushClip(d->user, tlX, rowsY, tlW, rowsH);
+                    d->fillRect(d->user, rx0, ry0, rw0, rh0, withA(kBlue, 0.14f), 0.0f);
+                    d->strokeRect(d->user, rx0, ry0, rw0, rh0, withA(kBlueHi, 0.9f), 1.0f, 0.0f);
+                    d->popClip(d->user);
+                }
+                if (!held && (std::fabs(mx - g_mqX0) > 3.0f * sc || std::fabs(y1c - g_mqY0) > 3.0f * sc) && !rows.empty()) {
+                    const float fa = std::min(g_mqF0, mf), fb = std::max(g_mqF0, mf);
+                    const int ia = static_cast<int>(std::ceil(fa - 0.3f)), ib = static_cast<int>(std::floor(fb + 0.3f));
+                    const int r0 = std::max(0, static_cast<int>(std::floor(std::min(g_mqY0, y1c) / rowH)));
+                    const int r1 = std::min(static_cast<int>(rows.size()) - 1, static_cast<int>(std::floor(std::max(g_mqY0, y1c) / rowH)));
+                    int added = 0;
+                    for (int r = r0; r <= r1; ++r) {
+                        if (rows[r].trackIdx < 0 || rows[r].trackIdx >= (int)q.tracks.size()) continue;
+                        auto& t = q.tracks[rows[r].trackIdx];
+                        const int rc = rows[r].ch;
+                        int c0 = 0, c1 = 0;
+                        if (t.type == SQ::TrackType::Camera || t.type == SQ::TrackType::Transform) {
+                            c0 = rc < 0 ? 0 : rc;
+                            c1 = rc < 0 ? SQ::channelCount(t.type) : rc + 1;
+                        } else if (keyedOnTrackRow(t) && rc < 0) {
+                            c1 = 1;
+                        }
+                        for (int c = c0; c < c1 && c < SQ::kMaxChannels; ++c)
+                            for (auto& k : t.ch[c].keys) if (k.frame >= ia && k.frame <= ib && !k.selected) { k.selected = true; ++added; }
+                        if (rc < 0) {
+                            for (auto& e : t.events) if (e.frame >= ia && e.frame <= ib && !e.selected) { e.selected = true; ++added; }
+                            for (auto& s2 : t.sections) if (s2.start <= ib && s2.end > ia && !s2.selected) { s2.selected = true; ++added; }
+                        }
+                    }
+                    (void)added;
+                }
+                break;
+            }
+            case Drag::CurveMarquee: {
+                const float rx0 = std::min(g_mqX0, mx), ry0 = std::min(g_mqY0, my);
+                const float rw0 = std::fabs(mx - g_mqX0), rh0 = std::fabs(my - g_mqY0);
+                if (rw0 > 2.0f || rh0 > 2.0f) {
+                    d->pushClip(d->user, tlX, rowsY, tlW, rowsH);
+                    d->fillRect(d->user, rx0, ry0, rw0, rh0, withA(kBlue, 0.14f), 0.0f);
+                    d->strokeRect(d->user, rx0, ry0, rw0, rh0, withA(kBlueHi, 0.9f), 1.0f, 0.0f);
+                    d->popClip(d->user);
+                }
+                if (!held && (rw0 > 3.0f * sc || rh0 > 3.0f * sc)) {
+                    if (SQ::Track* t = SQ::findTrack(g_dragTrack)) {
+                        const int nc = std::min(SQ::channelCount(t->type), 8);
+                        for (int c = 0; c < nc; ++c) {
+                            if (g_curveHide & (1u << c)) continue;
+                            for (auto& k : t->ch[c].keys) {
+                                const float kx = f2x(static_cast<float>(k.frame));
+                                const float ky = g_cvPlotY + (1.0f - (k.value - g_cvLo[c]) / std::max(1e-6f, g_cvHi[c] - g_cvLo[c])) * g_cvPlotH;
+                                if (kx >= rx0 && kx <= rx0 + rw0 && ky >= ry0 && ky <= ry0 + rh0) k.selected = true;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case Drag::CurveKeys: {
+                SQ::Track* t = SQ::findTrack(g_dragTrack);
+                if (!t || t->locked) { g_drag = Drag::None; g_dragDelta = 0; g_cvOrig.clear(); break; }
+                int delta = roundFrame(mf - g_dragF0);
+                if (tp.snap && !ctrl) {
+                    const int target = snapFrame(q, g_dragAnchorF + delta, curF, tlW / span, 6.0f * sc);
+                    delta = target - g_dragAnchorF;
+                }
+                float dyPx = my - g_cvMy0;
+                if (shift) {   // Shift: lock to the axis moved most
+                    if (std::fabs(mx - g_dragMx0) > std::fabs(dyPx)) dyPx = 0.0f; else delta = 0;
+                }
+                g_dragDelta = std::clamp(delta, -2 * SQ::kMaxFrame, 2 * SQ::kMaxFrame);
+                const float plotH = std::max(1.0f, g_cvPlotH);
+                applyValueDelta([&](const SQ::Track&, int c) {
+                    const int cc = std::clamp(c, 0, 7);
+                    return -dyPx / plotH * (g_cvHi[cc] - g_cvLo[cc]);
+                });
+                if (!held) {
+                    commitKeyMove(q, g_dragDelta);
+                    g_dragDelta = 0;
+                    g_cvOrig.clear();
+                }
+                break;
+            }
+            case Drag::BarValue: {
+                const float dx = mx - g_dragMx0;
+                if (std::fabs(dx) >= 2.0f) g_dragMoved = true;
+                if (g_dragMoved) {
+                    const float mul = ctrl ? 0.1f : (shift ? 10.0f : 1.0f);
+                    applyValueDelta([&](const SQ::Track& tt, int c) { return dx * valueStep(tt.type, c) * mul; });
+                }
+                if (!held) {
+                    if (!g_dragMoved) {   // a click (no drag): type a value
+                        const SelInfo si = selectionInfo(q);
+                        g_numField = 2;
+                        if (si.keys > 0 && si.sameValue) std::snprintf(g_numBuf, sizeof(g_numBuf), "%g", static_cast<double>(si.value));
+                        else g_numBuf[0] = '\0';
+                        g_searchFocus = false;
+                    }
+                    g_cvOrig.clear();
+                }
+                break;
+            }
             default: break;
         }
         if (!held) g_drag = Drag::None;
@@ -2052,7 +2652,7 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             std::snprintf(s_line, sizeof(s_line), "Text: %s%s", g_textEdit.buf, blink ? "_" : " ");
             textFit(d, ex + 6.0f * sc, ey + (eh - 9.4f * sc) * 0.5f, ew - 190.0f * sc, 9.4f * sc, kText, s_line);
             textRight(d, ex + ew - 6.0f * sc, ey + (eh - 8.6f * sc) * 0.5f, 8.6f * sc, kMuted, "Enter = save   Esc = cancel");
-            const int r = pollText(g_textEdit.buf, sizeof(g_textEdit.buf));
+            const int r = inputEnabled ? pollText(g_textEdit.buf, sizeof(g_textEdit.buf)) : 0;
             if (r == 1) {
                 if (g_textEdit.buf[0] && sec->text != g_textEdit.buf) {   // empty Enter keeps the old text
                     SQ::undoCheckpoint("Edit text card");
@@ -2067,21 +2667,294 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
         }
     }
 
-    const bool typing = g_searchFocus || g_textEdit.active;
-    if (g_picker.open && !typing && !g_pop.open && keyEdge(VK_ESCAPE)) g_picker.open = false;
-    if (hoverPanel && !typing && !g_pop.open && !g_picker.open) {
-        if (keyEdge(VK_SPACE)) { if (tp.playing) tp.playing = false; else startPlayback(q, tp, 1); }
-        if (keyEdge(VK_LEFT))  jumpTo(tp, static_cast<float>(curF - (shift ? 10 : 1)), false);
-        if (keyEdge(VK_RIGHT)) jumpTo(tp, static_cast<float>(curF + (shift ? 10 : 1)), false);
-        if (keyEdge(VK_HOME))  jumpTo(tp, static_cast<float>(q.startFrame), true);
-        if (keyEdge(VK_END))   jumpTo(tp, static_cast<float>(q.endFrame), false);
-        const bool kK = keyEdge('K');
-        const bool kEnter = keyEdge(VK_RETURN);
+    // Key details bar: frame / value / easing of the selected keys. Click a number to type it, drag the value to scrub.
+    g_kbRect[2] = 0.0f;
+    if (!g_textEdit.active) {
+        const SelInfo si = selectionInfo(q);
+        if (si.keys == 0) g_numField = 0;
+        if (si.keys > 0) {
+            const bool inBar = g_tbSlot[2] >= 400.0f * sc;   // toolbar slot (no overlap with the lanes), else float above the transport
+            const float eh = inBar ? g_tbSlot[3] : 22.0f * sc;
+            const float ey = inBar ? g_tbSlot[1] : trnY - eh - 3.0f * sc;
+            const float ex = inBar ? g_tbSlot[0] : tlX + 4.0f * sc;
+            const float ew = inBar ? std::min(g_tbSlot[2], 520.0f * sc) : std::min(tlW - 8.0f * sc, 470.0f * sc);
+            if (ew > 200.0f * sc) {
+                g_kbRect[0] = ex; g_kbRect[1] = ey; g_kbRect[2] = ew; g_kbRect[3] = eh;
+                d->fillRect(d->user, ex + 1.5f, ey + 2.0f, ew, eh, rgba(0, 0, 0, 0.45f), 4.0f * sc);
+                d->fillRect(d->user, ex, ey, ew, eh, kChrome, 4.0f * sc);
+                d->strokeRect(d->user, ex, ey, ew, eh, withA(kOrange, 0.8f), 1.0f, 4.0f * sc);
+                const SQ::Track* st = SQ::findTrack(si.track);
+                char lb[64];
+                if (si.keys == 1 && st) std::snprintf(lb, sizeof(lb), "%.18s  %s", st->name, SQ::channelName(st->type, si.ch));
+                else std::snprintf(lb, sizeof(lb), "%d keys", si.keys);
+                float fx = ex + 6.0f * sc;
+                const float fy = ey + 3.0f * sc, fh = eh - 6.0f * sc, ty2 = ey + (eh - 8.8f * sc) * 0.5f;
+                textFit(d, fx, ty2, 112.0f * sc, 8.8f * sc, kOrange, lb);
+                fx += 116.0f * sc;
+                auto field = [&](int id, const char* label, const char* shown, float fw, NodColor acc) -> bool {
+                    d->drawText(d->user, fx, ty2, 8.4f * sc, kMuted, label);
+                    fx += d->measureText(d->user, 8.4f * sc, label) + 4.0f * sc;
+                    const bool editing = g_numField == id;
+                    const bool hov = hasPtr && hitRect(mx, my, fx, fy, fw, fh);
+                    d->fillRect(d->user, fx, fy, fw, fh, kInput, 3.0f * sc);
+                    d->strokeRect(d->user, fx, fy, fw, fh, editing ? kOrange : (hov ? withA(acc, 0.9f) : kBorder), 1.0f, 3.0f * sc);
+                    char b[40];
+                    const bool blink = ((GetTickCount64() / 500) & 1) == 0;
+                    if (editing) std::snprintf(b, sizeof(b), "%s%s", g_numBuf, blink ? "_" : " ");
+                    else std::snprintf(b, sizeof(b), "%s", shown);
+                    textFit(d, fx + 4.0f * sc, ty2, fw - 8.0f * sc, 8.8f * sc, editing ? kText : withA(kText, 0.92f), b);
+                    const bool click = kbClick && hov;
+                    fx += fw + 8.0f * sc;
+                    return click;
+                };
+                char fbuf[16];
+                if (si.sameFrame) std::snprintf(fbuf, sizeof(fbuf), "%d", si.frame); else std::snprintf(fbuf, sizeof(fbuf), "from %d", si.minFrame);
+                const float frameX = fx;
+                if (field(1, "Frame", fbuf, 62.0f * sc, kBlueHi)) {
+                    g_numField = 1;
+                    std::snprintf(g_numBuf, sizeof(g_numBuf), "%d", si.sameFrame ? si.frame : si.minFrame);
+                    g_searchFocus = false;
+                }
+                (void)frameX;
+                char vbuf[24];
+                if (si.sameValue && st) formatValue(*st, si.ch, si.value, vbuf, sizeof(vbuf));
+                else std::snprintf(vbuf, sizeof(vbuf), "(mixed)");
+                const float valX = fx + d->measureText(d->user, 8.4f * sc, "Value") + 4.0f * sc;
+                if (hasPtr && hitRect(mx, my, valX, fy, 84.0f * sc, fh) && g_numField != 2)
+                    tip(true, "Drag left / right to change the selected keys' value (Shift = x10, Ctrl = fine). Click to type a value.");
+                if (field(2, "Value", vbuf, 84.0f * sc, kGreenHi)) {
+                    SQ::undoCheckpoint("Key value");
+                    captureSelectedValues(q, 0);
+                    g_drag = Drag::BarValue; g_dragMx0 = mx; g_dragMoved = false;
+                }
+                // easing
+                {
+                    const char* ipn = si.sameInterp ? SQ::interpName(si.interp) : "Mixed";
+                    char ib[32]; std::snprintf(ib, sizeof(ib), "%s v", ipn);
+                    const float bw = 78.0f * sc;
+                    const bool hov = hasPtr && hitRect(mx, my, fx, fy, bw, fh);
+                    d->fillRect(d->user, fx, fy, bw, fh, hov ? kRaisedHi : kRaised, 3.0f * sc);
+                    textCenter(d, fx + bw * 0.5f, ty2, 8.6f * sc, kText, ib);
+                    if (hov) tip(true, "Easing of the selected keys (how the value moves to the next key).");
+                    if (kbClick && hov) {
+                        std::vector<std::string> it; std::vector<int> ids;
+                        for (int i = 0; i < SQ::kInterpCount; ++i) { it.emplace_back(SQ::interpName(i)); ids.push_back(i); }
+                        openPopup(fx, ey - static_cast<float>(SQ::kInterpCount) * 19.0f * sc - 8.0f * sc, PK_SelInterp, std::move(it), std::move(ids));
+                    }
+                    fx += bw + 6.0f * sc;
+                }
+                if (g_numField != 0) {
+                    textFit(d, fx, ty2, ex + ew - fx - 4.0f * sc, 8.2f * sc, kMuted, "Enter = apply   Esc = cancel");
+                    const int r = inputEnabled ? UC::kb::typeInto(g_numBuf, sizeof(g_numBuf), false) : 0;
+                    sanitizeNumber(g_numBuf);
+                    if (r & UC::kb::TR_Escape) g_numField = 0;
+                    else if ((r & (UC::kb::TR_Enter | UC::kb::TR_Tab)) && g_numBuf[0]) {
+                        char* endp = nullptr;
+                        const float v = std::strtof(g_numBuf, &endp);
+                        if (endp != g_numBuf && std::isfinite(v)) {
+                            if (g_numField == 1) {
+                                const int target = std::clamp(static_cast<int>(std::lround(v)), -SQ::kMaxFrame, SQ::kMaxFrame);
+                                const int delta = target - (si.sameFrame ? si.frame : si.minFrame);
+                                if (delta != 0) { SQ::undoCheckpoint("Move keys"); commitKeyMove(q, delta); }
+                            } else {
+                                SQ::undoCheckpoint("Key value");
+                                for (auto& t : q.tracks) {
+                                    if (t.locked) continue;
+                                    for (int c = 0; c < SQ::channelCount(t.type); ++c)
+                                        for (auto& k : t.ch[c].keys) if (k.selected) { const float nv = clampChannel(t.type, c, v); if (std::isfinite(nv)) k.value = nv; }
+                                }
+                                SQ::markDirty();
+                            }
+                        }
+                        g_numField = 0;
+                    } else if (r & UC::kb::TR_Enter) {
+                        g_numField = 0;
+                    }
+                } else if (si.keys > 1 && !si.oneChannel) {
+                    textFit(d, fx, ty2, ex + ew - fx - 4.0f * sc, 8.2f * sc, kMuted, "Box-select: drag on empty lane space");
+                }
+            } else {
+                g_numField = 0;
+            }
+        }
+    } else {
+        g_numField = 0;
+    }
+
+    const bool typing = g_searchFocus || g_textEdit.active || g_numField != 0;
+    if (g_pop.open && keyUse(VK_ESCAPE)) g_pop.open = false;
+    if (g_helpOpen && !typing && keyUse(VK_ESCAPE)) g_helpOpen = false;
+    if (g_picker.open && !typing && !g_pop.open && keyUse(VK_ESCAPE)) g_picker.open = false;
+    // No shortcuts while a mouse drag is live: Undo / Delete / Key mid-drag would mix with the drag's own edit.
+    const bool dragLive = g_drag != Drag::None && g_drag != Drag::ViewPan && g_drag != Drag::ViewL && g_drag != Drag::ViewR &&
+                          g_drag != Drag::Scrub && g_drag != Drag::FrameSpin;   // scrubbing + K still keys
+
+    // ---- Controller (the Studio gave this dock the pad: its zone is focused) ----
+    {
+        namespace GP = shades::engine::gamepad;
+        static GP::PadTracker s_pad;
+        static bool  s_triUsed = false;
+        static float s_lsTimer = 0.0f;
+        static bool  s_lsHeld = false;
+        const float pdt = (in->dt > 0.0f && in->dt < 0.1f) ? in->dt : 0.016f;
+        // Presses count only once the dock has had the pad for a frame and was drawn last frame too: the press that
+        // opened the Sequencer (Cross on its button) or moved the focus here must not also key a track.
+        static uint64_t s_lastFrame = 0;
+        static bool s_prevFocus = false;
+        const uint64_t fno = UC::frameNo();
+        const bool steady = s_prevFocus && (fno - s_lastFrame) <= 2;
+        s_lastFrame = fno;
+        s_prevFocus = g_padFocus;
+        const GP::PadState& pad = s_pad.poll(pdt);
+        g_padSeen = pad.connected;
+        const bool ptr = shades::ui::padptr::ownsFaceButtons();   // Cross / Square are mouse buttons right now
+        if (steady && g_padFocus && pad.connected && inputEnabled && !typing && !g_pop.open && !g_picker.open && !dragLive) {
+            const float frameBefore = tp.frame;
+            const int nSel = countSelected(q);
+            const bool tri = pad.held(GP::kBtnY);
+            if (pad.pressed(GP::kBtnY)) s_triUsed = false;
+            const int dl = s_pad.navLeft() ? -1 : (s_pad.navRight() ? 1 : 0);
+            const int du = s_pad.navUp() ? -1 : (s_pad.navDown() ? 1 : 0);
+            if (tri && nSel > 0 && (dl != 0 || du != 0)) {
+                // Triangle + D-pad: nudge the selected keys (left / right = frames, up / down = value)
+                if (dl != 0) { SQ::undoCheckpoint("Nudge keys"); commitKeyMove(q, dl); }
+                if (du != 0) {
+                    SQ::undoCheckpoint("Nudge key values");
+                    captureSelectedValues(q, 0);
+                    applyValueDelta([&](const SQ::Track& tt, int c) { return static_cast<float>(-du) * valueStep(tt.type, c); });
+                    g_cvOrig.clear();
+                }
+                s_triUsed = true;
+            } else {
+                if (dl != 0) jumpTo(tp, static_cast<float>(curF + dl), false);
+                if (du != 0 && !rows.empty()) {   // previous / next track
+                    int cur = -1, first = -1, last = -1;
+                    std::vector<int>& tr = g_padTrackRows;
+                    tr.clear();
+                    for (int r = 0; r < (int)rows.size(); ++r) {
+                        if (rows[r].ch >= 0 || rows[r].trackIdx < 0 || rows[r].trackIdx >= (int)q.tracks.size()) continue;
+                        if (q.tracks[rows[r].trackIdx].id == tp.selTrackId) cur = (int)tr.size();
+                        tr.push_back(r);
+                    }
+                    if (!tr.empty()) {
+                        first = 0; last = (int)tr.size() - 1;
+                        const int ni = cur < 0 ? (du > 0 ? first : last) : std::clamp(cur + du, first, last);
+                        const int r = tr[ni];
+                        tp.selTrackId = q.tracks[rows[r].trackIdx].id;
+                        if (g_curveView) g_curveHide = 0;
+                        const float ry = r * rowH;   // keep it on screen
+                        if (ry < g_scrollY) g_scrollY = ry;
+                        if (ry + rowH > g_scrollY + rowsH) g_scrollY = ry + rowH - rowsH;
+                        g_scrollY = std::max(0.0f, g_scrollY);
+                    }
+                }
+            }
+            // Triangle tap (no D-pad while held): select / unselect the keys at the playhead on the selected track
+            if ((pad.prevButtons & GP::kBtnY) && !tri && !s_triUsed) {
+                if (SQ::Track* t = SQ::findTrack(tp.selTrackId)) {
+                    bool any = false, allSel = true;
+                    for (int c = 0; c < SQ::channelCount(t->type); ++c)
+                        for (const auto& k : t->ch[c].keys) if (k.frame == curF) { any = true; if (!k.selected) allSel = false; }
+                    if (any) {
+                        for (int c = 0; c < SQ::channelCount(t->type); ++c)
+                            for (auto& k : t->ch[c].keys) if (k.frame == curF) k.selected = !allSel;
+                        toast = allSel ? "Keys unselected" : "Keys at the playhead selected - hold Triangle + D-pad to nudge";
+                    } else {
+                        toast = "No key on this track at the playhead (Cross keys it)";
+                    }
+                } else {
+                    toast = "Pick a track first (D-pad up / down)";
+                }
+            }
+            if (!ptr && pad.pressed(GP::kBtnA)) {
+                if (SQ::Track* t = SQ::findTrack(tp.selTrackId)) keyTrackNow(q, tp, *t, curF);
+                else toast = "Pick a track first (D-pad up / down)";
+            }
+            if (!ptr && pad.pressed(GP::kBtnX)) { if (tp.playing) tp.playing = false; else startPlayback(q, tp, 1); }
+            if (!ptr && pad.pressed(GP::kBtnB) && nSel > 0) { clearSelection(q); g_padBackFrame = UC::frameNo(); }
+            if (pad.pressed(GP::kStart)) {
+                g_curveView = !g_curveView; g_drag = Drag::None;
+                const SQ::Track* cur = SQ::findTrack(tp.selTrackId);
+                if (g_curveView && (!cur || SQ::channelCount(cur->type) == 0)) {
+                    for (const auto& t : q.tracks) if (SQ::channelCount(t.type) > 0) { tp.selTrackId = t.id; g_curveHide = 0; break; }
+                }
+            }
+            if (pad.pressed(GP::kBack)) g_helpOpen = !g_helpOpen;
+            // L2 / R2: shuttle (pressure = speed, full = 4x real time)
+            const float sh = pad.rt - pad.lt;
+            if (std::fabs(sh) > 0.02f) {
+                tp.playing = false;
+                const float fpsF = static_cast<float>(std::max(1, q.fps));
+                tp.frame = std::clamp(tp.frame + sh * std::fabs(sh) * fpsF * 4.0f * pdt, -static_cast<float>(SQ::kMaxFrame), static_cast<float>(SQ::kMaxFrame));
+            }
+            // Left stick: left / right = previous / next key (repeats while held), up / down = zoom around the playhead
+            if (std::fabs(pad.lx) > 0.6f) {
+                s_lsTimer -= pdt;
+                if (s_lsTimer <= 0.0f) {
+                    int nf;
+                    if (neighbourKey(q, 0, curFrame, pad.lx > 0.0f ? 1 : -1, nf)) jumpTo(tp, static_cast<float>(nf), false);
+                    s_lsTimer = s_lsHeld ? 0.16f : 0.38f;
+                    s_lsHeld = true;
+                }
+            } else {
+                s_lsTimer = 0.0f;
+                s_lsHeld = false;
+            }
+            if (std::fabs(pad.ly) > 0.25f) {
+                const float cur = std::max(10.0f, g_viewEnd - g_viewStart);
+                const float ns = std::clamp(cur * std::pow(0.25f, pad.ly * pdt * 1.5f), 10.0f, static_cast<float>(SQ::kMaxFrame));
+                const float pivot = std::clamp(curFrame, g_viewStart, g_viewEnd);
+                g_viewStart = pivot - (pivot - g_viewStart) * (ns / cur);
+                g_viewEnd = g_viewStart + ns;
+            }
+            if (tp.frame != frameBefore) revealFrame(tp.frame);   // the pad moved the playhead: keep it on screen
+        } else if (!pad.connected) {
+            s_triUsed = false;
+        }
+    }
+    if (hoverPanel && !typing && !g_pop.open && !g_picker.open && !dragLive) {
+        if (keyUse(VK_SPACE)) { if (tp.playing) tp.playing = false; else startPlayback(q, tp, 1); }
+        const bool alt = UC::kb::alt();
+        const int nSelKeys = alt ? countSelected(q) : 0;
+        if (alt && nSelKeys > 0) {
+            // Alt+Left / Right: nudge the selected keys one frame (Shift: 10). Alt+Up / Down: nudge their value.
+            const int nd = keyRep(VK_LEFT) ? -1 : (keyRep(VK_RIGHT) ? 1 : 0);
+            if (nd != 0) { SQ::undoCheckpoint("Nudge keys"); commitKeyMove(q, nd * (shift ? 10 : 1)); }
+            const int vd = keyRep(VK_UP) ? 1 : (keyRep(VK_DOWN) ? -1 : 0);
+            if (vd != 0) {
+                SQ::undoCheckpoint("Nudge key values");
+                captureSelectedValues(q, 0);
+                applyValueDelta([&](const SQ::Track& tt, int c) { return static_cast<float>(vd) * valueStep(tt.type, c) * (shift ? 10.0f : 1.0f); });
+                g_cvOrig.clear();
+            }
+        } else {
+            if (keyRep(VK_LEFT))  jumpTo(tp, static_cast<float>(curF - (shift ? 10 : 1)), false);
+            if (keyRep(VK_RIGHT)) jumpTo(tp, static_cast<float>(curF + (shift ? 10 : 1)), false);
+        }
+        if (ctrl && keyUse('A')) {   // select all keys (curve view: the visible curves of the shown track)
+            int n = 0;
+            for (auto& t : q.tracks) {
+                if (g_curveView && t.id != tp.selTrackId) continue;
+                for (int c = 0; c < SQ::channelCount(t.type); ++c) {
+                    if (g_curveView && c < 8 && (g_curveHide & (1u << c))) continue;
+                    for (auto& k : t.ch[c].keys) { k.selected = true; ++n; }
+                }
+                if (!g_curveView) {
+                    for (auto& e : t.events) { e.selected = true; ++n; }
+                    for (auto& s2 : t.sections) { s2.selected = true; ++n; }
+                }
+            }
+            char b[48]; std::snprintf(b, sizeof(b), "Selected %d item(s)", n); toast = b;
+        }
+        if (keyUse(VK_HOME))  jumpTo(tp, static_cast<float>(q.startFrame), true);
+        if (keyUse(VK_END))   jumpTo(tp, static_cast<float>(q.endFrame), false);
+        const bool kK = keyUse('K');
+        const bool kEnter = keyUse(VK_RETURN);
         if (kK || kEnter) {
             if (SQ::Track* t = SQ::findTrack(tp.selTrackId)) keyTrackNow(q, tp, *t, curF);
             else toast = "Select a track first (click its name)";
         }
-        if (keyEdge(VK_DELETE)) {
+        if (keyUse(VK_DELETE)) {
             const int nSel = countSelected(q);
             if (nSel > 0) {
                 const int n = deleteSelected(q);
@@ -2093,18 +2966,19 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
                 toast = "Nothing selected - click a key (Shift+click for more), then Delete";
             }
         }
-        if (keyEdge('F')) fitView(q);
-        if (keyEdge('L')) tp.loop = !tp.loop;
-        if (keyEdge(VK_OEM_4)) { SQ::undoCheckpoint("Playback range"); q.startFrame = std::clamp(curF, 0, q.endFrame - 1); SQ::markDirty(); }          // [
-        if (keyEdge(VK_OEM_6)) { SQ::undoCheckpoint("Playback range"); q.endFrame = std::clamp(curF, q.startFrame + 1, SQ::kMaxFrame); SQ::markDirty(); } // ]
-        if (keyEdge('M') && (int)q.marks.size() < SQ::kMaxMarks) { SQ::undoCheckpoint("Add mark"); q.marks.push_back(curF); SQ::markDirty(); }
-        // Undo / redo: Z / Shift+Z (Ctrl+Z belongs to the Scene Studio's own undo)
-        if (keyEdge('Z') && !ctrl) doUndo(shift);
+        if (keyUse('F')) fitView(q);
+        if (keyUse('L')) tp.loop = !tp.loop;
+        if (keyUse(VK_OEM_4)) { SQ::undoCheckpoint("Playback range"); q.startFrame = std::clamp(curF, 0, q.endFrame - 1); SQ::markDirty(); }          // [
+        if (keyUse(VK_OEM_6)) { SQ::undoCheckpoint("Playback range"); q.endFrame = std::clamp(curF, q.startFrame + 1, SQ::kMaxFrame); SQ::markDirty(); } // ]
+        if (keyUse('M') && (int)q.marks.size() < SQ::kMaxMarks) { SQ::undoCheckpoint("Add mark"); q.marks.push_back(curF); SQ::markDirty(); }
+        // Undo / redo while the mouse is over the Sequencer (the keys are consumed: the Studio's undo stays out of it)
+        if (keyUse('Z')) doUndo(shift);                 // Z / Ctrl+Z undo, Shift+Z / Ctrl+Shift+Z redo
+        if (ctrl && keyUse('Y')) doUndo(true);          // Ctrl+Y redo
         // previous / next key: , and .
-        if (keyEdge(VK_OEM_COMMA)) { int nf; if (neighbourKey(q, 0, curFrame, -1, nf)) jumpTo(tp, static_cast<float>(nf), false); }
-        if (keyEdge(VK_OEM_PERIOD)) { int nf; if (neighbourKey(q, 0, curFrame, 1, nf)) jumpTo(tp, static_cast<float>(nf), false); }
+        if (keyUse(VK_OEM_COMMA)) { int nf; if (neighbourKey(q, 0, curFrame, -1, nf)) jumpTo(tp, static_cast<float>(nf), false); }
+        if (keyUse(VK_OEM_PERIOD)) { int nf; if (neighbourKey(q, 0, curFrame, 1, nf)) jumpTo(tp, static_cast<float>(nf), false); }
         // copy / paste keys
-        const bool kC = keyEdge('C'), kV = keyEdge('V');
+        const bool kC = keyUse('C'), kV = keyUse('V');
         if (ctrl && kC) {
             const int n = copySelected(q);
             char b[64];
@@ -2113,13 +2987,13 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             toast = b;
         }
         if (ctrl && kV) pasteAt(q, curF, toast);
-        if (keyEdge(VK_ESCAPE)) clearSelection(q);
-    } else {
-        // keep edge state fresh so a key held while hovering in does not fire
-        static const int kWatched[] = { VK_SPACE, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, 'K', VK_RETURN, VK_DELETE, 'F', 'L', VK_OEM_4, VK_OEM_6, 'M',
-                                        'Z', 'C', 'V', VK_OEM_COMMA, VK_OEM_PERIOD, VK_ESCAPE };
-        for (int vk : kWatched) {
-            g_prevKeys[vk & 0xFF] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        if (UC::kb::pressed(VK_ESCAPE)) {
+            // Esc: clear the key selection first; with nothing selected, revert unkeyed hand moves
+            bool anyUnkeyed = false;
+            int n = 0;
+            if (const SQ::ItemRef* refs = SQ::itemRefs(n)) for (int i = 0; i < n && !anyUnkeyed; ++i) anyUnkeyed = refs[i].unkeyed;
+            if (countSelected(q) > 0) { keyUse(VK_ESCAPE); clearSelection(q); }
+            else if (anyUnkeyed) { keyUse(VK_ESCAPE); SQ::Cmd c; c.type = SQ::CmdType::DropUnkeyed; c.uid = 0; SQ::pushCmd(c); }
         }
     }
 
@@ -2128,18 +3002,19 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
     // ========================================================================
     if (g_picker.open) {
         const float px = g_picker.x, py = g_picker.y;
-        d->fillRect(d->user, px + 2.0f, py + 3.0f, pkW, pkH, rgba(0, 0, 0, 0.5f), 4.0f * sc);
-        d->fillRect(d->user, px, py, pkW, pkH, kRaised, 4.0f * sc);
-        d->strokeRect(d->user, px, py, pkW, pkH, kBorder, 1.0f, 4.0f * sc);
+        UC::addBlocker(px, py, pkW + 2.0f, pkH + 3.0f);
+        od->fillRect(od->user, px + 2.0f, py + 3.0f, pkW, pkH, rgba(0, 0, 0, 0.5f), 4.0f * sc);
+        od->fillRect(od->user, px, py, pkW, pkH, kRaised, 4.0f * sc);
+        od->strokeRect(od->user, px, py, pkW, pkH, kBorder, 1.0f, 4.0f * sc);
         const SQ::Track* rebindT = g_picker.rebindTrack > 0 ? SQ::findTrack(g_picker.rebindTrack) : nullptr;
         if (g_picker.rebindTrack > 0 && !rebindT) g_picker.rebindTrack = 0;
         static char s_title[96];
         if (rebindT) std::snprintf(s_title, sizeof(s_title), "Rebind '%.32s' to...", rebindT->name);
         else std::snprintf(s_title, sizeof(s_title), "Add an Outliner item to the Sequencer");
-        textFit(d, px + 8.0f * sc, py + 5.0f * sc, pkW - 30.0f * sc, 9.4f * sc, kText, s_title);
+        textFit(od, px + 8.0f * sc, py + 5.0f * sc, pkW - 30.0f * sc, 9.4f * sc, kText, s_title);
         // close [x]
         const bool xHov = pickerHover && hitRect(mx, my, px + pkW - 20.0f * sc, py + 3.0f * sc, 16.0f * sc, 14.0f * sc);
-        textCenter(d, px + pkW - 12.0f * sc, py + 4.0f * sc, 9.4f * sc, xHov ? kRed : kMuted, "x");
+        textCenter(od, px + pkW - 12.0f * sc, py + 4.0f * sc, 9.4f * sc, xHov ? kRed : kMuted, "x");
         if (xHov && pickerClick) g_picker.open = false;
         // kind filter chips + "Add Selected"
         const float fy = py + 22.0f * sc, fh = 16.0f * sc;
@@ -2150,8 +3025,8 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             const int kf = i - 1;
             const bool on = g_picker.filter == kf;
             const bool hov = pickerHover && hitRect(mx, my, fx, fy, cw, fh);
-            d->fillRect(d->user, fx, fy, cw, fh, on ? withA(kf >= 0 ? kindColor(kf) : kBlue, 0.45f) : (hov ? kRaisedHi : kInput), 3.0f * sc);
-            textCenter(d, fx + cw * 0.5f, fy + (fh - 8.2f * sc) * 0.5f, 8.2f * sc, on ? kText : kMuted, kChip[i]);
+            od->fillRect(od->user, fx, fy, cw, fh, on ? withA(kf >= 0 ? kindColor(kf) : kBlue, 0.45f) : (hov ? kRaisedHi : kInput), 3.0f * sc);
+            textCenter(od, fx + cw * 0.5f, fy + (fh - 8.2f * sc) * 0.5f, 8.2f * sc, on ? kText : kMuted, kChip[i]);
             if (hov && pickerClick) { g_picker.filter = kf; g_picker.scroll = 0.0f; }
             fx += cw + 3.0f * sc;
         }
@@ -2160,8 +3035,8 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             const float aw = px + pkW - 6.0f * sc - fx;
             if (aw > 60.0f * sc) {
                 const bool hov = pickerHover && hitRect(mx, my, fx, fy, aw, fh);
-                d->fillRect(d->user, fx, fy, aw, fh, selUid > 0 ? (hov ? withA(kGreen, 0.6f) : withA(kGreen, 0.35f)) : kInput, 3.0f * sc);
-                textCenter(d, fx + aw * 0.5f, fy + (fh - 8.2f * sc) * 0.5f, 8.2f * sc, selUid > 0 ? kText : kMuted, "+ Add Selected");
+                od->fillRect(od->user, fx, fy, aw, fh, selUid > 0 ? (hov ? withA(kGreen, 0.6f) : withA(kGreen, 0.35f)) : kInput, 3.0f * sc);
+                textCenter(od, fx + aw * 0.5f, fy + (fh - 8.2f * sc) * 0.5f, 8.2f * sc, selUid > 0 ? kText : kMuted, "+ Add Selected");
                 if (hov) tip(true, "One click: add tracks for the item selected in the Outliner (Transform for props / vehicles, Transform + Animation for NPCs and animals).");
                 if (hov && pickerClick) {
                     const SQ::ItemRef* ir = selUid > 0 ? SQ::findItemRef(selUid) : nullptr;
@@ -2182,9 +3057,9 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
         }
         // list
         const float ly = py + pkHdrH, lh = pkH - pkHdrH - 6.0f * sc;
-        d->pushClip(d->user, px + 2.0f, ly, pkW - 4.0f, lh);
+        od->pushClip(od->user, px + 2.0f, ly, pkW - 4.0f, lh);
         if (pkCount == 0) {
-            textCenter(d, px + pkW * 0.5f, ly + 10.0f * sc, 9.0f * sc, kMuted, SQ::itemsKnown() ? "The scene has no items yet - spawn some in the Scene Studio" : "Loading scene items...");
+            textCenter(od, px + pkW * 0.5f, ly + 10.0f * sc, 9.0f * sc, kMuted, SQ::itemsKnown() ? "The scene has no items yet - spawn some in the Scene Studio" : "Loading scene items...");
         }
         int shown = 0;
         for (int i = 0; i < pkCount; ++i) {
@@ -2198,11 +3073,11 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             int nTracks = 0;
             for (const auto& o : q.tracks) if (o.bindUid == ir.uid && SQ::trackNeedsItem(o.type)) ++nTracks;
             const bool isCur = rebindT && rebindT->bindUid == ir.uid;
-            if (hov) d->fillRect(d->user, px + 2.0f, iy, pkW - 4.0f, pkRowH, kBlue, 3.0f * sc);
-            else if (isSel) d->fillRect(d->user, px + 2.0f, iy, pkW - 4.0f, pkRowH, withA(kBlue, 0.25f), 3.0f * sc);
+            if (hov) od->fillRect(od->user, px + 2.0f, iy, pkW - 4.0f, pkRowH, kBlue, 3.0f * sc);
+            else if (isSel) od->fillRect(od->user, px + 2.0f, iy, pkW - 4.0f, pkRowH, withA(kBlue, 0.25f), 3.0f * sc);
             const NodColor kc = kindColor(ir.kind);
-            d->fillRect(d->user, px + 6.0f * sc, iy + 3.0f * sc, 28.0f * sc, pkRowH - 6.0f * sc, withA(kc, 0.85f), 2.0f * sc);
-            textCenter(d, px + 20.0f * sc, iy + (pkRowH - 7.8f * sc) * 0.5f, 7.8f * sc, kBlack, SQ::kindTag(ir.kind));
+            od->fillRect(od->user, px + 6.0f * sc, iy + 3.0f * sc, 28.0f * sc, pkRowH - 6.0f * sc, withA(kc, 0.85f), 2.0f * sc);
+            textCenter(od, px + 20.0f * sc, iy + (pkRowH - 7.8f * sc) * 0.5f, 7.8f * sc, kBlack, SQ::kindTag(ir.kind));
             char st[48];
             if (ir.pending) std::snprintf(st, sizeof(st), "spawning");
             else if (isCur) std::snprintf(st, sizeof(st), "current");
@@ -2210,9 +3085,9 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             else if (nTracks > 0) std::snprintf(st, sizeof(st), "%d track%s", nTracks, nTracks > 1 ? "s" : "");
             else st[0] = '\0';
             if (isSel && !st[0]) std::snprintf(st, sizeof(st), "selected");
-            const float stW = st[0] ? d->measureText(d->user, 8.2f * sc, st) + 8.0f * sc : 0.0f;
-            textFit(d, px + 40.0f * sc, iy + (pkRowH - 9.0f * sc) * 0.5f, pkW - 48.0f * sc - stW, 9.0f * sc, ir.pending ? kMuted : kText, ir.label[0] ? ir.label : "(unnamed)");
-            if (st[0]) textRight(d, px + pkW - 8.0f * sc, iy + (pkRowH - 8.2f * sc) * 0.5f, 8.2f * sc, ir.attached || ir.pending ? kYellow : kMuted, st);
+            const float stW = st[0] ? od->measureText(od->user, 8.2f * sc, st) + 8.0f * sc : 0.0f;
+            textFit(od, px + 40.0f * sc, iy + (pkRowH - 9.0f * sc) * 0.5f, pkW - 48.0f * sc - stW, 9.0f * sc, ir.pending ? kMuted : kText, ir.label[0] ? ir.label : "(unnamed)");
+            if (st[0]) textRight(od, px + pkW - 8.0f * sc, iy + (pkRowH - 8.2f * sc) * 0.5f, 8.2f * sc, ir.attached || ir.pending ? kYellow : kMuted, st);
             if (hov && pickerClick) {
                 if (ir.pending) { toast = "That item is still spawning - try again in a moment"; continue; }
                 if (rebindT) {
@@ -2244,14 +3119,14 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
                 }
             }
         }
-        d->popClip(d->user);
+        od->popClip(od->user);
         // scrollbar
         const float contH = static_cast<float>(shown) * pkRowH;
         if (contH > lh + 1.0f) {
             g_picker.scroll = std::clamp(g_picker.scroll, 0.0f, contH - lh);
             const float thH = std::max(14.0f * sc, lh * lh / contH);
             const float thY = ly + (lh - thH) * (g_picker.scroll / (contH - lh));
-            d->fillRect(d->user, px + pkW - 6.0f * sc, thY, 3.0f * sc, thH, kBorder, 1.5f * sc);
+            od->fillRect(od->user, px + pkW - 6.0f * sc, thY, 3.0f * sc, thH, kBorder, 1.5f * sc);
         } else {
             g_picker.scroll = 0.0f;
         }
@@ -2265,23 +3140,24 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
         const float ph = static_cast<float>(g_pop.items.size()) * ih + 6.0f * sc;
         g_pop.x = std::clamp(g_pop.x, 0.0f, std::max(0.0f, in->screenW - pw));
         g_pop.y = std::clamp(g_pop.y, 0.0f, std::max(0.0f, in->screenH - ph));
-        d->fillRect(d->user, g_pop.x + 2.0f, g_pop.y + 3.0f, pw, ph, rgba(0, 0, 0, 0.5f), 4.0f * sc);
-        d->fillRect(d->user, g_pop.x, g_pop.y, pw, ph, kRaised, 4.0f * sc);
-        d->strokeRect(d->user, g_pop.x, g_pop.y, pw, ph, kBorder, 1.0f, 4.0f * sc);
+        UC::addBlocker(g_pop.x, g_pop.y, pw + 2.0f, ph + 3.0f);
+        od->fillRect(od->user, g_pop.x + 2.0f, g_pop.y + 3.0f, pw, ph, rgba(0, 0, 0, 0.5f), 4.0f * sc);
+        od->fillRect(od->user, g_pop.x, g_pop.y, pw, ph, kRaised, 4.0f * sc);
+        od->strokeRect(od->user, g_pop.x, g_pop.y, pw, ph, kBorder, 1.0f, 4.0f * sc);
         int chosen = -1;
         for (int i = 0; i < (int)g_pop.items.size(); ++i) {
             const float iy = g_pop.y + 3.0f * sc + static_cast<float>(i) * ih;
             const bool heading = i < (int)g_pop.ids.size() && g_pop.ids[i] == -1;
             const bool hov = !heading && popupHover && hitRect(mx, my, g_pop.x, iy, pw, ih);
             if (heading) {
-                if (i > 0) d->drawLine(d->user, g_pop.x + 6.0f * sc, iy + 1.0f, g_pop.x + pw - 6.0f * sc, iy + 1.0f, 1.0f, kBorder);
-                textFit(d, g_pop.x + 8.0f * sc, iy + (ih - 8.6f * sc) * 0.5f, pw - 14.0f * sc, 8.6f * sc, kMuted, g_pop.items[i].c_str());
+                if (i > 0) od->drawLine(od->user, g_pop.x + 6.0f * sc, iy + 1.0f, g_pop.x + pw - 6.0f * sc, iy + 1.0f, 1.0f, kBorder);
+                textFit(od, g_pop.x + 8.0f * sc, iy + (ih - 8.6f * sc) * 0.5f, pw - 14.0f * sc, 8.6f * sc, kMuted, g_pop.items[i].c_str());
                 continue;
             }
             const bool danger = g_pop.items[i].compare(0, 6, "Delete") == 0 || g_pop.items[i].compare(0, 5, "Clear") == 0 ||
                                 g_pop.items[i].compare(0, 4, "Yes,") == 0;
-            if (hov) d->fillRect(d->user, g_pop.x + 2.0f, iy, pw - 4.0f, ih, danger ? withA(kRed, 0.75f) : kBlue, 3.0f * sc);
-            textFit(d, g_pop.x + 8.0f * sc, iy + (ih - 9.0f * sc) * 0.5f, pw - 14.0f * sc, 9.0f * sc, (danger && !hov) ? withA(kRed, 0.95f) : kText, g_pop.items[i].c_str());
+            if (hov) od->fillRect(od->user, g_pop.x + 2.0f, iy, pw - 4.0f, ih, danger ? withA(kRed, 0.75f) : kBlue, 3.0f * sc);
+            textFit(od, g_pop.x + 8.0f * sc, iy + (ih - 9.0f * sc) * 0.5f, pw - 14.0f * sc, 9.0f * sc, (danger && !hov) ? withA(kRed, 0.95f) : kText, g_pop.items[i].c_str());
             if (hov && in->mousePressed && hasPtr) chosen = i;
         }
         if (chosen >= 0) {
@@ -2293,6 +3169,14 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
             const int rangeF0 = q.startFrame, rangeF1 = q.endFrame;
             switch (p.kind) {
                 case PK_FpsMenu: rescaleFps(q, tp, id); break;
+                case PK_RateMenu: if (id > 0) tp.playRate = std::clamp(static_cast<float>(id) / 100.0f, 0.1f, 4.0f); break;
+                case PK_SelInterp: if (id >= 0 && id < SQ::kInterpCount) setInterpSelected(q, static_cast<SQ::Interp>(id)); break;
+                case PK_CurveMenu:
+                    if (id == 0) g_curveNorm = !g_curveNorm;
+                    else if (id == 1) g_curveHide = 0;
+                    else if (id == 2) fitView(q);
+                    else if (id == 3) g_curveView = false;
+                    break;
                 case PK_InterpMenu:
                     if (id < 0 || id >= SQ::kInterpCount) break;
                     tp.defaultInterp = static_cast<uint8_t>(id);
@@ -2596,24 +3480,97 @@ void render(const NodDrawApi* d, const NodInput* in, const HudSnapshot& hud,
     // Close the open undo step once nothing is being dragged (a whole drag = one step)
     if (g_drag == Drag::None) SQ::undoCommit();
 
+    // The controller has this dock: blue top edge (like the Studio's focused zones)
+    if (g_padFocus && g_padSeen) d->fillRect(d->user, x, y, w, 2.0f * sc, kBlueHi, 0.0f);
+
+    // Shortcut cheat sheet
+    g_helpRect[2] = 0.0f;
+    if (g_helpOpen) {
+        static const char* kHelp[][2] = {
+            { "PLAYBACK", nullptr },
+            { "Space", "Play / pause" },
+            { "Left / Right", "Previous / next frame (hold to repeat, Shift = 10)" },
+            { "Home / End", "Go to start / end" },
+            { ", / .", "Previous / next key" },
+            { "L", "Loop on / off" },
+            { "[ / ]", "Playback range start / end at the playhead" },
+            { "M", "Add a marker at the playhead" },
+            { "Middle-drag", "Scrub (ruler or lanes)" },
+            { "VIEW", nullptr },
+            { "Wheel", "Scroll the track list" },
+            { "Ctrl + Wheel", "Zoom time at the mouse" },
+            { "Shift + Wheel", "Pan time" },
+            { "F", "Frame everything" },
+            { "Curves", "Curve editor: click a channel name to solo it" },
+            { "KEYS", nullptr },
+            { "K / Enter", "Key the selected track at the playhead" },
+            { "Click / Shift+click", "Select a key / add to the selection" },
+            { "Drag empty lane", "Box select" },
+            { "Ctrl + A", "Select all keys" },
+            { "Alt + Left / Right", "Nudge selected keys 1 frame (Shift = 10)" },
+            { "Alt + Up / Down", "Nudge selected key values (Shift = x10)" },
+            { "Ctrl + C / Ctrl + V", "Copy keys / paste at the playhead" },
+            { "Delete", "Delete the selection" },
+            { "Z / Ctrl+Z", "Undo   (Shift+Z / Ctrl+Y: redo)" },
+            { "Esc", "Clear the selection" },
+            { "CONTROLLER", nullptr },
+            { "Touchpad / R-stick", "Cursor (Cross click, Square right-click, 2-finger swipe scroll)" },
+            { "L1 / R1", "Focus the Sequencer dock (blue edge) - then:" },
+            { "D-pad", "Left / right: frame step   Up / down: pick track" },
+            { "L2 / R2", "Shuttle backward / forward (pressure = speed)" },
+            { "Cross / Square", "Key the track at the playhead / play-pause" },
+            { "Triangle", "Select keys at the playhead (hold + D-pad = nudge)" },
+            { "Circle", "Clear the selection, else back" },
+            { "Left stick", "Left / right: prev / next key   Up / down: zoom" },
+            { "Options / Create", "Curves view / this sheet" },
+        };
+        const int n = static_cast<int>(sizeof(kHelp) / sizeof(kHelp[0]));
+        const int perCol = (n + 1) / 2;
+        const float rh = 15.0f * sc, colW = 330.0f * sc, keyW = 118.0f * sc;
+        const float pw = std::min(in->screenW - 20.0f, colW * 2.0f + 24.0f * sc);
+        const float ph = 30.0f * sc + perCol * rh + 10.0f * sc;
+        const float px = std::clamp(x + w - pw - 8.0f * sc, 4.0f, std::max(4.0f, in->screenW - pw - 4.0f));
+        const float py = std::max(4.0f, y + 30.0f * sc - (y + 30.0f * sc + ph > in->screenH ? (y + 30.0f * sc + ph - in->screenH + 4.0f) : 0.0f));
+        g_helpRect[0] = px; g_helpRect[1] = py; g_helpRect[2] = pw; g_helpRect[3] = ph;
+        UC::addBlocker(px, py, pw, ph);
+        od->fillRect(od->user, px + 2.0f, py + 3.0f, pw, ph, rgba(0, 0, 0, 0.5f), 5.0f * sc);
+        od->fillRect(od->user, px, py, pw, ph, kChrome, 5.0f * sc);
+        od->strokeRect(od->user, px, py, pw, ph, withA(kBlueHi, 0.6f), 1.0f, 5.0f * sc);
+        od->drawText(od->user, px + 10.0f * sc, py + 8.0f * sc, 10.0f * sc, kText, "Sequencer shortcuts");
+        textRight(od, px + pw - 10.0f * sc, py + 9.0f * sc, 8.4f * sc, kMuted, "Esc or click outside to close   (mouse over the Sequencer)");
+        od->pushClip(od->user, px, py, pw, ph);
+        for (int i = 0; i < n; ++i) {
+            const int col = i / perCol, row = i % perCol;
+            const float cx = px + 10.0f * sc + col * (colW + 4.0f * sc), cy = py + 28.0f * sc + row * rh;
+            if (!kHelp[i][1]) { od->drawText(od->user, cx, cy + 2.0f * sc, 8.2f * sc, kBlueHi, kHelp[i][0]); continue; }
+            textFit(od, cx, cy + 1.0f * sc, keyW - 6.0f * sc, 8.8f * sc, kOrange, kHelp[i][0]);
+            textFit(od, cx + keyW, cy + 1.0f * sc, colW - keyW - 6.0f * sc, 8.8f * sc, kText, kHelp[i][1]);
+        }
+        od->popClip(od->user);
+    }
+
     // Tooltip after a short hover (string literals / static buffers only)
     {
         const uint64_t nowMs = GetTickCount64();
         if (g_tip != g_tipShown) { g_tipShown = g_tip; g_tipSince = nowMs; }
         if (g_tip && !g_pop.open && g_drag == Drag::None && nowMs - g_tipSince > 450) {
             const float ts = 8.8f * sc, maxW = 440.0f * sc;
-            const float tw = std::min(maxW, d->measureText(d->user, ts, g_tip));
-            const bool two = d->measureText(d->user, ts, g_tip) > maxW;
+            const float tw = std::min(maxW, od->measureText(od->user, ts, g_tip));
+            const bool two = od->measureText(od->user, ts, g_tip) > maxW;
             const float bw = tw + 14.0f * sc, bh = (two ? 2.0f : 1.0f) * ts * 1.35f + 9.0f * sc;
             float bx = mx + 14.0f * sc, by = my + 18.0f * sc;
             if (bx + bw > in->screenW) bx = std::max(0.0f, in->screenW - bw - 2.0f);
             if (by + bh > in->screenH) by = std::max(0.0f, my - bh - 6.0f * sc);
-            d->fillRect(d->user, bx + 1.5f, by + 2.0f, bw, bh, rgba(0, 0, 0, 0.45f), 4.0f * sc);
-            d->fillRect(d->user, bx, by, bw, bh, kChrome, 4.0f * sc);
-            d->strokeRect(d->user, bx, by, bw, bh, kBorder, 1.0f, 4.0f * sc);
-            drawCardText(d, bx + 7.0f * sc, by + 4.5f * sc, maxW, ts, kText, g_tip, false, 0.0f);
+            od->fillRect(od->user, bx + 1.5f, by + 2.0f, bw, bh, rgba(0, 0, 0, 0.45f), 4.0f * sc);
+            od->fillRect(od->user, bx, by, bw, bh, kChrome, 4.0f * sc);
+            od->strokeRect(od->user, bx, by, bw, bh, kBorder, 1.0f, 4.0f * sc);
+            drawCardText(od, bx + 7.0f * sc, by + 4.5f * sc, maxW, ts, kText, g_tip, false, 0.0f);
         }
     }
+    // This frame is the new "last good frame" (replayed while the lock is busy)
+    g_lastFrame.swap(g_curFrame);
+    g_lastRect[0] = x; g_lastRect[1] = y; g_lastRect[2] = w; g_lastRect[3] = h;
+    g_lastFrameNo = UC::frameNo();
     toastLater(toast);   // pushed next frame before the lock is taken
 }
 

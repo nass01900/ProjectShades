@@ -85,4 +85,26 @@ bool describeMapPosition(float x, float y, char* out, size_t outSize) {
     return true;
 }
 
+bool isLandPosition(float x, float y) {
+    for (int i = 0; i < kRegionCount; ++i) {
+        const MapRegion& r = kRegions[i];
+        if (r.water || r.rank > 6) continue;   // counties and smaller; the state outline also covers sea
+        if (inside(r, x, y)) return true;
+    }
+    return false;
+}
+
+void mapBounds(float& minX, float& maxX, float& minY, float& maxY) {
+    minX = minY = 1.0e9f;
+    maxX = maxY = -1.0e9f;
+    for (int i = 0; i < kRegionCount; ++i) {
+        const MapRegion& r = kRegions[i];
+        if (r.water) continue;
+        if (r.minX < minX) minX = r.minX;
+        if (r.maxX > maxX) maxX = r.maxX;
+        if (r.minY < minY) minY = r.minY;
+        if (r.maxY > maxY) maxY = r.maxY;
+    }
+}
+
 } // namespace shades::data

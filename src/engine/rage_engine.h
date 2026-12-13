@@ -12,6 +12,7 @@
 #include "scripthook_vi.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace shades::engine::rage {
 
@@ -172,6 +173,14 @@ bool setPedMetabolismScale(void* ped, float scale);
 bool setPedMetabolismFull(void* ped, float val);
 bool setPedMovementStyle(void* ped, uint32_t styleHash);
 bool resetPedMovementStyle(void* ped);
+// Locomotion motion types: the game's global list, and per-body availability (a body maps each type to an entry
+// or to "none"; set_ped_movement_style silently ignores types its body lacks).
+struct LocoMotionType { uint32_t hash = 0; uint16_t typeIdx = 0xFFFF; };
+int  listLocoMotionTypes(LocoMotionType* out, int maxOut);                     // -1 = unavailable in this build
+int  pedLocoSupport(void* ped, uint16_t typeIdx, uint16_t* objIdx = nullptr);  // 1 yes, 0 no, -1 unreadable
+// Lets the ped's body use a type it lacks by copying the donor body's entry (affects every ped with that body).
+bool borrowLocoMotionType(void* ped, void* donor, uint16_t typeIdx, uintptr_t& patchedAt, uint16_t& oldVal);
+bool restoreLocoPatch(uintptr_t patchedAt, uint16_t oldVal, uint16_t writtenVal);
 bool playAnimalVocalization(void* ped, uint32_t vocalHash, uint32_t ctxHash = hashes::kAnimalVocalCtxDefault);
 
 // ============================================================================
@@ -190,6 +199,8 @@ bool invEquipWeapon(void* ped, uint32_t weaponHash, bool forceInHand = true);
 bool invRemoveAllWeapons(void* ped);
 bool invAddItem(void* ped, uint32_t itemHash, uint32_t qty, uint32_t slotHash = 0u, uint32_t reason = hashes::kReasonAddItem);
 bool invEquipCarryBag(void* ped, uint32_t bagItemHash);
+// Generic inventory equip request (same verified request the carry bags use). Returns true if the game accepted it.
+bool invEquipItem(void* ped, uint32_t itemHash);
 int64_t invGetCurrencyBalance(void* ped, uint32_t slotHash);
 bool invAddCash(void* ped, uint32_t amount, uint32_t slotHash = hashes::kSlotCashWallet);
 
@@ -200,6 +211,9 @@ bool wepCleanWear(ShviGuid pedGuid);
 bool wepSetNeverDegrade(ShviGuid pedGuid, bool enabled);
 bool wepAddAttachment(void* ped, ShviGuid pedGuid, uint32_t compHash);
 bool wepRemoveAttachment(void* ped, ShviGuid pedGuid, uint32_t compHash);
+// Attach / detach on the weapon OBJECT (GET_CURRENT_PED_WEAPON_ENTITY_INDEX). 0 = done, 1 = no object behind the GUID,
+// 2 = object has no attachment component, 3 = faulted (caught), -1/-2 = engine layer / build check unavailable.
+int  wepObjAttachment(ShviGuid weaponObjGuid, uint32_t compHash, bool add);
 
 // ============================================================================
 // MetaPed Wardrobe, Tattoos, Outfits & Body Morphs
@@ -210,6 +224,16 @@ bool streamAndApplyMetapedItem(void* ped, uint32_t itemHash, uint32_t varHash = 
 bool removeMetapedCategory(ShviGuid pedGuid, uint32_t catHash);
 bool setPedBodyMorph(void* ped, uint32_t exprHash, float value);
 bool applyPedBodyMorphs(void* ped);
+// Reads a body morph value back from the ped's expression map; false when this body has no such morph.
+bool getPedBodyMorph(void* ped, uint32_t exprHash, float& out);
+// Lists the body morphs (0x833288FB namespace) the ped's expression map holds; -1 when it has no map.
+int  listPedBodyMorphs(void* ped, uint32_t* hashesOut, float* valsOut, int maxOut);
+// Body Shaper Engine (2026-12-12): the map key is the game's own (track << 32) | id, the layout of the
+// 12-byte MetaPedExpression {id, track, value} entries the game writes in 0x118DE10. These read every float
+// key on every track (the calls above only see track 0x833288FB) and write one exact key through the setter.
+int  listPedExpressionKeys(void* ped, uint64_t* keysOut, float* valsOut, int maxOut);
+bool getPedExpressionKey(void* ped, uint64_t key, float& out);
+bool setPedExpressionKey(void* ped, uint64_t key, float value);
 
 // ============================================================================
 // Stats, Relationship & Temperament
@@ -239,7 +263,42 @@ bool setMinimapFowEnabled(bool enabled);
 bool resetMinimapFow();
 bool setWaterHeightOffset(float offsetMeters);
 float getWaterHeightOffset();
-bool setWaterSeaState(int seaState); // -1 = default, 0..12 storm levels
+// Base address of the loaded game image (0 when the engine layer could not initialise).
+uintptr_t gameImageBase();
+bool setWaterSeaState(int seaState); // -1 = default, 0..12 the game's storm levels, 13..58 hard override (bigger wave tables + lifted caps)
+void restoreSeaStateLimits();        // puts the game's 12 cap back (shutdown)
+// Ocean wave shape, written into the wave tables the game reads every frame (works at every sea state). Index 0 = big
+// swell, 1 = medium, 2 = small waves; 1.0 = the game's own. keepSmallSharp: above 12, medium and small waves keep the
+// game's top-level length instead of stretching out with the storm.
+bool setOceanWaveShape(const float heightMul[3], const float lengthMul[3], bool keepSmallSharp);
+// More wave table values. steepness: height x sqrt(s) and length / sqrt(s) on every band (steepness = height / length).
+// speed: multiplier on shared value 3 (sent straight to the water shader every frame; not yet confirmed as speed).
+// shared: one multiplier per shared value 0..14 (1 and 2 are per band and ignored here), 1 = the game's own.
+bool setOceanWaveExtras(float steepness, float speed, const float shared[15]);
+// Wave direction. The game's per-frame atan2(wind) call is pointed at the menu. mode 0 = game wind, 1 = fixed angle,
+// 2 = wind + angle, 3 = spin from angle at spinDegPerSec. instant: skip the game's ~10 s ease towards the new angle.
+bool setOceanWaveDirection(int mode, float degrees, float spinDegPerSec, bool instant);
+void tickOceanWaves();               // every frame: instant direction
+// Turbulence = wind fetch in km (short fetch = young, chaotic chop; long = smooth, long swell). <= 0 = game's own.
+// Forces the game's fetch reader to return this value for every reader (code patch, removed with restoreOceanWaveHooks).
+bool setOceanTurbulence(float fetchKm);
+void restoreOceanWaveHooks();        // shutdown: takes the direction and fetch edits back out
+
+// Skeleton of a ped (entity vtable +0xA8). slots = stored transforms; each bone maps to a slot or to -1.
+struct PedSkeleton { uintptr_t skel = 0, block = 0, parent = 0; int bones = 0, slots = 0; };
+bool getPedSkeleton(void* ped, PedSkeleton& out);
+int  pedBoneSlot(const PedSkeleton& sk, int bone);
+// One 0x30-byte transform {rotation quat, position, scale?}. second = false: the first array, true: the second one
+// (what GET_WORLD_POSITION_OF_ENTITY_BONE reads).
+uintptr_t pedBoneEntry(const PedSkeleton& sk, int slot, bool second);
+uintptr_t gameBase();
+size_t gameSize();
+void resetOceanWaveTuning();         // every wave multiplier to 1; the game's own wave tables back while sea state <= 12
+// Hard reset of the ocean: sea state -1, the 12 cap back, direction + turbulence code back, the game's own wave tables.
+bool resetOceanToGame();
+// Every enabled vehicle mod item in the game (all vehicles), from the global table _ADD_MOD_ITEM_TO_VEHICLE uses.
+// hashes[i] is the item; records holds recBytes of its record each. Returns the count, -1 when unreadable.
+int  readAllVehicleModItems(std::vector<uint32_t>& hashes, std::vector<uint8_t>& records, size_t recBytes);
 bool setPedDensityMult(float mult);
 bool setVehDensityMult(float mult);
 bool setCamFovDeg(float fovDeg);
@@ -254,6 +313,8 @@ void     releaseScriptStreamHandle(uint32_t& ioReqHandle);
 uint32_t startScriptByHash(uint32_t scriptHash);
 bool     terminateScriptThread(uint32_t threadId);
 uint32_t getActiveMissionHash();
+// Launch diagnostics: 0 = unknown script name, 1 = known but not loaded, 2 = loaded, -1 fault, -2 wrong game build.
+int scriptProgramState(uint32_t scriptHash);
 bool     dispatchUiScriptEvent(uint32_t channelHash, uint32_t eventTypeHash, uint32_t paramHash);
 
 // ============================================================================

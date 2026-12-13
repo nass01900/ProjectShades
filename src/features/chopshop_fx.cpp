@@ -29,7 +29,7 @@ static std::unordered_map<uint64_t, std::vector<int>> g_compatIdxCache;
 
 static void scanVehicle(Vehicle veh) {
     if (!veh.valid() || !N::ENTITY::DOES_ENTITY_EXIST(veh)) {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         features::g_chopshopCompatLabels = { "(Not in a vehicle)" };
         features::g_chopshopPresetLabels = { "(Not in a vehicle)" };
         g_compatHashes.clear();
@@ -85,7 +85,7 @@ static void scanVehicle(Vehicle veh) {
     }
 
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         features::g_chopshopCompatLabels = std::move(cLabels);
         features::g_chopshopPresetLabels = std::move(pLabels);
         g_compatHashes = std::move(cHashes);

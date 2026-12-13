@@ -13,7 +13,7 @@
 
 namespace shades {
 
-inline constexpr const char* kShadesVersion = "2.5.0";
+inline constexpr const char* kShadesVersion = "2.6.0";
 
 enum class ActionId : uint32_t {
     None = 0,
@@ -477,6 +477,11 @@ enum class ActionId : uint32_t {
     SceneActorStopScanScenarios,
     SceneWaterPlace,          // Studio Water FX kit: place the picked water prop / looped water emitter
     SceneWaterReset,          // Studio Water & Waves: turn the scene sea-level / wave override off
+    SceneBuildingPlace,       // Content Drawer "Buildings": spawn the picked map building (with its parts)
+    SceneBuildingGoThere,     // Buildings: move the Studio camera / you to where the game placed the picked building
+    SceneBuildingSurveyNear,  // Buildings: sweep the streaming focus 2 km around you to find more buildings
+    SceneBuildingSurveyMap,   // Buildings: sweep the whole map (long; cancellable)
+    SceneBuildingSurveyStop,  // Buildings: stop a running survey
     // Settings & Runtime
     CloseStuckUiApps,
     ClearObjectiveBanner,
@@ -501,7 +506,169 @@ enum class ActionId : uint32_t {
     RxPinClear,
     RxPinClearAll,
     RxSirenChirp,
-    UnloadScriptHook
+    UnloadScriptHook,
+    // World AI (appended: keeps earlier action indices stable)
+    AiAnchorNearby,
+    AiReleaseAnchors,
+    AiDriversFollowMe,
+    AiDriversRamMe,
+    AiDriversBlockMe,
+    AiDriversCircleMe,
+    AiDriversFlee,
+    AiDriversToWaypoint,
+    AiDriversStop,
+    AiDriversEveryoneOut,
+    AiDriversResume,
+    AiBoatsFollowMe,
+    AiBoatsRamMe,
+    SkinSwapTarget,
+    SkinSwapUndoLast,
+    MorphAnimalize,
+    MorphBeastHead,
+    MorphCentaur,
+    MorphGlitch,
+    MorphRestore,
+    // Real water (experimental) - appended after MorphRestore to keep indices stable
+    WaterPlacePool,
+    WaterFloodHere,
+    WaterRaiseLast,
+    WaterLowerLast,
+    WaterRemoveLast,
+    WaterClearAll,
+    WaterProbe,
+    // Lua scripts (scripts\ShadesScripts\lua\*.lua) - appended after WaterProbe to keep indices stable
+    LuaScriptsRescan,
+    LuaScriptRun,
+    LuaScriptStop,
+    LuaScriptReload,
+    LuaScriptStopAll,
+    // Real Water: whole-map flood toggle - appended last to keep indices stable
+    WaterWorldFlood,
+    // Give Weapons (rebuilt weapon giving, features/give_weapons_fx) - appended last to keep indices stable
+    GiveWeaponSelected,
+    GiveWeaponCategory,
+    GiveWeaponAll,
+    GiveWeaponMaxAmmo,
+    GiveWeaponDropPickup,
+    GiveWeaponRemoveHeld,
+    GiveWeaponRemoveAll,
+    // Terrain Probe (research, read-only, features/terrain_probe_fx) - appended last to keep indices stable
+    TerrainProbe,
+    // Body Sculptor (features/wardrobe_morphs_fx) - appended last to keep indices stable
+    SculptPulsePart,
+    SculptNextUntagged,
+    SculptResetPart,
+    SculptResetAll,
+    SculptPresetLean,
+    SculptPresetBulk,
+    SculptPresetHeavy,
+    SculptSaveProfile,
+    SculptLoadProfile,
+    SculptDumpMap,
+    // Body Stats diagnostics (features/shades_features)
+    BodyStatsDiagnostics,
+    // Terrain Sculpt (features/terrain_sculpt_fx) - appended last to keep indices stable
+    TerrainSculptApply,
+    TerrainSculptUndo,
+    TerrainSculptReset,
+    TerrainSculptCheck,
+    // Body Shape rebuild test (features/wardrobe_morphs_fx)
+    BodyRebuildTest,
+    SculptAutoIdentify,
+    // Items & Consumables as real pickups (features/inventory_armory_fx) - 2026-12-11
+    ItemDropAsPickup,
+    ItemClearPickups,
+    // Unhinged Morphs v2 (features/world_ai_fx) - 2026-12-11
+    MorphWarp,
+    MorphTotem,
+    // Vehicle Customizer v2: game part lists (features/chopshop_fx) - 2026-12-12
+    CustScan,
+    CustInstallPart,
+    CustRemovePart,
+    CustRandomPart,
+    CustApplyPaint,
+    CustRandomPaint,
+    CustApplyLook,
+    CustRandomLook,
+    CustRandomBuild,
+    CustMaxPerformance,
+    CustUndoAll,
+    CustSaveBuild,
+    CustLoadBuild,
+    CustRepairWash,
+    // Body Shaper Engine (body_shaper_fx)
+    ShaperLearn,
+    ShaperResetFace,
+    ShaperResetBody,
+    ShaperResetAll,
+    ShaperRandomFace,
+    ShaperRandomBody,
+    ShaperPulseKey,
+    ShaperResetKey,
+    ShaperSaveProfile,
+    ShaperLoadProfile,
+    ShaperDumpValues,
+    CustRandomBuild2,
+    CustRandomBuild3,
+    CustPropsRoll,
+    CustPropsClear,
+    CustBodySwap,
+    GarageSave,
+    GarageSpawn,
+    GarageDelete,
+    OceanWaveShapeReset,
+    OceanWavePatternApply,
+    OceanWaveRawReset,
+    OceanResetAllWater,
+    BoneScaleReset,
+    BoneDumpSkeleton,
+    BoneFindWriter,
+    // Body Shape Pro (body_rig_fx)
+    RigSelfTest,
+    RigDumpControls,
+    RigApplyPreset,
+    RigRandomBody,
+    RigResetBody,
+    RigRandomFace,
+    RigResetFace,
+    RigResetFit,
+    RigBounceOff,
+    RigResetExtras,
+    RigPulseExtra,
+    RigResetEverything,
+    // Player+ (player_plus_fx): Heat Clear, Fight Like Your Character, Animal Controls
+    HeatClearRecords,
+    HeatClearIdentification,
+    FightCheck,
+    ForceThirdPerson,
+    AnimalAttack,
+    AnimalJump,
+    AnimalCall,
+    AnimalTakeOff,
+    // Police & Service Vehicles (police_vehicles_fx)
+    PvAddSiren,
+    PvRemoveSiren,
+    PvRemoveTrackers,
+    PvApplyVersion,
+    PvSpawnVersion,
+    PvNitrousFill,
+    // Wear Their Look / Wardrobe 2
+    WearLookNearest,
+    WearLookAimed,
+    WearLookRestore,
+    WearLookSave,
+    WearLookWear,
+    WearLookForget,
+    Wardrobe2Wear,
+    Wardrobe2Remove,
+    Wardrobe2Refresh,
+    Wardrobe2RestoreOutfit,
+    // Locations (Kerosene / gtadb data)
+    LocationTeleport,
+    HashOverrideReload,   // Developer & Diagnostics > Hash Check Override: re-read scripts\config\hash_overrides.txt
+    // Addon host (features/addon_host_fx): the action rows of hosted addons, handed out as addons add them
+    AddonAction00, AddonAction01, AddonAction02, AddonAction03, AddonAction04, AddonAction05, AddonAction06, AddonAction07,
+    AddonAction08, AddonAction09, AddonAction10, AddonAction11, AddonAction12, AddonAction13, AddonAction14, AddonAction15
 };
 
 struct EspItem {
@@ -550,6 +717,27 @@ struct SceneFxMarker {
     float col[3]{ 1.0f, 1.0f, 1.0f }; // light color
     bool  boxValid = false;           // PP zone wire box (all 8 corners on screen)
     float bx[8]{}, by[8]{};
+};
+
+// Terrain Sculpt (Landscape mode) brush + collision wireframe in normalized screen coords, plus the panel readouts
+// (features/terrain_sculpt_fx).
+struct TerrainOverlay {
+    static constexpr int kRing = 40;
+    bool  active = false;                   // Landscape mode is on
+    bool  unsupported = false;              // game build failed the code check
+    bool  brushValid = false;               // the brush is on editable ground
+    bool  painting = false;
+    bool  showMesh = true;
+    bool  ringValid = false, innerValid = false, centerValid = false;
+    float ringX[kRing]{}, ringY[kRing]{};   // outer ring (-1 = point off screen)
+    float innX[kRing]{}, innY[kRing]{};     // full-strength ring (falloff starts here)
+    float cx = 0.0f, cy = 0.0f;             // brush centre
+    std::vector<float> segs;                // x0, y0, x1, y1, height change (m) per collision edge
+    std::vector<float> dots;                // x, y, edited (0/1), height change (m) per collision point in the brush
+    int   ptsInBrush = 0, editedPts = 0, undoSteps = 0;
+    float roomUp = -1.0f, roomDown = -1.0f, brushZ = 0.0f;
+    char  label[112]{};
+    char  status[200]{};
 };
 
 struct HudSnapshot {
@@ -652,6 +840,7 @@ struct HudSnapshot {
     // Live Outliner rows & 3D FX emitter beacons
     std::vector<SceneOutlinerRow> sceneOutliner;
     std::vector<SceneFxMarker>    sceneFxMarkers;
+    TerrainOverlay                terrainOverlay;
     // Per-NPC Scanned Speech Metadata
     int   sceneSpeechValidCount = 0;   // 0 = unscanned (all bank), >0 = verified working lines for this NPC model
     char  sceneSpeechCurLabel[64]{};
@@ -668,10 +857,33 @@ struct HudSnapshot {
     int   playerVoiceValidCount = 0;
     char  playerVoiceScanStatus[64] = "Not scanned (Click Scan Voicelines)";
     char  chopshopStatus[80] = "Enter a vehicle & click Scan Parts";
+    char  custStatus[112] = "Get in a vehicle";
+    char  custSlotInfo[112] = "";
+    char  custPaintInfo[112] = "";
+    char  shaperStatus[160] = "Open Body Shaper Engine";
+    char  shaperFaceInfo[256] = "";
+    char  shaperBodyInfo[256] = "";
+    char  shaperKeyInfo[200] = "";
+    char  boneStatus[200] = "Open Bone Scaler";
+    char  rigStatus[200] = "Open Body Shape Pro";
+    char  rigPoseStatus[160] = "";
+    char  rigExtraInfo[160] = "";
+    // Player+ (player_plus_fx)
+    char  heatStatus[128] = "-";
+    char  fpStatus[96] = "Off";
+    char  animalStatus[128] = "not an animal";
+    char  fightStatus[160] = "-";
+    // Police & Service Vehicles, Wear Their Look, Wardrobe 2, Locations
+    char  pvStatus[160] = "-";
+    char  wearLookStatus[160] = "-";
+    char  wardrobe2Status[200] = "Open Wardrobe 2";
+    char  locationInfo[160] = "-";
     char  chaosEventLabel[64] = "Idle";
     char  zombieStatus[64] = "0 alive | 0 killed";
+    char  zombieRoundStatus[96] = "Off";
 
     // Shades v2.0 live telemetry readouts
+    char  gwStatus[96] = "Pick a weapon";   // Give Weapons status line
     char  v2CatalogStatus[96] = "Loading external catalog...";
     char  v2CashReadout[96]   = "Wallet: -- | Bank: -- | Pocket: --";
     char  v2StatReadout[64]   = "Select a stat";
@@ -716,6 +928,23 @@ struct HudSnapshot {
     // rage.tools extras: Map Pin beacons (kind = slot index, hp = 1 when selected) + selected-pin readout
     std::vector<EspItem>  rxPinBeacons;
     char  rxPinInfo[128] = "No pin in this slot yet";
+
+    // World AI: vehicle AI / anchors, skin swap, unhinged morphs
+    char  worldAiStatus[96] = "Idle";
+    char  waterStatus[96] = "No placed water";
+
+    // Lua scripts
+    char  luaStatus[112] = "None running";
+    char  luaLastEvent[128] = "No Lua script started yet";
+    char  phoneStatus[96] = "Off";        // World > In-Game Phone
+
+    // Developer & Diagnostics > Hash Check Override (features/hash_override_fx)
+    char  hashOvrStatus[160]   = "Off";
+    char  hashOvrActivity[96]  = "No queries seen yet";
+    char  hashOvrList[160]     = "Not loaded yet";
+
+    // Body Sculptor
+    char  sculptStatus[128] = "No body parts scanned yet";
 };
 
 struct ShadesState {
@@ -777,6 +1006,19 @@ struct ShadesState {
     int   bodyStaminaStatSave = 50;
     bool  bodyAutoLockSave = true;
     bool  bodyStatsLoadedFromIni = false;
+
+    // Body Sculptor (per-part deltas/tags live in ShadesBodyParts.ini, not here)
+    int   sculptPartIdx = 0;          // index into discovered part list
+    float sculptPartValue = 0.0f;     // delta from game default (0 = game default)
+    bool  sculptExtreme = false;      // widen part range from +/-1.5 to +/-5
+    int   sculptRegionIdx = 0;        // tag: body region of selected part
+    int   sculptKindIdx = 0;          // tag: shape kind (Muscle/Fat/Shape/...)
+    float sculptMuscleOffset = 0.0f;  // whole-body offset applied to Muscle-tagged parts
+    float sculptFatOffset = 0.0f;     // whole-body offset applied to Fat-tagged parts
+    bool  sculptLinkBodyStats = true; // Muscle/Weight sliders also drive the offsets above
+    int   sculptProfileSlot = 0;      // 0..9
+    int   bodyRefreshMode = 0;        // 0 = write morph values only, 1 = also call the engine body reset (0x27AB9E0, max 2/s)
+    bool  sculptKeepOn = true;        // re-apply sculpt every tick / after model change
 
     // Movement & Combat
     bool  superRun = false;
@@ -987,6 +1229,10 @@ struct ShadesState {
     bool  foliageClearerAura = false;
     bool  calmCity = false;
     bool  allPedsFlee = false;
+    float trafficChaosRange = 150.0f;   // Traffic Chaos reach (was a fixed 55 m)
+    float crowdControlRange = 90.0f;    // Make All NPCs Flee / Calm City reach
+    int   foliageEffectIdx = 0;         // 0 remove, 1 flatten, 2 blow apart, 3 push aside
+    float foliageRadius = 25.0f;
 
     // Chaos Subfolder 1: Gravity, Vortex & Force Fields
     bool  tornadoVortex = false;
@@ -1123,6 +1369,20 @@ struct ShadesState {
     bool  sceneStudioCam = false;
     float sceneStudioCamSpeed = 18.0f;
     bool  sceneShowReticle = true;
+    // Terrain Sculpt / Studio Landscape mode (EXPERIMENTAL, features/terrain_sculpt_fx): edits map ground collision
+    bool  terrainSculptMode = false;
+    int   terrainTool = 0;             // 0 raise, 1 lower, 2 flatten, 3 smooth
+    float terrainRadius = 60.0f;       // m (map collision has a point every ~25-50 m on open ground)
+    float terrainStrength = 3.0f;      // m per second while painting (one menu "Apply" = one second)
+    float terrainFalloff = 0.6f;       // 0 hard edge .. 1 soft from the centre
+    int   terrainAffects = 1;          // 0 ground tiles only, 1 ground (terrain + roads, no walls), 2 all map collision
+    bool  terrainKeepEdits = true;     // re-apply edits when the area streams back in
+    bool  terrainShowMesh = true;      // collision wireframe in Scene Studio
+    // Studio workspace mouse brush (written by the UI thread, read by the script thread)
+    bool  terrainMouseValid = false;   // the cursor is over the open 3D viewport
+    float terrainMouseNX = 0.5f, terrainMouseNY = 0.5f;
+    bool  terrainPaintDown = false;    // left mouse held after a press inside the viewport
+    bool  terrainPaintInvert = false;  // Shift held
     bool  sceneShowDirectorHud = true;
     bool  sceneFrozen = true;
     float sceneSlowMo = 1.0f;
@@ -1209,6 +1469,71 @@ struct ShadesState {
     int   chopshopPresetIdx = 0;
     int   chopshopPaintSwatchIdx = 1;   // Vice Sunset Pink
     int   chopshopExtraSlot = 1;
+    // Vehicle Customizer v2 (menu indices into the live part lists of the current vehicle)
+    int   custGroupIdx = 0;
+    int   custSlotIdx = 0;
+    int   custPartIdx = 0;
+    int   custPaintSlotIdx = 0;
+    int   custPaintIdx = 0;
+    int   custLookIdx = 0;
+    int   custBuildSlot = 1;
+    int   custPropCount = 8;
+    int   custBodyIdx = 0;
+    int   garageSlotIdx = 0;
+    bool  custLivePreview = true;
+    // Body Shaper Engine: 20 region sliders (0..7 face, 8..19 body, -100..+100), Fine Tune, options
+    float shaperRegion[20] = {};
+    float shaperStrength = 1.0f;
+    float shaperSize = 1.0f;
+    int   shaperKeyIdx = 0;
+    float shaperKeyValue = 0.0f;
+    int   shaperKeyRegion = 0;
+    int   shaperProfileSlot = 1;
+    bool  shaperKeepOn = true;
+    bool  shaperShowAll = false;
+    // Body Shape Pro (body_rig_fx): percent on top of the character's own body; kept per character in ShadesBodyRig.ini
+    bool  rigOverdrive = true;       // sliders past 100% (up to 600%) really go past the game's own range
+    float rigFat = 0.0f;             // Body Fat master (-100..600): every fat control at once
+    float rigMuscle = 0.0f;          // Body Muscle master (-100..600)
+    float rigBody[36] = {};          // the 36 named body controls (-100..600)
+    float rigSize = 100.0f;          // whole body size, percent (50..600)
+    float rigFace[30] = {};          // face sliders (-100..300)
+    float rigFit[8] = {};            // clothes fit, centimetres
+    float rigBounce[4] = { 0.0f, 0.0f, 50.0f, 50.0f };   // breast, butt, softness, settling (percent)
+    int   rigPresetIdx = 0;
+    int   rigExtraIdx = 0;
+    float rigExtraValue = 0.0f;      // Extra Controls: amount for the selected unnamed control (-100..600)
+    // Player+ (player_plus_fx)
+    bool  heatFaceIcon = true;       // police description: appearance icon (hair, face, hat, glasses)
+    bool  heatOutfitIcon = true;     // clothing icon (shirt, trousers)
+    bool  heatCarIcon = true;        // vehicle icon
+    bool  fpGameView = false;        // the game's own first-person view (camera component request)
+    bool  fpInVehicles = false;
+    bool  fightAsCharacter = true;   // Character Swap: carry your fighting over to the ped you become
+    bool  fightCopyFlags = false;    // ... and every config flag / combat attribute that differs (EXP)
+    bool  animalControls = true;     // as an animal: R attack, Space jump / fly, E call
+    // Police & Service Vehicles (police_vehicles_fx)
+    int   pvVersionIdx = 0;          // service version of the current car (police, sheriff, taxi...)
+    bool  pvNitrous = false;         // Unlimited Nitrous: the shop's nitrous part, kept full
+    bool  pvTrackerFreeSpawns = true; // Police & Service spawns: take the tracker off
+    // Wear Their Look / Wardrobe 2
+    bool  wearLookKeep = true;       // keep the look on (put back twice a second if the game changes it)
+    int   wardrobe2Cat = 0;
+    int   wardrobe2Item = 0;
+    int   wardrobe2Method = 0;       // 0 Rebuild Look (Kerosene's default), 1 Put On Piece
+    bool  wardrobe2AllBodies = false; // list men's and women's pieces
+    int   wearLookCat = 0;
+    int   wearLookModel = 0;
+    int   wearLookIndex = 0;
+    // Locations
+    int   locationCat = 0;
+    int   locationIdx = 0;
+    // Bone Scaler (bone_scaler_fx): per part, 1 = normal
+    bool  boneScaleOn = true;
+    int   boneScaleMethod = 0;       // 0 natural (size carries to attached bones), 1 push out, 2 this bone only
+    float boneSize[15]   = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    float boneLength[15] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    float boneThick[15]  = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
     float vehRainbowSpeed = 1.2f;
     int   charSwapLiveNpcIdx = 0;
     int   charSwapLiveAnimalIdx = 0;
@@ -1221,14 +1546,31 @@ struct ShadesState {
     int   zombieWaveSize = 8;
     float zombieSpeedMult = 1.15f;
     int   zombieHealth = 200;
+    bool  zombieRounds = false;          // Zombie Rounds mode (50 rounds, miniboss every 6)
+    int   zombieRoundDifficulty = 1;     // 0 Easy, 1 Normal, 2 Hard, 3 Nightmare
     bool  chaosModeEnabled = false;
     float chaosIntervalSec = 12.0f;
     bool  blackHoleGun = false;
     bool  shootVehiclesGun = false;
 
+    // ---- Give Weapons (features/give_weapons_fx) ----
+    int   gwCategoryIdx = 0;           // 0 = all, 1.. = data::kGiveWeaponCategoryNames
+    int   gwWeaponIdx = 0;
+    int   gwAmmo = 240;                // ammo given with each gun
+    bool  gwEquipOnGive = true;
+    bool  gwIgnoreCarryLimit = false;  // the game's own "force" give mode (skips the carry-capacity check)
+
     // ---- Shades v2.0: Inventory Armory, Consumables, Currency, Stats & Relationship ----
-    int   v2WepCatalogIdx = 0;
+    int   v2WepCatalogIdx = 0;         // unused since Give Weapons replaced the old catalog give
     int   v2WepCompIdx = 0;
+    // Combat Modes (Weapons > Combat Modes, 2026-12-11): react to hits you land (meta_tuning_fx hit tracker)
+    bool  cbFireRounds = false;
+    bool  cbStunRounds = false;
+    bool  cbVampireRounds = false;
+    bool  cbDisintegrateKill = false;
+    bool  cbCashPerKill = false;
+    int   cbCashPerKillAmount = 100;
+    bool  v2WepCompAnyGun = false;   // list every attachment in the game, not only the ones made for the held gun
     bool  v2WeaponNeverDegrade = false;
     int   v2InvCatIdx = 0;
     int   v2InvItemIdx = 0;
@@ -1271,7 +1613,21 @@ struct ShadesState {
     int   wsCatIdx = 0;          // Encounters & Side Content: category
     int   wsIdx = 0;             // Encounters & Side Content: entry in that category
     float v2WaterOffset = 0.0f;    // -100..+120 m
-    int   v2SeaState = -1;         // -1=default, 0..12
+    int   v2SeaState = -1;         // -1=default, 0..12 game, 13..58 hard override
+    // Ocean wave shape (rage::setOceanWaveShape): 0 big swell, 1 medium, 2 small; 1.0 = the game's own
+    float oceanWaveHeight[3] = { 1.0f, 1.0f, 1.0f };
+    float oceanWaveLength[3] = { 1.0f, 1.0f, 1.0f };
+    bool  oceanKeepSmallSharp = true;
+    // Wave motion (rage::setOceanWaveExtras / setOceanWaveDirection / setOceanTurbulence)
+    float oceanWaveSteep = 1.0f;       // height / length ratio
+    float oceanWaveSpeed = 1.0f;       // shared value 3 (speed test)
+    int   oceanTurbulence = -1;        // -1 game, 0 smooth long swell .. 100 chaotic chop (wind fetch 1000 km .. 1 km)
+    int   oceanDirMode = 0;            // 0 game wind, 1 fixed, 2 wind + offset, 3 spinning
+    int   oceanDirDeg = 0;
+    float oceanDirSpin = 20.0f;        // deg/s
+    bool  oceanDirInstant = true;
+    float oceanWaveRaw[15] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    int   oceanPattern = 0;
     bool  v2GhostTown = false;
     float v2CamFovDeg = 0.0f;      // 0=Game Default, 25..115 deg
     float v2LodScale = 1.0f;       // 0.5..4.0x
@@ -1304,6 +1660,14 @@ struct ShadesState {
     float metaVehDownforce     = 0.0f;    // Speed-scaled vertical downforce (0..30)
     float metaVehDriftSlip     = 0.0f;    // Rear yaw slip assist (0..3.0)
     int   metaVehPresetSlot    = 1;       // 1..10 JSON slots
+    // Handling Studio v2 (2026-12-11): values in the game's own units
+    float metaVehTopSpeedPct   = 0.0f;    // MODIFY_VEHICLE_TOP_SPEED percent (-50..+100)
+    float metaVehSteerBoost    = 0.0f;    // extra turn rate from steering input (0..3)
+    float metaVehStability     = 0.0f;    // anti-roll / anti-spin damping (0..1)
+    bool  metaVehAirControl    = false;   // steer + pitch the car in the air
+    bool  metaVehLaunchControl = false;   // hold brake + gas, release brake to launch
+    bool  metaVehDriftTyres    = false;   // SET_VEHICLE_REDUCE_GRIP
+    bool  metaVehNoSpeedCap    = false;   // lift the entity max speed cap
 
     bool  metaWepLiveEnabled   = false;
     float metaWepDamageMult    = 1.0f;    // 0.1..20.0x
@@ -1405,6 +1769,11 @@ struct ShadesState {
     bool  sceneWaterOn           = false; // scene Water & Waves override active (reset on workspace close / Clear Scene)
     float sceneWaterLevel        = 0.0f;  // sea level offset added on top of the World setting, -20..+30 m
     float sceneWaveLevel         = -1.0f; // ocean wave strength: -1 = game default, 0..12 (Beaufort scale)
+    // Content Drawer "Buildings" folder (catalog read from the game's Building pool, see building_catalog_fx.h)
+    int   sceneBuildingIdx       = 0;     // picked tile
+    int   sceneBuildingCatIdx    = 0;     // category dropdown
+    bool  sceneBuildingWithParts = true;  // spawn the pieces that stand on the same spot (details, glass) attached
+    float sceneBuildingYaw       = 0.0f;  // extra heading for the next placement, degrees
 
     // ---- Settings ----
     bool  lockControlsOpen = true;
@@ -1443,9 +1812,56 @@ struct ShadesState {
     bool  rxDistantSirens = false;
     bool  rxSnowCover = false;
     float rxSnowAmount = 0.6f;
+    int   rxSnowSourceIdx = 0;   // 0 Hail weather (the game's full-map snow), 1 script override only
     bool  rxPinBeacons = true;
     int   rxPinIdx = 0;
     std::array<SavedPos, 8> rxMapPins{};
+
+    // World AI (session only, not saved): vehicle AI & anchors
+    bool  aiAnchorMyVeh = false;
+    int   aiPartyIdx = 0;          // Traffic Party mode (0 off)
+    bool  vehDoorChaos = false;     // nearby cars flap their doors
+    bool  vehLightShow = false;     // nearby cars flash lights in a wave
+    bool  vehMyDoorChaos = false;   // your own car's doors dance
+    float aiTrafficRadius = 100.0f;
+    bool  aiDriverOverride = false;
+    int   aiDriveStyleIdx = 0;
+    float aiDriverAggro = 0.5f;
+    float aiDriverAbility = 1.0f;
+    float aiDriverRacing = 0.0f;
+    float aiDriverCruise = 0.0f;      // 0 = leave speed alone
+    // Skin swap (any character)
+    int   skinSrcKind = 0;            // 0 story, 1 NPC, 2 animal, 3 random human, 4 random animal
+    int   skinStoryIdx = 0;
+    int   skinNpcIdx = 0;
+    int   skinAnimalIdx = 0;
+    int   skinTargetIdx = 0;          // 0 aimed or nearest, 1 everyone nearby, 2 myself
+    int   skinMethodIdx = 0;          // 0 auto, 1 copy look onto the same character, 2 replace with a new body
+    // Unhinged morphs
+    bool  morphAnimalPlague = false;
+    float morphIntensity = 1.0f;
+    int   morphWarpIdx = 0;           // Body Warp shape: Giant, Tiny, Stretched, Squashed, Pancake, Random
+    bool  morphGlitchPlague = false;  // every few seconds the closest person glitches
+    // Real water (experimental, session only)
+    float waterPoolSize = 40.0f;      // metres, square
+    float waterPoolDepth = 3.0f;      // surface height above your feet
+    bool  waterPoolAhead = true;      // place in front of you instead of on top of you
+    bool  waterRising = false;        // the last pool keeps rising
+    float waterRiseSpeed = 0.5f;      // metres per second
+    float waterPoolLength = 40.0f;    // metres north-south (Water Size is east-west)
+    bool  waterPoolRound = false;     // round / oval instead of a rectangle
+    int   waterLookIdx = 0;           // 0 copy the closest water, 1 copy the ocean
+    float waterRiseMax = 40.0f;       // Rising Flood stops this far above where the water started
+    bool  waterSwell = false;         // placed water slowly rises and falls
+    float waterSwellHeight = 0.4f;    // metres up and down
+    float waterSwellPeriod = 6.0f;    // seconds for one swell
+    float waterFloodRadius = 1200.0f; // World Flood reach around you, metres
+    bool  waterWaveMesh = true;       // cover placed water with the game's animated Vice Beach water model
+    float waterWaveMeshZ = 0.0f;      // Wave Surface height relative to the swim surface, metres
+    // Lua scripts
+    int   luaScriptIdx = 0;           // selected file in scripts\ShadesScripts\lua
+    bool  phoneLandscape = false;     // World > In-Game Phone: turn the phone in the hand sideways (features/phone_fx)
+    bool  hashCheckOverride = false;  // Developer & Diagnostics: debug hook, listed hashes make one BOOL NATIVE(Hash) return TRUE
 };
 
 struct ToastEntry {
@@ -1461,7 +1877,7 @@ struct KeybindEntry {
 };
 
 // Shared globals protected by g_mutex
-extern std::mutex                g_mutex;
+extern std::recursive_mutex      g_mutex;   // recursive: the UI frame holds it, and nested locks (toasts, label syncs) must not throw
 extern ShadesState               g_state;
 extern HudSnapshot               g_hud;
 extern std::vector<ActionId>     g_pendingActions;
@@ -1472,7 +1888,7 @@ extern std::atomic<bool>         g_menuOpen;
 extern const NodHostBridge*      g_bridge;
 
 inline void pushAction(ActionId id) {
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     g_pendingActions.push_back(id);
 }
 
@@ -1481,7 +1897,7 @@ namespace engine::scene_log { void event(const char* tag, const char* fmt, ...);
 
 inline void pushToast(const std::string& msg) {
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_toasts.insert(g_toasts.begin(), ToastEntry{ msg, 2.6f, 2.6f, 28.0f });
         if (g_toasts.size() > 3) g_toasts.pop_back();
     }

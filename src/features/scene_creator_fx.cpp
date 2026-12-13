@@ -1,5 +1,7 @@
 #include "features/scene_creator_fx.h"
 #include "features/scene_water.h"
+#include "features/building_catalog_fx.h"
+#include "features/terrain_sculpt_fx.h"
 #include "engine/feature_guard.h"
 #include "features/shades_features.h"
 #include "features/spawner_fx.h"
@@ -24,6 +26,7 @@
 #include "data/gta6_tables.h"
 #include "data/leonida_extracted.h"
 #include "data/nod_presets_extra.h"
+#include "data/scenario_rules.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -35,6 +38,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -58,6 +62,9 @@ std::vector<std::string> g_diskSceneLabels     = { "Slot 1 (scene_1.scene)", "Sl
                                                    "Slot 4 (scene_4.scene)", "Slot 5 (scene_5.scene)", "Slot 6 (scene_6.scene)" };
 std::vector<std::string> g_actorSpeechLabels   = { "Curse (High)" };
 std::vector<std::string> g_actorScenarioLabels = { "Loading scenarios..." };
+// Scenario category picker (Actor Director): the UI writes g_actorScenCat, labels are guarded by g_mutex.
+int                      g_actorScenCat = 0;
+std::vector<std::string> g_actorScenCatLabels = { "All" };
 std::vector<std::string> g_sceneVehPartLabels  = { "(Click Scan Asset)" };
 std::vector<std::string> g_sceneVehLookLabels  = { "(Click Scan Asset)" };
 
@@ -363,6 +370,8 @@ struct SceneItem {
     Vec3        anchorPos{};   // Base anchor for precision X/Y/Z offset sliders
     Vec3        stagedPos{};
     Vec3        stagedRot{};   // pitch, roll, yaw (deg)
+    uint32_t    userEdits = 0; // bumped by every hand edit (gizmo, Details, snap, zero, undo) - the Sequencer tells
+                               // a user move from physics drift / its own placement by this
     bool        frozen = true;
     bool        invincible = false;
     int         settleTicks = 0;       // wait 4 ticks for ground-snap & CPedIntelligence init before freezing/AI setup!
@@ -434,6 +443,9 @@ struct SceneItem {
     // True for world entities adopted from under the crosshair. The game (or a story script) owns these:
     // we must NEVER delete them — on delete/clear/unload they are released back to the world instead.
     bool        adopted = false;
+    // Map building from the Content Drawer "Buildings" folder (or one of its parts): spawned from its exact
+    // 64-bit model key, always frozen, drawn out to lodDist.
+    bool        isBuilding = false;
 };
 
 struct TransformUndoEntry {
@@ -503,7 +515,9 @@ static float g_reticleDist = 14.0f;
 
 // Outliner sync state
 static int   g_lastSelectedUid = -1;
+static unsigned g_uiResyncSerial = 0;   // see uiResyncSerial() in the header
 static bool  g_seqResyncSel = false;   // Sequencer moved the selected item -> refresh Details sliders (throttled)
+static bool  g_resyncFromSeq = false;  // this resync comes from the Sequencer: keep stagedPos (it is the keyed pose)
 static int   g_seqResyncDiv = 0;
 static float g_lastEditOffX = 0.0f, g_lastEditOffY = 0.0f, g_lastEditOffZ = 0.0f;
 static float g_lastEditPitch = 0.0f, g_lastEditRoll = 0.0f, g_lastEditYaw = 0.0f;
@@ -554,6 +568,8 @@ struct PendingScenario {
     uint32_t  scHash     = 0;
     int       gapTicks   = 0;
     ULONGLONG notBefore  = 0;
+    bool      exiting    = false;   // waiting for the old task to end (graceful clear) before the gap starts
+    ULONGLONG exitDeadline = 0;
 };
 static PendingScenario g_pendingScen;
 constexpr int       kTaskGapTicks = 7;     // ticks between CLEAR and the next TASK_START (1 more than the firewall needs)
@@ -595,6 +611,8 @@ static uint32_t    g_lastScenListHash = 0xFFFFFFFFu;
 static size_t      g_lastScenListValidCnt = 0;
 static size_t      g_lastScenTotalCnt = 0;
 static std::string g_lastScenFilterStr;
+static int         g_lastScenCat = -1;
+static std::vector<std::string> g_actorScenCatKeys = { "" };   // scenario group per category ("" = all)
 
 struct ScenarioScanJob {
     bool             active = false;
@@ -668,6 +686,28 @@ static bool isAnimalScenarioName(const std::string& s) {
     return false;
 }
 
+static std::string scenGroupOfLabel(const std::string& label) {
+    if (label.size() > 2 && label[0] == '[') {
+        const size_t e = label.find(']');
+        if (e != std::string::npos) return label.substr(1, e - 1);
+    }
+    return {};
+}
+
+static std::string scenGroupTitle(const std::string& g) {
+    static const std::pair<const char*, const char*> kNames[] = {
+        { "stand", "Standing" }, { "sit", "Sitting (needs a seat)" }, { "lean", "Leaning (needs a wall/rail)" },
+        { "lying", "Lying down" }, { "kneel", "Kneeling" }, { "squat", "Squatting" }, { "carry", "Carrying" },
+        { "itemuse", "Using items" }, { "prop", "With props" }, { "lookat", "Looking around" }, { "cower", "Cowering" },
+        { "swim", "Swimming" }, { "lite", "Light ambient" }, { "levdes", "Story / level design" }, { "shared", "Shared" },
+        { "weapon", "Weapon" }, { "animals_bird", "Animal: birds" }, { "animals_mammal", "Animal: mammals" },
+        { "animals_reptile", "Animal: reptiles" }, { "animals_misc", "Animal: other" } };
+    for (const auto& n : kNames) if (g == n.first) return n.second;
+    std::string t = g.empty() ? std::string("Other") : g;
+    t[0] = (char)std::toupper((unsigned char)t[0]);
+    return t;
+}
+
 static void syncActorScenarioLabelsLocked(uint32_t hash32, const char* searchFilter) {
     const auto& allScens = meta_tuning::g_scenarioLabels;
     const size_t totalCnt = allScens.size();
@@ -677,39 +717,50 @@ static void syncActorScenarioLabelsLocked(uint32_t hash32, const char* searchFil
     const bool hasScanned = (it != g_actorScenCache.end() && !it->second.empty());
     const size_t validCnt = hasScanned ? it->second.size() : 0;
     const char* flt = searchFilter ? searchFilter : "";
+    const int cat = g_actorScenCat;
 
-    if (hash32 == g_lastScenListHash && validCnt == g_lastScenListValidCnt &&
+    if (hash32 == g_lastScenListHash && validCnt == g_lastScenListValidCnt && cat == g_lastScenCat &&
         totalCnt == g_lastScenTotalCnt && g_lastScenFilterStr == flt && !g_actorScenarioLabels.empty()) {
         return;
     }
+    const bool modelChanged = (hash32 != g_lastScenListHash);
     g_lastScenListHash     = hash32;
     g_lastScenListValidCnt = validCnt;
     g_lastScenTotalCnt     = totalCnt;
     g_lastScenFilterStr    = flt;
 
+    // Categories = the scenario groups this actor's allowed list contains.
+    std::vector<std::string> catKeys = { "" }, catLabels;
+    if (hasScanned) {
+        std::vector<std::pair<std::string, int>> counts;
+        for (int ri : it->second) {
+            if (ri < 0 || ri >= (int)totalCnt) continue;
+            const std::string g = scenGroupOfLabel(allScens[ri]);
+            auto c = std::find_if(counts.begin(), counts.end(), [&](const auto& p) { return p.first == g; });
+            if (c == counts.end()) counts.emplace_back(g, 1); else ++c->second;
+        }
+        std::sort(counts.begin(), counts.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        catLabels.push_back("All (" + std::to_string(validCnt) + ")");
+        for (const auto& c : counts) {
+            catKeys.push_back(c.first);
+            catLabels.push_back(scenGroupTitle(c.first) + " (" + std::to_string(c.second) + ")");
+        }
+    } else {
+        catLabels.push_back("All");
+    }
+    int useCat = (modelChanged || cat < 0 || cat >= (int)catKeys.size()) ? 0 : cat;
+    g_actorScenCat = useCat;
+    g_lastScenCat  = useCat;
+    const std::string& catKey = catKeys[(size_t)useCat];
+
     std::vector<std::string> labels;
     std::vector<int>         idxMap;
-    labels.reserve(hasScanned ? validCnt : std::min<size_t>(totalCnt, 256));
-    idxMap.reserve(hasScanned ? validCnt : std::min<size_t>(totalCnt, 256));
-
     if (hasScanned) {
         for (int ri : it->second) {
-            if (ri >= 0 && ri < static_cast<int>(totalCnt) && strContainsCI(allScens[ri], flt)) {
-                labels.emplace_back(std::string("[OK] ") + allScens[ri]);
-                idxMap.push_back(ri);
-            }
-        }
-        // If user typed a search term that isn't in the scanned subset, also show matching unscanned scenarios below!
-        if (flt[0] != '\0') {
-            for (int i = 0; i < static_cast<int>(totalCnt); ++i) {
-                if (!strContainsCI(allScens[i], flt)) continue;
-                bool dup = false;
-                for (int ri : it->second) if (ri == i) { dup = true; break; }
-                if (!dup) {
-                    labels.emplace_back(allScens[i]);
-                    idxMap.push_back(i);
-                }
-            }
+            if (ri < 0 || ri >= (int)totalCnt || !strContainsCI(allScens[ri], flt)) continue;
+            if (!catKey.empty() && scenGroupOfLabel(allScens[ri]) != catKey) continue;
+            labels.push_back(allScens[ri]);
+            idxMap.push_back(ri);
         }
     } else {
         for (int i = 0; i < static_cast<int>(totalCnt); ++i) {
@@ -725,8 +776,10 @@ static void syncActorScenarioLabelsLocked(uint32_t hash32, const char* searchFil
     }
 
     g_actorScenUiMap = std::move(idxMap);
-    std::lock_guard<std::mutex> lk(g_mutex);
+    g_actorScenCatKeys = std::move(catKeys);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     g_actorScenarioLabels = std::move(labels);
+    g_actorScenCatLabels  = std::move(catLabels);
 }
 
 static int resolveActorScenarioRealIdx(int uiIdx) {
@@ -736,7 +789,7 @@ static int resolveActorScenarioRealIdx(int uiIdx) {
 }
 
 // Builds a smart, fast, species-aware candidate list for live per-actor scenario probing!
-static void buildScenarioCandidatesForActor(const SceneItem& it, const char* searchFilter, std::vector<int>& outCands) {
+[[maybe_unused]] static void buildScenarioCandidatesForActor(const SceneItem& it, const char* searchFilter, std::vector<int>& outCands) {
     outCands.clear();
     const auto& allScens = meta_tuning::g_scenarioLabels;
     const int n = static_cast<int>(allScens.size());
@@ -871,7 +924,7 @@ static void scanSceneVehicleMods(Vehicle veh, int itemUid, int& outCompatCnt, in
 
     g_sceneVehPartHashes  = std::move(pHashes);
     g_sceneVehLookIndices = std::move(lIndices);
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     g_sceneVehPartLabels  = std::move(pLabels);
     g_sceneVehLookLabels  = std::move(lLabels);
 }
@@ -1209,7 +1262,7 @@ static void syncActorSpeechLabelsLocked(uint32_t hash32) {
         for (int i = 0; i < kSpCnt; ++i) labels.emplace_back(data::kAmbientSpeechLines[i].label);
     }
     if (labels.empty()) labels.emplace_back("Curse (High)");
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     g_actorSpeechLabels = std::move(labels);
 }
 
@@ -1283,7 +1336,7 @@ static void refreshDiskSceneList() {
         } while (FindNextFileA(hFind, &fd));
         FindClose(hFind);
     }
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     g_diskSceneLabels = std::move(found);
 }
 
@@ -1294,7 +1347,7 @@ static std::string resolveDiskSlotPath(int slotIdx) {
         std::snprintf(path, sizeof(path), "%s\\scene_%d.scene", dir.c_str(), std::clamp(slotIdx, 0, 5) + 1);
         return path;
     }
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     if (slotIdx >= 0 && slotIdx < (int)g_diskSceneLabels.size()) {
         return dir + "\\" + g_diskSceneLabels[slotIdx];
     }
@@ -1319,7 +1372,7 @@ static void rebuildOutlinerLocked() {
         labels.push_back(buf);
     }
     if (labels.empty()) labels.push_back("(Empty Scene — Place an Entity)");
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     g_outlinerLabels = std::move(labels);
 }
 
@@ -1342,6 +1395,7 @@ static void syncSelectedToUiState(ShadesState& s) {
     }
     if (sel->uid != g_lastSelectedUid) {
         g_lastSelectedUid = sel->uid;
+        ++g_uiResyncSerial;
         if (sel->parentUid > 0) {
             // Attached Blueprint child: sliders always reflect local parent/bone offset & rotation!
             s.sceneEditOffX  = std::clamp(sel->attachOff.x, -20.0f, 20.0f);
@@ -1353,7 +1407,9 @@ static void syncSelectedToUiState(ShadesState& s) {
             s.sceneEditAttachBoneIdx = std::clamp(sel->attachBoneIdx, 0, 6);
             s.sceneEditAttachCol     = sel->attachCollision;
         } else {
-            if (sel->kind != 4 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
+            // (not when the Sequencer just placed it: stagedPos is the exact keyed pose, and re-reading the entity
+            //  would make the Sequencer think the user moved it by hand)
+            if (!g_resyncFromSeq && sel->kind != 4 && sel->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(sel->ent)) {
                 sel->stagedPos = N::ENTITY::GET_ENTITY_COORDS(sel->ent, true);
             }
             // Keep anchor synced if entity drifted far from anchor (>19m)
@@ -1657,8 +1713,10 @@ static void onSceneSpawnComplete(int uid, Entity ent, bool ok, uint32_t hash32, 
     if (it->kind == 0) {
         applyEntityTransform(*it, false, true);
     } else if (it->kind == 3) {
-        N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(ent, Vec3{ it->stagedPos.x, it->stagedPos.y, it->stagedPos.z + 0.12f });
+        // Buildings sit exactly where they were placed (their parts must line up with the main model)
+        N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(ent, Vec3{ it->stagedPos.x, it->stagedPos.y, it->stagedPos.z + (it->isBuilding ? 0.0f : 0.12f) });
         applyEntityTransform(*it, false, true);
+        if (it->isBuilding) X::setEntityLodDist(ent, it->lodDist);
     } else {
         // Ped / Animal: SET_ENTITY_COORDS places FEET on groundZ cleanly!
         N::ENTITY::SET_ENTITY_COORDS(ent, Vec3{ it->stagedPos.x, it->stagedPos.y, it->stagedPos.z + 0.12f });
@@ -1719,6 +1777,15 @@ static int queueSceneItem(int kind, uint32_t hash32, const std::string& label,
         return g_items.back().uid;
     }
 
+    // Map buildings (Buildings folder, or a saved scene that has one): spawned by their exact model key
+    uint64_t bldKey = 0;
+    int bldLod = 0;
+    if (kind == 3 && !shades::sdata::findObjectByHash(hash32) && buildings::findByHash(hash32, bldKey, &bldLod)) {
+        it.isBuilding = true;
+        it.lodDist = bldLod;
+        it.frozen = true;
+    }
+
     int uid = it.uid;
     if (kind < 0 || kind > 4) {
         SL::event("QUEUE", "REJECTED '%s': invalid kind %d (corrupt scene file?)", label.c_str(), kind);
@@ -1731,7 +1798,11 @@ static int queueSceneItem(int kind, uint32_t hash32, const std::string& label,
     SL::event("QUEUE", "uid=%d %s '%s' hash=0x%08X at (%.1f, %.1f, %.1f) items=%zu",
         uid, kindTag(kind), label.c_str(), hash32, pos.x, pos.y, pos.z, g_items.size() + 1);
     g_items.push_back(std::move(it));
-    if (!spawner::enqueueSceneSpawn(kind, hash32, pos, rotDeg.z, uid, &onSceneSpawnComplete)) {
+    const bool queued = bldKey
+        ? (buildings::isModelLoaded(bldKey) &&
+           spawner::enqueueSceneObjectByKey64(bldKey, hash32, label, pos, rotDeg.z, uid, &onSceneSpawnComplete))
+        : spawner::enqueueSceneSpawn(kind, hash32, pos, rotDeg.z, uid, &onSceneSpawnComplete);
+    if (!queued) {
         // The spawner may have invoked the callback synchronously and already erased the placeholder:
         // remove by uid, never blindly pop_back() (that could delete a different item).
         for (size_t i = 0; i < g_items.size(); ++i) {
@@ -1771,6 +1842,7 @@ static Vec3 snapToGround(Vec3 pos) {
 
 // Upgraded "Lower to Ground" (works on Props, Vehicles, NPCs & Animals — supports interiors, tables, rooftops & terrain!)
 static bool lowerEntityToGround(SceneItem& sel, ShadesState& s, std::string& outMsg) {
+    ++sel.userEdits;
     if (sel.kind == 4) { outMsg = "FX Emitters don't snap to ground"; return false; }
     if (sel.spawnPending || !sel.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(sel.ent)) {
         outMsg = "Entity is still spawning or invalid";
@@ -1967,6 +2039,22 @@ static void clearEntireScene() {
     rebuildOutlinerLocked();
 }
 
+static void pushUndoSnapshot(const SceneItem& it);
+// A gizmo drag or slider scrub changes the item every tick: keep one undo step per gesture (the state before it
+// started) instead of filling the 50-step stack within a second and losing all earlier history.
+static void pushUndoForGesture(const SceneItem& it, int channel) {
+    static int s_uid[2] = { 0, 0 };
+    static std::chrono::steady_clock::time_point s_last[2]{};
+    const auto now = std::chrono::steady_clock::now();
+    const int c = (channel != 0) ? 1 : 0;
+    if (it.uid != s_uid[c] || now - s_last[c] > std::chrono::milliseconds(400)) {
+        pushUndoSnapshot(it);
+        SL::event("EDIT", "%s moved '%s' (uid=%d, undo=%zu)", c ? "gizmo" : "Details", it.label.c_str(), it.uid, g_undoStack.size());
+    }
+    s_uid[c] = it.uid;
+    s_last[c] = now;
+}
+
 static void pushUndoSnapshot(const SceneItem& it) {
     TransformUndoEntry e{ it.uid, it.stagedPos, it.stagedRot, it.anchorPos, it.attachOff, it.attachRot, it.scaleXY, it.scaleZ };
     if (!g_undoStack.empty()) {
@@ -2035,7 +2123,7 @@ static std::string jsonEscape(const std::string& s) {
 static int g_envRefreezeTicks = 0;
 static void setSceneClock(ShadesState& s, int hour, int minute, bool freeze) {
     N::CLOCK::SET_CLOCK_TIME(hour, minute, 0);
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     if (freeze && (s.freezeClock || g_state.freezeClock)) {
         g_state.freezeClock = false;      // re-armed by tick() so the new time is captured
         g_envRefreezeTicks = 3;
@@ -2194,9 +2282,9 @@ static bool loadJsonProject(const std::string& path, ShadesState& s, Ped playerP
             const float swv = extractJsonFieldF(line, "sceneWaveLevel", -1.0f);
             s.sceneWaterOn    = extractJsonFieldF(line, "sceneWaterOn", 0.0f) > 0.5f;
             s.sceneWaterLevel = std::isfinite(swl) ? std::clamp(swl, -20.0f, 30.0f) : 0.0f;
-            s.sceneWaveLevel  = std::isfinite(swv) ? std::clamp(std::round(swv), -1.0f, 12.0f) : -1.0f;
+            s.sceneWaveLevel  = std::isfinite(swv) ? std::clamp(std::round(swv), -1.0f, 58.0f) : -1.0f;
             {
-                std::lock_guard<std::mutex> lk(g_mutex);
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
                 g_state.v2WaterOffset   = s.v2WaterOffset;
                 g_state.sceneWaterOn    = s.sceneWaterOn;
                 g_state.sceneWaterLevel = s.sceneWaterLevel;
@@ -2333,6 +2421,7 @@ struct FogRun {
     Vec3  seenPos{};       // last staged transform seen (debounces restarts while the item is being dragged)
     Vec3  seenRot{};
     int   settleTicks = 0;
+    DWORD startedAt = 0;   // GetTickCount of the last start (restarts are spaced out)
 };
 
 static std::vector<FogRun> g_fog;
@@ -2347,10 +2436,13 @@ static Vec3 viewPos() {
     return c;
 }
 
+// Crash 2026-12-13 02:22 (game worker thread, EXECUTE at a freed object's vtable inside the release at GAME+0x17DC60,
+// 30 s after the last of 27 fog restarts): STOP_PARTICLE_FX_LOOPED and REMOVE_PARTICLE_FX are the same game routine
+// (0x3C22590 / 0x3C296C0: set the "remove now" byte, then take the effect off the script's resource list). Calling both
+// on one handle ran that release twice. One call only, and only while the game still knows the handle.
 static void stopFog(FogRun& r) {
     if (r.handle > 0) {
-        X::stopParticleFxLoopedEx(r.handle, false);
-        X::removeParticleFx(r.handle);
+        if (X::doesParticleFxLoopedExist(r.handle)) X::stopParticleFxLoopedEx(r.handle, false);
         SL::event("FXVOL", "fog uid=%d stopped (handle %d)", r.uid, r.handle);
     }
     r.handle = 0;
@@ -2446,7 +2538,9 @@ void tick() {
                 run->seenRot = it.stagedRot;
                 run->settleTicks = stillMoving ? 0 : std::min(run->settleTicks + 1, 1000);
                 const bool restyled = run->preset != preset || std::fabs(run->scale - scale) > 0.05f;
-                if ((moved || restyled) && run->settleTicks < 8) {
+                // A restart ends one game effect and starts another. Dragging with short pauses did that five times a
+                // second: wait until the item has been still for ~half a second, and at least 1.5 s since the last start.
+                if ((moved || restyled) && (run->settleTicks < 30 || GetTickCount() - run->startedAt < 1500)) {
                     // wait for the edit to settle
                 } else if (moved || restyled) {
                     stopFog(*run);            // restart at the new spot / look
@@ -2480,6 +2574,7 @@ void tick() {
                     run->seenPos = it.stagedPos;
                     run->seenRot = it.stagedRot;
                     run->settleTicks = 0;
+                    run->startedAt = GetTickCount();
                     X::setParticleFxLoopedFarClipDist(h, 220.0f);
                     SL::event("FXVOL", "%s uid=%d '%s' started handle=%d", isWaterFxPreset(preset) ? "water" : "fog", it.uid, fp.label, h);
                 } else {
@@ -2556,14 +2651,14 @@ static float wantLevel(const ShadesState& s) {
 }
 static int wantWave(const ShadesState& s) {
     const int w = std::isfinite(s.sceneWaveLevel) ? static_cast<int>(std::lround(s.sceneWaveLevel)) : -1;
-    return (w >= 0) ? std::min(w, 12) : std::clamp(s.v2SeaState, -1, 12);   // -1 here = keep the World setting
+    return (w >= 0) ? std::min(w, 58) : std::clamp(s.v2SeaState, -1, 58);   // -1 here = keep the World setting
 }
 
 static void restoreTo(float world, int sea) {
     if (!g_on) return;
     SL::crumb("waterfx.restore");
     world = std::isfinite(world) ? std::clamp(world, -100.0f, 120.0f) : 0.0f;
-    sea = std::clamp(sea, -1, 12);
+    sea = std::clamp(sea, -1, 58);
     E::rage::setWaterHeightOffset(world);
     E::rage::setWaterSeaState(sea);
     g_on = false;
@@ -2971,6 +3066,79 @@ static void placeFxVolume(ShadesState& s, int fxType, Vec3 targetPos, int loopPr
 }
 
 // Water FX kit: places the picked prop (like a 26k prop) or looped water emitter at the placement reticle.
+// Content Drawer "Buildings": spawns the picked map building, and the pieces that stand on its spot, attached to it.
+static void placeBuilding(ShadesState& s, Vec3 pPos) {
+    buildings::PlaceInfo bi;
+    if (!buildings::getSelected(s.sceneBuildingIdx, bi)) {
+        pushToast("Pick a building first (the list fills as buildings around you are found)");
+        return;
+    }
+    if (!buildings::isModelLoaded(bi.key64)) {
+        const float dx = bi.origPos.x - pPos.x, dy = bi.origPos.y - pPos.y;
+        const float d = std::sqrt(dx * dx + dy * dy);
+        char dist[32];
+        if (d < 1000.0f) std::snprintf(dist, sizeof(dist), "%.0f m", d);
+        else std::snprintf(dist, sizeof(dist), "%.1f km", d / 1000.0f);
+        SL::event("BUILDINGS", "place refused: %016llX '%s' not loaded here (original %s away)",
+                  static_cast<unsigned long long>(bi.key64), bi.label.c_str(), dist);
+        pushToast("'" + bi.label + "' isn't loaded here (it stands " + dist + " away). Go There, wait a moment, then place it");
+        return;
+    }
+    // Where: the reticle in the Studio camera, else in front of you, far enough out that it doesn't land on you
+    Vec3 pos = (s.sceneStudioCam && g_reticleValid) ? g_reticleWorldPos
+             : vAdd(s.sceneStudioCam ? g_studioCamPos : pPos, vMul(camForwardRad(), bi.radius + 6.0f));
+    float gz = pos.z;
+    if (N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ pos.x, pos.y, pos.z + 6.0f }, 0, &gz) != 0) {
+        // Bottom on the ground, unless the model has a short foundation under its pivot (then the pivot is street level)
+        const float h = std::max(0.5f, bi.maxZ - bi.minZ);
+        const float below = -bi.minZ;
+        pos.z = (below > 0.0f && below <= 0.25f * h) ? gz : gz + below;
+    }
+    const float heading = std::fmod(s.scenePlaceHeading + s.sceneBuildingYaw + 720.0f, 360.0f);
+    const int uid = queueSceneItem(3, bi.hash32, bi.label, pos, Vec3{ 0.0f, 0.0f, heading }, true, false);
+    if (uid <= 0) {
+        pushToast("Couldn't place '" + bi.label + "' (spawn queue full or the model unloaded; see ShadesScene.log)");
+        return;
+    }
+    int partsQueued = 0, partsSkipped = 0;
+    if (FG_SCOPE(s.sceneBuildingWithParts); s.sceneBuildingWithParts) {
+        const float hr = heading * 0.0174532925f;
+        const float c = std::cos(hr), sn = std::sin(hr);
+        for (const auto& pt : bi.parts) {
+            if (!buildings::isModelLoaded(pt.key64)) { ++partsSkipped; continue; }
+            const Vec3 ppos{ pos.x + pt.dx * c - pt.dy * sn, pos.y + pt.dx * sn + pt.dy * c, pos.z + pt.dz };
+            char plabel[96];
+            std::snprintf(plabel, sizeof(plabel), "%s part %d", bi.label.c_str(), partsQueued + 1);
+            const int puid = queueSceneItem(3, pt.hash32, plabel, ppos,
+                                            Vec3{ 0.0f, 0.0f, std::fmod(heading + pt.dHeading + 720.0f, 360.0f) }, true, false);
+            if (puid <= 0) { ++partsSkipped; continue; }
+            SceneItem* ch = findItemByUid(puid);
+            SceneItem* par = findItemByUid(uid);
+            if (ch && par) {
+                ch->parentUid = uid;
+                ch->attachBoneIdx = 0;
+                ch->attachCollision = false;
+                ch->attachOff = Vec3{ pt.dx, pt.dy, pt.dz };
+                ch->attachRot = Vec3{ 0.0f, 0.0f, pt.dHeading };
+                ch->attachPending = true;
+                par->isBlueprintRoot = true;
+            }
+            ++partsQueued;
+        }
+    }
+    for (size_t i = 0; i < g_items.size(); ++i) {
+        if (g_items[i].uid == uid) { s.sceneSelectedIdx = static_cast<int>(i); break; }
+    }
+    g_lastSelectedUid = -1;
+    rebuildOutlinerLocked();
+    SL::event("BUILDINGS", "placed %016llX '%s' at (%.1f, %.1f, %.1f) h=%.0f, %d parts (%d skipped), lod %d",
+              static_cast<unsigned long long>(bi.key64), bi.label.c_str(), pos.x, pos.y, pos.z, heading,
+              partsQueued, partsSkipped, bi.lodDist);
+    std::string msg = "Placed " + bi.label;
+    if (partsQueued > 0) msg += " (+" + std::to_string(partsQueued) + " parts)";
+    pushToast(msg);
+}
+
 static void placeWaterKit(ShadesState& s, Vec3 pPos) {
     const int n = waterKitCount();
     const int idx = std::clamp(s.sceneWaterKitIdx, 0, n - 1);
@@ -3230,6 +3398,8 @@ static void triggerSceneAction(ShadesState& s, Ped playerPed) {
 
 } // anonymous namespace
 
+unsigned uiResyncSerial() { return g_uiResyncSerial; }
+
 void initDefaults() {
     refreshDiskSceneList();
 }
@@ -3471,41 +3641,95 @@ static void tick(ShadesState& s) {
 }
 } // namespace autosave
 
-// Starts the paced scenario scan on one actor (the tick drives it). Returns false if nothing to scan.
-static bool startScenarioScan(SceneItem& actor, ShadesState& s) {
-    if ((actor.kind != 1 && actor.kind != 2) || !actor.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(actor.ent)) return false;
-    if (FG_SCOPE(s.sceneAutosave); s.sceneAutosave && !g_scenScan.active) autosave::saveNow(s, "prescan");   // scans are the riskiest jobs
-    SceneItem* sel = &actor;
-    g_scenScan.candidates.clear();
-    buildScenarioCandidatesForActor(*sel, s.sceneScenSearch, g_scenScan.candidates);
-    if (g_scenScan.candidates.empty()) {
-        pushToast("No scenarios match current search filter");
+// Scenario compatibility from the game's own scenario rules (data/scenario_rules.h): humans/animals only, player
+// only, male/female only, required models, stand-in-place or not. Instant and plays nothing on the actor.
+// It replaced test-playing up to 160 scenarios on the ped: on 2026-12-10 a test-played 'lean_railing_onleft_smoke'
+// crashed a game worker thread on a Coast Guard NPC and the game froze until its watchdog killed it.
+static const data::ScenarioRule* findScenarioRule(uint32_t hash) {
+    const data::ScenarioRule* b = data::kScenarioRules;
+    const data::ScenarioRule* e = b + data::kScenarioRuleCount;
+    const data::ScenarioRule* it = std::lower_bound(b, e, hash, [](const data::ScenarioRule& r, uint32_t h) { return r.hash < h; });
+    return (it != e && it->hash == hash) ? it : nullptr;
+}
+
+static bool scenarioAllowedFor(const data::ScenarioRule* r, const std::string& name, bool animal, bool male,
+                               uint32_t model, const std::vector<const char*>& speciesKw) {
+    if (!r) return animal ? isAnimalScenarioName(name) : !isAnimalScenarioName(name);   // not in the game data dump
+    // Model-set scenarios only have anims for one (unlisted) model set: on anyone else they do nothing.
+    if (r->flags & (data::kScenNotInPlace | data::kScenPlayerOnly | data::kScenModelSet)) return false;
+    if (r->modelCount > 0) {
+        for (int k = 0; k < r->modelCount; ++k)
+            if (data::kScenarioRuleModels[r->modelOff + k] == model) return true;
         return false;
     }
-    g_scenScan.active        = true;
-    g_scenScan.uid           = sel->uid;
-    g_scenScan.hash32        = sel->hash32;
-    g_scenScan.kind          = sel->kind;
-    g_scenScan.label         = sel->label;
-    g_scenScan.wasFrozen     = sel->frozen;
-    g_scenScan.curPos        = 0;
-    g_scenScan.waitTicks     = 0;
-    g_scenScan.gapTicks      = kTaskGapTicks;
-    g_scenScan.nextAt        = GetTickCount64() + kTaskGapMs;
-    g_scenScan.activeScHash  = 0u;
-    g_scenScan.activeRealIdx = -1;
-    g_scenScan.found.clear();
-    g_scenScan.skippedBlack = 0;
-    g_scenScan.exiting      = false;
-    g_pendingScen.active = false;
-    {
-        // Start from a clean task tree, unarmed (weapon-holding peds swap props during scenarios).
-        E::ScriptCtxGuard ctx;
-        FW::CLEAR_PED_TASKS_IMMEDIATELY(Ped(sel->ent));
-        if (sel->kind == 1) N::WEAPON::SET_CURRENT_PED_WEAPON(Ped(sel->ent), joaat("WEAPON_UNARMED"), true);
+    if (animal) {
+        if (r->flags & data::kScenHumansOnly) return false;
+        if (!(r->flags & data::kScenAnimalsOnly) && !isAnimalScenarioName(name)) return false;
+        if (speciesKw.empty()) return true;
+        for (const char* k : speciesKw) if (strContainsCI(name, k)) return true;
+        return !isAnimalScenarioName(name.substr(name.find(']') == std::string::npos ? 0 : name.find(']') + 1));
     }
-    SL::event("SCEN-SCAN", "start: %zu candidates on '%s'", g_scenScan.candidates.size(), sel->label.c_str());
-    pushToast("Scanning " + std::to_string(g_scenScan.candidates.size()) + " scenarios on " + sel->label + "...");
+    if (r->flags & data::kScenAnimalsOnly) return false;
+    if ((r->flags & data::kScenMaleOnly) && !male) return false;
+    if ((r->flags & data::kScenFemaleOnly) && male) return false;
+    return true;
+}
+
+static bool startScenarioScan(SceneItem& actor, ShadesState& s, bool quiet = false) {
+    if ((actor.kind != 1 && actor.kind != 2) || !actor.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(actor.ent)) return false;
+    const auto& allScens = meta_tuning::g_scenarioLabels;
+    const bool animal = actor.kind == 2;
+    const bool male = !animal && N::PED::IS_PED_MALE(Ped(actor.ent));
+    static constexpr const char* kSpecies[][4] = {
+        { "gator", "croc", "alligator", "reptile" }, { "dog", "hound", "shepherd", "husky" },
+        { "retriever", "rott", "poodle", "pug" },     { "cat", "cougar", "panther", "lion" },
+        { "bird", "gull", "pelican", "heron" },       { "crow", "pigeon", "flamingo", "parrot" },
+        { "duck", "chicken", "rooster", "owl" },      { "deer", "elk", "boar", "pig" },
+        { "horse", "cow", "bull", "goat" },           { "shark", "dolphin", "whale", "fish" },
+        { "rat", "raccoon", "squirrel", "rabbit" },   { "iguana", "lizard", "snake", "turtle" },
+        { "coyote", "fox", "bear", "skunk" } };
+    std::vector<const char*> speciesKw;
+    if (animal)
+        for (const auto& grp : kSpecies) {
+            bool hit = false;
+            for (const char* k : grp) if (strContainsCI(actor.label, k)) { hit = true; break; }
+            if (hit) for (const char* k : grp) speciesKw.push_back(k);
+        }
+    std::vector<int> ok;
+    int unsafe = 0, ruled = 0;
+    const auto& sdScens = shades::sdata::scenarios();
+    for (int i = 0; i < (int)allScens.size(); ++i) {
+        uint32_t h = 0u;
+        std::string nm;
+        if (!meta_tuning::getSelectedScenario(i, h, nm) || h == 0u) continue;
+        if (i < (int)sdScens.size()) {   // groups that are not ambient actor scenarios
+            const std::string& g = sdScens[i].group;
+            if (g == "levdes_collectible_cards" || g == "code" || g == "player" || g == "layout" || g == "megascenarios" ||
+                g == "vehicle" || g == "kit_ped_prop" || g.rfind("worldevents", 0) == 0) continue;
+        }
+        const data::ScenarioRule* r = findScenarioRule(h);
+        if (r) ++ruled;
+        if (!scenarioAllowedFor(r, allScens[i], animal, male, actor.hash32, speciesKw)) continue;
+        if (SL::isBlacklisted("scenario", h)) { ++unsafe; continue; }
+        ok.push_back(i);
+    }
+    g_actorScenCache[actor.hash32] = ok;
+    g_lastScenListHash = 0xFFFFFFFFu;
+    syncActorScenarioLabelsLocked(actor.hash32, s.sceneScenSearch);
+    s.sceneActorScenIdx = 0;
+    if (quiet) {
+        SL::event("SCEN-SCAN", "auto: %zu scenarios fit '%s'", ok.size(), actor.label.c_str());
+        return !ok.empty();
+    }
+    SL::event("SCEN-SCAN", "data check: %zu of %zu scenarios allowed on '%s' (%s, model 0x%08X, %d had game rules, %d blacklisted)",
+              ok.size(), allScens.size(), actor.label.c_str(), animal ? "animal" : (male ? "male" : "female"),
+              actor.hash32, ruled, unsafe);
+    if (ok.empty()) {
+        pushToast("No scenarios allowed for " + actor.label);
+        return false;
+    }
+    pushToast("Scenarios: " + std::to_string(ok.size()) + " allowed for " + actor.label + " by the game's rules" +
+              (unsafe > 0 ? " (" + std::to_string(unsafe) + " unsafe hidden)" : std::string("")));
     return true;
 }
 
@@ -3515,7 +3739,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     SL::PhaseScope tickPhase(SL::Role::Script, "scene.tick");
     logSceneStateChanges(s);
     if (g_envRefreezeTicks > 0 && --g_envRefreezeTicks == 0) {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_state.freezeClock = true;
     }
 
@@ -3525,6 +3749,13 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     // Studio Water & Waves: applies while the workspace / studio cam is in use, restores itself afterwards
     // (runs before the closed-and-empty early-out so closing the workspace always restores the ocean).
     waterfx::tick(s);
+
+    // Buildings folder: reads the game's Building pool in small slices so the list grows as you explore
+    // (also while the Studio is closed, but rarely then), runs/ends Surveys, keeps buildings_found.tsv.
+    {
+        SCENE_PHASE("scene.buildings");
+        buildings::tick(s, playerPed, s.sceneStudioCam ? g_studioCamPos : pPos, s.sceneWorkspaceOpen || s.sceneStudioCam);
+    }
 
     // Zero-overhead fast early-out when Scene Studio is completely closed and empty!
     if (g_items.empty() && !s.sceneWorkspaceOpen && !s.sceneStudioCam && !g_prevStudioCam &&
@@ -3832,6 +4063,19 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         SceneItem* t = findItemByUid(g_pendingScen.uid);
         if (!t || (t->kind != 1 && t->kind != 2) || !t->ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(t->ent)) {
             g_pendingScen.active = false;
+        } else if (g_pendingScen.exiting) {
+            Ped ped(t->ent);
+            const bool still = X::isPedUsingAnyScenario(ped, false) || X::isPedActiveInScenario(ped, false);
+            const ULONGLONG now = GetTickCount64();
+            if (!still || now >= g_pendingScen.exitDeadline) {
+                if (still) {   // exit anim too slow: hard clear as a fallback, then the normal gap
+                    E::ScriptCtxGuard ctx;
+                    FW::CLEAR_PED_TASKS_IMMEDIATELY(ped);
+                }
+                g_pendingScen.exiting   = false;
+                g_pendingScen.gapTicks  = kTaskGapTicks;
+                g_pendingScen.notBefore = now + kTaskGapMs;
+            }
         } else if (g_pendingScen.gapTicks > 0) {
             --g_pendingScen.gapTicks;
         } else if (GetTickCount64() >= g_pendingScen.notBefore) {
@@ -4047,8 +4291,10 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                 bool keyF = (GetAsyncKeyState('F') & 0x8000) != 0;
                 bool keyG = (GetAsyncKeyState('G') & 0x8000) != 0;
 
+                // Terrain Sculpt mode owns E / pad X (apply brush), Q (invert) and R (undo) while it is on
+                const bool sculptOwnsKeys = terrain_sculpt::studioKeys(s, padFly && pad.held(E::gamepad::kBtnX));
                 // Quick-Place at 3D Reticle: Controller X or Key E
-                if ((padFly && pad.pressed(E::gamepad::kBtnX)) || (keyE && !g_prevKeyE)) {
+                if (!sculptOwnsKeys && ((padFly && pad.pressed(E::gamepad::kBtnX)) || (keyE && !g_prevKeyE))) {
                     quickPlaceCurrentAsset(s, g_studioCamPos, pHeading);
                 }
                 // Toggle Freeze/Live: Controller Y or Key F
@@ -4074,7 +4320,8 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             SL::event("STUDIO-CAM", "camera position became invalid — reset to player");
             g_studioCamPos = Vec3{ pPos.x, pPos.y, pPos.z + 2.5f };
         }
-        N::STREAMING::SET_FOCUS_POS_AND_VEL(g_studioCamPos, Vec3{ 0.0f, 0.0f, 0.0f });
+        // A running Buildings survey moves the streaming focus itself (it hands it back when it ends)
+        if (!buildings::surveyOwnsFocus()) N::STREAMING::SET_FOCUS_POS_AND_VEL(g_studioCamPos, Vec3{ 0.0f, 0.0f, 0.0f });
         // Never drag a ped that is seated in a vehicle around every tick: focus alone streams the world.
         if (!N::PED::IS_PED_IN_ANY_VEHICLE(playerPed)) {
             N::ENTITY::SET_ENTITY_VISIBLE(playerPed, false);
@@ -4099,8 +4346,10 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         g_seqResyncDiv = 0;
         g_seqResyncSel = false;
         g_lastSelectedUid = -1;
+        g_resyncFromSeq = true;
     }
     syncSelectedToUiState(s);
+    g_resyncFromSeq = false;
     if (SceneItem* sel = getSelectedItem(s)) {
         bool posDirty = std::fabs(s.sceneEditOffX - g_lastEditOffX) > 0.0005f ||
                         std::fabs(s.sceneEditOffY - g_lastEditOffY) > 0.0005f ||
@@ -4132,7 +4381,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             sel->attachCollision = s.sceneEditAttachCol;
         }
         if (posDirty || rotDirty || flgDirty || scaleDirty || bpAttachDirty) {
-            if (posDirty || rotDirty || scaleDirty) pushUndoSnapshot(*sel);
+            if (posDirty || rotDirty || scaleDirty) { pushUndoForGesture(*sel, 0); ++sel->userEdits; }
             if (sel->parentUid == 0) {
                 if (posDirty) {
                     sel->stagedPos = Vec3{
@@ -4454,7 +4703,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         Vec3 spPos{}; float spYaw = 0.0f, spPitch = 0.0f;
         if (evalSeqSpline(g_seqPlayTime, segDur, spPos, spYaw, spPitch)) {
             g_studioCamPos = spPos;
-            N::STREAMING::SET_FOCUS_POS_AND_VEL(spPos, Vec3{ 0, 0, 0 });
+            if (!buildings::surveyOwnsFocus()) N::STREAMING::SET_FOCUS_POS_AND_VEL(spPos, Vec3{ 0, 0, 0 });
             N::CAMERA::REQUEST_CAM_AIM(spYaw, spPitch, 1.0f, false);
         }
     }
@@ -4464,7 +4713,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     if (SceneItem* dragSel = getSelectedItem(s)) {
         if (std::fabs(s.sceneDragDeltaX) > 0.0001f || std::fabs(s.sceneDragDeltaY) > 0.0001f ||
             std::fabs(s.sceneDragDeltaZ) > 0.0001f || std::fabs(s.sceneDragRotYaw) > 0.001f) {
-            pushUndoSnapshot(*dragSel);
+            pushUndoForGesture(*dragSel, 1);
             Vec3 delta{ s.sceneDragDeltaX, s.sceneDragDeltaY, s.sceneDragDeltaZ };
             if (FG_SCOPE(s.sceneLocalSpace); s.sceneLocalSpace) {
                 float yr = dragSel->stagedRot.z * kDeg2Rad;
@@ -4482,6 +4731,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             } else {
                 dragSel->stagedPos = vAdd(dragSel->stagedPos, delta);
                 dragSel->anchorPos = vAdd(dragSel->anchorPos, delta);
+                ++dragSel->userEdits;
                 dragSel->stagedRot.z = std::fmod(dragSel->stagedRot.z + s.sceneDragRotYaw + 360.0f, 360.0f);
                 s.sceneEditYaw = dragSel->stagedRot.z;
             }
@@ -4602,6 +4852,11 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             std::snprintf(snap.sceneAssetSummary, sizeof(snap.sceneAssetSummary), "PTFX Emitter");
         }
         if (selItem->kind == 1 || selItem->kind == 2) {
+            // Instant data check the first time a model is selected (plays nothing on the actor).
+            if (!g_actorScenCache.count(selItem->hash32) && meta_tuning::g_scenarioLabels.size() > 1 &&
+                selItem->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(selItem->ent)) {
+                if (!startScenarioScan(*selItem, s, true)) g_actorScenCache[selItem->hash32];   // remember "none"
+            }
             syncActorScenarioLabelsLocked(selItem->hash32, s.sceneScenSearch);
             auto scIt = g_actorScenCache.find(selItem->hash32);
             int vScenCnt = (scIt != g_actorScenCache.end()) ? static_cast<int>(scIt->second.size()) : 0;
@@ -4611,7 +4866,8 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                 std::snprintf(snap.sceneScenStatus, sizeof(snap.sceneScenStatus), "Scan %d/%zu (%zu OK)",
                     g_scenScan.curPos, g_scenScan.candidates.size(), g_scenScan.found.size());
             } else if (vScenCnt > 0) {
-                std::snprintf(snap.sceneScenStatus, sizeof(snap.sceneScenStatus), "%d compatible (cached)", vScenCnt);
+                std::snprintf(snap.sceneScenStatus, sizeof(snap.sceneScenStatus), "%d scenarios fit this %s", vScenCnt,
+                              selItem->kind == 2 ? "animal" : "NPC");
             } else {
                 std::snprintf(snap.sceneScenStatus, sizeof(snap.sceneScenStatus), "%zu shown (Click Scan)", g_actorScenUiMap.size());
             }
@@ -4664,6 +4920,17 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     snap.sceneSelBoxValid      = false;
     snap.sceneGizmoValid       = false;
     snap.sceneFxMarkers.clear();
+    snap.terrainOverlay.active = false;
+
+    // Landscape mode (Terrain Sculpt): mouse brush, painting and its overlay. Runs whether or not the Gizmo is shown.
+    if (showStudioOverlay && (s.sceneStudioCam || s.sceneWorkspaceOpen)) {
+        float vpT[16]{};
+        const bool vpOk = shviGetRenderViewProj(vpT);
+        terrain_sculpt::studioFrame(s, vpT, vpOk, snap);
+    } else {
+        s.terrainMouseValid = false;
+        s.terrainPaintDown = false;
+    }
 
     SCENE_PHASE("scene.12 reticle+projection");
     if (showStudioOverlay && s.sceneShowReticle) {
@@ -4705,6 +4972,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         }
 
         float vp[16]{};
+        terrain_sculpt::setBrushTarget(g_reticleValid && (s.sceneStudioCam || s.sceneWorkspaceOpen), g_reticleWorldPos);
         if (shviGetRenderViewProj(vp)) {
             // Show 3D Ground Reticle + Heading Arrow whenever Studio Workspace OR Studio FreeCam is active!
             if (g_reticleValid && (s.sceneStudioCam || s.sceneWorkspaceOpen)) {
@@ -4869,7 +5137,7 @@ static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicl
             s.sceneWaterOn = false; s.sceneWaterLevel = 0.0f; s.sceneWaveLevel = -1.0f;
             waterfx::restore(s);
             {
-                std::lock_guard<std::mutex> lk(g_mutex);
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
                 g_state.sceneWaterOn = false; g_state.sceneWaterLevel = 0.0f; g_state.sceneWaveLevel = -1.0f;
             }
             pushToast("Cleared scene (" + std::to_string(n) + " items removed)");
@@ -4880,11 +5148,57 @@ static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicl
             placeWaterKit(s, pPos);
             return true;
 
+        case ActionId::SceneBuildingPlace:
+            placeBuilding(s, pPos);
+            return true;
+
+        case ActionId::SceneBuildingGoThere: {
+            buildings::PlaceInfo bi;
+            if (!buildings::getSelected(s.sceneBuildingIdx, bi)) { pushToast("Pick a building first"); return true; }
+            const Vec3 o = bi.origPos;
+            const float h = std::max(4.0f, bi.maxZ - bi.minZ);
+            N::WORLD::REQUEST_COLLISION_AT_COORD(o);
+            if (FG_SCOPE(s.sceneStudioCam); s.sceneStudioCam) {
+                // Stand the camera back so the whole building is in view
+                g_studioCamPos = Vec3{ o.x, o.y - (bi.radius + 25.0f), o.z + std::clamp(h * 0.6f, 8.0f, 150.0f) };
+                if (!buildings::surveyOwnsFocus()) N::STREAMING::SET_FOCUS_POS_AND_VEL(g_studioCamPos, Vec3{ 0, 0, 0 });
+            } else {
+                N::ENTITY::SET_ENTITY_COORDS(playerPed, Vec3{ o.x, o.y - (bi.radius + 8.0f), o.z + 2.0f }, false, false, false, false);
+            }
+            buildings::requestScan();
+            SL::event("BUILDINGS", "go there: '%s' at (%.1f, %.1f, %.1f)", bi.label.c_str(), o.x, o.y, o.z);
+            pushToast("Went to " + bi.label + ". Wait a moment for it to load, then + Place Building");
+            return true;
+        }
+
+        case ActionId::SceneBuildingSurveyNear:
+        case ActionId::SceneBuildingSurveyMap: {
+            if (buildings::surveyActive()) { pushToast("A building survey is already running (Stop Survey ends it)"); return true; }
+            const bool cam = s.sceneStudioCam;
+            if (!cam && N::PED::IS_PED_IN_ANY_VEHICLE(playerPed)) {
+                pushToast("Survey: get out of the vehicle first, or turn on the Studio camera");
+                return true;
+            }
+            const bool whole = (act == ActionId::SceneBuildingSurveyMap);
+            if (buildings::startSurvey(whole, cam ? g_studioCamPos : pPos, !cam)) {
+                pushToast(whole ? "Surveying the whole map for buildings. Takes a while; the view may look empty meanwhile. Stop Survey ends it"
+                                : "Surveying 2 km around you for buildings (a few minutes). Stop Survey ends it");
+            } else {
+                pushToast("Survey couldn't start (building catalog not ready yet, see ShadesScene.log)");
+            }
+            return true;
+        }
+
+        case ActionId::SceneBuildingSurveyStop:
+            if (buildings::surveyActive()) buildings::stopSurvey("stopped");
+            else pushToast("No building survey is running");
+            return true;
+
         case ActionId::SceneWaterReset: {
             s.sceneWaterOn = false; s.sceneWaterLevel = 0.0f; s.sceneWaveLevel = -1.0f;
             waterfx::restore(s);
             {
-                std::lock_guard<std::mutex> lk(g_mutex);
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
                 g_state.sceneWaterOn = false; g_state.sceneWaterLevel = 0.0f; g_state.sceneWaveLevel = -1.0f;
             }
             pushToast("Scene sea level & waves reset to the World settings");
@@ -5084,6 +5398,7 @@ static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicl
             if (wasFrozen) N::ENTITY::FREEZE_ENTITY_POSITION(v, false);
             N::VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY(v);
             sel->stagedRot.x = 0.0f; sel->stagedRot.y = 0.0f;
+            ++sel->userEdits;
             s.sceneEditPitch = 0.0f; s.sceneEditRoll  = 0.0f;
             g_lastEditPitch  = 0.0f; g_lastEditRoll   = 0.0f;
             if (wasFrozen) sel->settleTicks = 3;
@@ -5148,6 +5463,7 @@ static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicl
                 sel->stagedPos = N::ENTITY::GET_ENTITY_COORDS(sel->ent, true);
             }
             sel->anchorPos = sel->stagedPos;
+            ++sel->userEdits;
             s.sceneEditOffX = s.sceneEditOffY = s.sceneEditOffZ = 0.0f;
             g_lastEditOffX = g_lastEditOffY = g_lastEditOffZ = 0.0f;
             pushToast("Re-centered XYZ anchor for " + sel->label);
@@ -5366,6 +5682,7 @@ static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicl
                 it->attachRot = e.attachRot;
                 it->scaleXY   = e.scaleXY;
                 it->scaleZ    = e.scaleZ;
+                ++it->userEdits;
                 applyEntityTransform(*it, true, true);
                 if (it->kind != 4 && it->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it->ent)) {
                     applyItemScale(*it);
@@ -5388,6 +5705,7 @@ static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicl
                 it->attachRot = e.attachRot;
                 it->scaleXY   = e.scaleXY;
                 it->scaleZ    = e.scaleZ;
+                ++it->userEdits;
                 applyEntityTransform(*it, true, true);
                 if (it->kind != 4 && it->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it->ent)) {
                     applyItemScale(*it);
@@ -5637,8 +5955,12 @@ static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicl
             }
             if (!(g_pendingScen.active && g_pendingScen.uid == sel->uid)) {
                 // Only clear once per pending request; spamming the button just retargets the scenario.
+                // Graceful clear first (an immediate clear left AI worker threads reading the freed task, 2026-12-08);
+                // the tick waits for the old task to end, then the gap, then starts the new one.
                 E::ScriptCtxGuard ctx;
-                FW::CLEAR_PED_TASKS_IMMEDIATELY(Ped(sel->ent));
+                FW::CLEAR_PED_TASKS(Ped(sel->ent), false);
+                g_pendingScen.exiting      = true;
+                g_pendingScen.exitDeadline = GetTickCount64() + 800;
                 g_pendingScen.gapTicks  = kTaskGapTicks;
                 g_pendingScen.notBefore = GetTickCount64() + kTaskGapMs;
             }
@@ -5658,19 +5980,7 @@ static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicl
                 pushToast("1,536 Scenarios pack still loading...");
                 return true;
             }
-            if (g_scenScan.active || g_voiceScan.active || g_speak.active) {
-                // One scan at a time (each one force-starts scenarios on a ped); further requests wait in a queue.
-                if (g_scenScan.active && g_scenScan.uid == sel->uid) {
-                    pushToast("Scenario scan already running (" + std::to_string(g_scenScan.curPos) + "/" +
-                              std::to_string(g_scenScan.candidates.size()) + ")");
-                } else if (std::find(g_scenScanQueue.begin(), g_scenScanQueue.end(), sel->uid) == g_scenScanQueue.end()) {
-                    g_scenScanQueue.push_back(sel->uid);
-                    pushToast("Queued scenario scan for " + sel->label + " (#" + std::to_string(g_scenScanQueue.size()) +
-                              ", starts when the current job finishes)");
-                }
-                return true;
-            }
-            startScenarioScan(*sel, s);
+            startScenarioScan(*sel, s);   // data check: instant, plays nothing on the actor
             return true;
         }
         case ActionId::SceneActorStopScanScenarios: {
@@ -6228,6 +6538,7 @@ static void fillItemInfo(const SceneItem* it, ItemInfo& out) {
     const int uid = it->uid;
     out = ItemInfo{};
     out.uid = uid;
+    out.userEdits = it->userEdits;
     out.kind = it->kind;
     out.live = (it->kind != 4 && !it->spawnPending && it->ent.valid() && N::ENTITY::DOES_ENTITY_EXIST(it->ent));
     out.attached = (it->parentUid > 0);
@@ -6333,7 +6644,7 @@ void fireEvent(int type) {
         case 1: pushAction(ActionId::SceneActionTrigger); break;
         case 2: {
             bool frozen = true;
-            { std::lock_guard<std::mutex> lk(g_mutex); frozen = g_state.sceneFrozen; }
+            { std::lock_guard<std::recursive_mutex> lk(g_mutex); frozen = g_state.sceneFrozen; }
             if (!frozen) pushAction(ActionId::SceneToggleFreeze);
             break;
         }
@@ -6343,7 +6654,7 @@ void fireEvent(int type) {
 
 void setClock(int hour, int minute) {
     N::CLOCK::SET_CLOCK_TIME(std::clamp(hour, 0, 23), std::clamp(minute, 0, 59), 0);
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     if (g_state.freezeClock || g_envRefreezeTicks > 0) {
         g_state.freezeClock = false;   // re-frozen at the new time once the sequencer stops changing it
         g_envRefreezeTicks = 4;
@@ -6384,6 +6695,7 @@ void restoreActorAnim(int uid) {
 
 void shutdown() {
     SL::event("SHUTDOWN", "scene editor shutting down (%zu items)", g_items.size());
+    buildings::shutdown();
     fxvol::stopAll();
     waterfx::restoreTo(0.0f, -1);   // unload: game defaults (no-op unless the scene water override is applied)
     spawner::clearSceneSpawnQueue();

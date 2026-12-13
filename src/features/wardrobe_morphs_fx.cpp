@@ -1,9 +1,14 @@
 #include "features/wardrobe_morphs_fx.h"
+#include "features/body_sculptor_fx.h"
 #include "data/catalog_loader.h"
 #include "engine/rage_engine.h"
 #include "engine/script_ctx.h"
 #include "natives.h"
 #include "engine/native_firewall.h"
+#include "engine/scene_log.h"
+#include "engine/world_pools.h"
+#include "engine/sig_scan.h"
+#include "data/loco_motion_names.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -14,6 +19,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -80,6 +86,84 @@ static const MoveStyleDef kMoveStyles[] = {
     { "Loco Style C",       R::hashes::kLocoStyleC },
     { "Loco Style D",       R::hashes::kLocoStyleD }
 };
+
+// ---- Player walk styles: every motion type in the game's table (2026-12-10) --------------------------------------
+// A style only works when the player's body maps that motion type (see rage::pedLocoSupport); the old fixed list of
+// 6 had only one the protagonist body maps. Types the body lacks are borrowed from another body that has them
+// (a male NPC's for Lucia and the other way round), which is what makes the styles unisex. Borrowed entries are
+// handed back on Reset Movement Style and on unload.
+struct LocoStyle { uint32_t hash; uint16_t typeIdx; std::string name; };
+static std::vector<LocoStyle> g_locoStyles;          // index i+1 in the menu (0 = default)
+std::vector<std::string> g_locoStyleLabels = { "Default Locomotion", "(Loading walk styles...)" };
+static void* g_locoBuiltFor = nullptr;
+static DWORD g_nextLocoBuild = 0;
+struct LocoPatch { uintptr_t at; uint16_t oldVal; uint16_t newVal; uint32_t hash; };
+static std::vector<LocoPatch> g_locoPatches;
+
+static void buildLocoStyles(void* localPed) {
+    static R::LocoMotionType types[2048];
+    const int n = R::listLocoMotionTypes(types, 2048);
+    if (n <= 0) return;
+    if (g_locoStyles.empty()) {
+        std::vector<std::pair<uint32_t, const char*>> names;
+        names.reserve(data::kLocoMotionNameCandidateCount);
+        for (size_t i = 0; i < data::kLocoMotionNameCandidateCount; ++i)
+            names.emplace_back(shades::engine::joaat(data::kLocoMotionNameCandidates[i]), data::kLocoMotionNameCandidates[i]);
+        for (int i = 0; i < n; ++i) {
+            std::string nm;
+            for (const auto& c : names) if (c.first == types[i].hash) { nm = c.second; break; }
+            if (nm.empty()) { char b[32]; std::snprintf(b, sizeof(b), "~Motion 0x%08X", types[i].hash); nm = b; }
+            else { for (auto& ch : nm) if (ch == '_') ch = ' '; if (!nm.empty()) nm[0] = (char)std::toupper((unsigned char)nm[0]); }
+            g_locoStyles.push_back(LocoStyle{ types[i].hash, types[i].typeIdx, nm });
+        }
+        std::sort(g_locoStyles.begin(), g_locoStyles.end(), [](const LocoStyle& a, const LocoStyle& b) { return a.name < b.name; });
+        for (auto& st : g_locoStyles) if (st.name[0] == '~') st.name.erase(0, 1);   // unnamed ones sort last
+    }
+    int native = 0, other = 0;
+    std::vector<std::string> labels;
+    labels.reserve(g_locoStyles.size() + 1);
+    labels.emplace_back("Default Locomotion");
+    for (const auto& st : g_locoStyles) {
+        const int sup = R::pedLocoSupport(localPed, st.typeIdx);
+        if (sup == 1) ++native; else ++other;
+        labels.push_back(sup == 1 ? st.name : st.name + " (other body)");
+    }
+    g_locoBuiltFor = localPed;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        g_locoStyleLabels = std::move(labels);
+    }
+    shades::engine::scene_log::event("LOCO", "%d motion types in the game, %d on this body, %d from other bodies",
+                                     (int)g_locoStyles.size(), native, other);
+}
+
+static void restoreLocoPatches() {
+    int back = 0;
+    for (const auto& p : g_locoPatches) if (R::restoreLocoPatch(p.at, p.oldVal, p.newVal)) ++back;
+    if (!g_locoPatches.empty())
+        shades::engine::scene_log::event("LOCO", "handed back %d/%d borrowed motion types", back, (int)g_locoPatches.size());
+    g_locoPatches.clear();
+}
+
+// Finds a body that has the type and copies its entry onto the player's body.
+static bool borrowLoco(void* localPed, const LocoStyle& st) {
+    static uintptr_t peds[512];
+    const int n = shades::engine::pools::getAllPedPtrs(peds, 512);
+    for (int i = 0; i < n; ++i) {
+        void* donor = reinterpret_cast<void*>(peds[i]);
+        if (donor == localPed || R::pedLocoSupport(donor, st.typeIdx) != 1) continue;
+        uintptr_t at = 0;
+        uint16_t oldVal = 0, newVal = 0;
+        if (R::pedLocoSupport(donor, st.typeIdx, &newVal) != 1) continue;
+        if (R::borrowLocoMotionType(localPed, donor, st.typeIdx, at, oldVal)) {
+            g_locoPatches.push_back(LocoPatch{ at, oldVal, newVal, st.hash });
+            shades::engine::scene_log::event("LOCO", "'%s' 0x%08X borrowed from another body (entry %u)", st.name.c_str(), st.hash, newVal);
+            return true;
+        }
+    }
+    shades::engine::scene_log::event("LOCO", "'%s' 0x%08X: no body nearby has it (%d peds checked)", st.name.c_str(), st.hash, n);
+    return false;
+}
 
 const std::vector<const char*>& moveStyleLabels() {
     static std::vector<const char*> k;
@@ -173,7 +257,7 @@ static void rebuildWardrobeFilter(int slotIdx, int genderIdx, char autoG, int& i
     if (labels.empty()) labels.push_back("(No items for slot/gender)");
     if (itemIdxRef >= (int)labels.size()) itemIdxRef = 0;
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_wardrobeItemLabels = std::move(labels);
     }
     g_curSlot = si;
@@ -195,7 +279,7 @@ static void rebuildOutfitFilter(int genderIdx, char autoG, int& outfitIdxRef) {
     if (labels.empty()) labels.push_back("(No outfits for gender)");
     if (outfitIdxRef >= (int)labels.size()) outfitIdxRef = 0;
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_outfitLabels = std::move(labels);
     }
 }
@@ -218,7 +302,7 @@ static void rebuildTattooFilter(int zoneIdx, int& itemIdxRef) {
     if (labels.empty()) labels.push_back("(No tattoos in zone)");
     if (itemIdxRef >= (int)labels.size()) itemIdxRef = 0;
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_tattooItemLabels = std::move(labels);
     }
     g_curTattooZone = zi;
@@ -242,7 +326,7 @@ static void rebuildAnimFilter(int catIdx, int& animIdxRef) {
     if (labels.empty()) labels.push_back("(No animations)");
     if (animIdxRef >= (int)labels.size()) animIdxRef = 0;
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_animLabels = std::move(labels);
     }
     g_curAnimCat = ci;
@@ -287,7 +371,7 @@ static void syncCatalogOnce(ShadesState& s, char autoG) {
     if (morphs.empty()) morphs.push_back("(None)");
 
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_wardrobeSlotLabels = std::move(slots);
         g_tattooZoneLabels   = std::move(zones);
         g_morphLabels        = std::move(morphs);
@@ -299,20 +383,164 @@ static void syncCatalogOnce(ShadesState& s, char autoG) {
     rebuildAnimFilter(s.v2AnimCatIdx, s.v2AnimIdx);
 }
 
+// ---- Tattoos ----
+// The outfit-stream call alone reported success but tattoos never showed (playtest 2026-12-09, face ones too).
+// Tattoos look like owned inventory items in GTA VI (the parlors sell them), so we also add + equip the item
+// through the same verified inventory request the carry bags use, and log what the game reports a moment later.
+constexpr uint64_t kNatGetItemslotKitForPed = 0x8822848B713C385EULL;   // _GET_ITEMSLOT_KIT_FOR_PED(ped, slot) -> kit
+
+struct TattooCheck {
+    bool     pending = false;
+    DWORD    dueMs = 0;
+    uint32_t itemHash = 0, catHash = 0, before = 0;
+    std::string name;
+};
+static TattooCheck g_tatCheck;
+
+static uint32_t readSlotKit(Ped ped, uint32_t catHash) {
+    if (!catHash || !shviIsNativeAvailable(kNatGetItemslotKitForPed)) return 0u;
+    return static_cast<uint32_t>(shvi::invoke<int>(kNatGetItemslotKitForPed, ped, static_cast<int>(catHash)));
+}
+
+static void applyTattoo(void* localPed, Ped player, const catalog::TattooItemEntry& t) {
+    const uint32_t before = readSlotKit(player, t.catHash);
+    const bool mp  = R::streamAndApplyMetapedItem(localPed, t.itemHash, 0u, true);
+    const bool add = R::invAddItem(localPed, t.itemHash, 1u);
+    const bool eq  = R::invEquipItem(localPed, t.itemHash);
+    shades::engine::scene_log::event("TATTOO", "apply '%s' item=0x%08X slot=0x%08X | outfit=%d invAdd=%d invEquip=%d | slotKit before=0x%08X",
+        t.name.c_str(), t.itemHash, t.catHash, mp ? 1 : 0, add ? 1 : 0, eq ? 1 : 0, before);
+    g_tatCheck.pending  = true;
+    g_tatCheck.dueMs    = GetTickCount() + 1500;
+    g_tatCheck.itemHash = t.itemHash;
+    g_tatCheck.catHash  = t.catHash;
+    g_tatCheck.before   = before;
+    g_tatCheck.name     = t.name;
+    pushToast(std::string((mp || add || eq) ? "Applying Tattoo: " : "Tattoo skipped: ") + t.name);
+}
+
+static void tickTattooCheck(Ped player) {
+    if (!g_tatCheck.pending || (int)(GetTickCount() - g_tatCheck.dueMs) < 0) return;
+    g_tatCheck.pending = false;
+    const uint32_t after = readSlotKit(player, g_tatCheck.catHash);
+    shades::engine::scene_log::event("TATTOO", "check '%s' slotKit after=0x%08X (%s)", g_tatCheck.name.c_str(), after,
+        after == g_tatCheck.itemHash ? "EQUIPPED" : (after != g_tatCheck.before ? "slot changed" : "unchanged"));
+}
+
+// ---- Body shape ------------------------------------------------------------------------------------------------
+// Disassembly of the game's apply (0x27AB9E0, 2026-12-10) shows it first writes the body's own default values back
+// into the morph map, then rebuilds the body. The old order (write, then apply) let apply wipe what we wrote, which
+// is why the sliders looked dead. Now: write, apply, write again, then a keep-on check puts the values back
+// whenever the game rebuilds the body (outfit change, cutscene, reload). Sliders apply as they move.
+static void*    g_morphPed      = nullptr;   // body the values were last put on
+static uint64_t g_morphLogModel = 0;         // model whose morph map was logged
+static int      g_morphMapCount = -2;        // morphs in that body's map (-1 no map / unreadable, -2 not read yet)
+static DWORD    g_nextMorphKeep = 0;
+static DWORD    g_nextLiveMorph = 0;
+static int      g_morphReapplies = 0;
+static float    g_lastScaleSeen = -1.0f;
+static DWORD    g_nextLiveScale = 0;
+
+static void writeStoredMorphs(void* ped, const ShadesState& s) {
+    const auto& morphs = catalog::bodyMorphs();
+    // 0 means "game default": apply already put the body's own value back, so only edited morphs are written.
+    // (Writing 0.0 used to flatten keys whose default is 0.45 / 0.6 / 1.0.)
+    for (size_t i = 0; i < morphs.size() && i < s.v2MorphValues.size(); ++i)
+        if (morphs[i].exprHash && std::fabs(s.v2MorphValues[i]) > 0.001f) R::setPedBodyMorph(ped, morphs[i].exprHash, s.v2MorphValues[i]);
+}
+
+// Once per character model: which of the 27 catalog morphs this body really has (ShadesScene.log, BODYSHAPE).
+static void logMorphMapOnce(void* ped) {
+    const uint64_t mh = R::getEntityModelHash64(ped);
+    if (mh == g_morphLogModel && g_morphMapCount != -2) return;
+    g_morphLogModel = mh;
+    static uint32_t hs[512];
+    static float    vs[512];
+    const int n = R::listPedBodyMorphs(ped, hs, vs, 512);
+    g_morphMapCount = n;
+    namespace SL = shades::engine::scene_log;
+    if (n < 0) { SL::event("BODYSHAPE", "model %016llX: no readable body morph map", (unsigned long long)mh); return; }
+    const auto& morphs = catalog::bodyMorphs();
+    int found = 0;
+    std::string missing, extra;
+    for (const auto& m : morphs) {
+        bool has = false;
+        for (int i = 0; i < n && !has; ++i) has = hs[i] == m.exprHash;
+        if (has) ++found; else if (missing.size() < 160) missing += (missing.empty() ? "" : ", ") + m.name;
+    }
+    int shown = 0;
+    for (int i = 0; i < n && shown < 16; ++i) {
+        bool known = false;
+        for (const auto& m : morphs) if (m.exprHash == hs[i]) { known = true; break; }
+        if (known) continue;
+        char b[32];
+        std::snprintf(b, sizeof(b), "%08X=%.2f ", hs[i], vs[i]);
+        extra += b;
+        ++shown;
+    }
+    SL::event("BODYSHAPE", "model %016llX: %d morphs in its map, %d/%d menu morphs present%s%s%s%s",
+              (unsigned long long)mh, n, found, (int)morphs.size(),
+              missing.empty() ? "" : " | missing: ", missing.c_str(), extra.empty() ? "" : " | other keys: ", extra.c_str());
+}
+
+// 2026-12-11: 0x27AB9E0 turned out to be the ped-creation reset (its only game caller is ped setup 0x1182DC0): it
+// writes the defaults back and queues no rebuild, so it never showed our values, and calling it ~14x/s (Pulse)
+// crashed the game (int3 at GAME+0x55AA57A on a worker thread). The game itself writes morph values through the
+// setter and then queues a MetaPed rebuild (0x118DD90 -> 0x118DF40). Default is now "write only"; the old reset
+// is opt-in (Body Refresh Method) and limited to twice a second.
+static DWORD g_nextEngineReset   = 0;
+static DWORD g_rebuildHoldUntil  = 0;   // Rebuild Test: keep writing values while the game rebuilds the body
+static DWORD g_rebuildHoldStart  = 0;
+
 static void applyAllStoredMorphs(void* localPed, const ShadesState& s) {
     if (!localPed) return;
-    const auto& morphs = catalog::bodyMorphs();
-    for (size_t i = 0; i < morphs.size() && i < s.v2MorphValues.size(); ++i) {
-        R::setPedBodyMorph(localPed, morphs[i].exprHash, s.v2MorphValues[i]);
+    logMorphMapOnce(localPed);
+    writeStoredMorphs(localPed, s);
+    body_sculptor::writeAll(localPed, s);
+    const DWORD now = GetTickCount();
+    if (s.bodyRefreshMode == 1 && (int)(now - g_nextEngineReset) >= 0) {
+        g_nextEngineReset = now + 500;
+        R::applyPedBodyMorphs(localPed);
+        writeStoredMorphs(localPed, s);   // the reset restores the body's defaults first: put ours back on top
+        body_sculptor::writeAll(localPed, s);
     }
-    R::applyPedBodyMorphs(localPed);
+    g_morphPed = localPed;
+    g_nextMorphKeep = now + 300;
+}
+
+static bool anyStoredMorph(const ShadesState& s) {
+    for (float v : s.v2MorphValues) if (std::fabs(v) > 0.001f) return true;
+    return false;
+}
+
+// Puts the values back when the game rebuilt the body (or the player became another character).
+static void tickMorphKeep(void* localPed, const ShadesState& s) {
+    const DWORD now = GetTickCount();
+    if (!localPed || (int)(now - g_nextMorphKeep) < 0) return;
+    g_nextMorphKeep = now + 300;
+    if (!anyStoredMorph(s)) { g_morphPed = localPed; return; }
+    bool drift = localPed != g_morphPed;
+    if (!drift) {
+        const auto& morphs = catalog::bodyMorphs();
+        for (size_t i = 0; i < morphs.size() && i < s.v2MorphValues.size() && !drift; ++i) {
+            if (std::fabs(s.v2MorphValues[i]) <= 0.001f || !morphs[i].exprHash) continue;
+            float cur = 0.0f;
+            if (R::getPedBodyMorph(localPed, morphs[i].exprHash, cur) && std::fabs(cur - s.v2MorphValues[i]) > 0.02f) drift = true;
+        }
+    }
+    if (!drift) return;
+    const bool newBody = localPed != g_morphPed;
+    applyAllStoredMorphs(localPed, s);
+    ++g_morphReapplies;
+    if (newBody || g_morphReapplies <= 3 || (g_morphReapplies % 25) == 0)
+        shades::engine::scene_log::event("BODYSHAPE", "%s - body morphs put back (#%d)",
+                                         newBody ? "new character body" : "the game reset the body", g_morphReapplies);
 }
 
 } // namespace
 
 void tick(ShadesState& s, HudSnapshot& snap, Ped player) {
-    (void)snap;
     void* localPed = R::getLocalPlayerPed();
+    tickTattooCheck(player);
     char autoG = detectPedGender(localPed);
     syncCatalogOnce(s, autoG);
 
@@ -336,8 +564,58 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player) {
         int mi = std::clamp(s.v2MorphIdx, 0, (int)s.v2MorphValues.size() - 1);
         if (mi != g_prevMorphIdx) {
             g_prevMorphIdx = mi;
-            std::lock_guard<std::mutex> lk(g_mutex);
+            std::lock_guard<std::recursive_mutex> lk(g_mutex);
             g_state.v2MorphValue = s.v2MorphValues[mi];
+        } else if (localPed) {
+            // Live slider: moving "Morph Intensity" reshapes the body right away (no Apply press needed).
+            const auto& morphs = catalog::bodyMorphs();
+            const DWORD now = GetTickCount();
+            if (mi < (int)morphs.size() && (int)(now - g_nextLiveMorph) >= 0) {
+                const float val = std::clamp(s.v2MorphValue, morphs[mi].minVal, morphs[mi].maxVal);
+                if (std::fabs(val - s.v2MorphValues[mi]) > 0.001f) {
+                    g_nextLiveMorph = now + 60;
+                    s.v2MorphValues[mi] = val;
+                    {
+                        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+                        g_state.v2MorphValues[mi] = val;
+                    }
+                    applyAllStoredMorphs(localPed, s);
+                }
+            }
+        }
+
+        // Live body scale: the slider applies as it moves (the first value seen is only remembered).
+        if (localPed) {
+            const float sc = std::clamp(s.v2PedScale, 0.5f, 2.0f);
+            const DWORD now = GetTickCount();
+            if (g_lastScaleSeen < 0.0f) g_lastScaleSeen = sc;
+            else if (std::fabs(sc - g_lastScaleSeen) > 0.001f && (int)(now - g_nextLiveScale) >= 0) {
+                g_nextLiveScale = now + 80;
+                g_lastScaleSeen = sc;
+                R::setPedMetabolismScale(localPed, sc);
+            }
+        }
+        tickMorphKeep(localPed, s);
+
+        if (localPed && localPed != g_locoBuiltFor && (int)(GetTickCount() - g_nextLocoBuild) >= 0) {
+            g_nextLocoBuild = GetTickCount() + 3000;
+            buildLocoStyles(localPed);
+        }
+    }
+
+    // Body Sculptor: per-part edits, pulse, Muscle/Fat offsets and its own keep-on check.
+    if (body_sculptor::tick(s, snap, localPed) && localPed) applyAllStoredMorphs(localPed, s);
+
+    // Rebuild Test: the default outfit was just put on, which makes the game rebuild the body. Write our values
+    // every tick while that runs so the rebuild finds them, then report whether they are still in the map.
+    if (g_rebuildHoldUntil && localPed) {
+        writeStoredMorphs(localPed, s);
+        body_sculptor::writeAll(localPed, s);
+        if ((int)(GetTickCount() - g_rebuildHoldUntil) >= 0) {
+            g_rebuildHoldUntil = 0;
+            shades::engine::scene_log::event("BODYSHAPE", "rebuild test finished after %u ms - values held; did the body change? (tell Claude)",
+                                             (unsigned)(GetTickCount() - g_rebuildHoldStart));
+            pushToast("Rebuild test done - did the body shape change?");
         }
     }
 
@@ -491,7 +769,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
             applyAllStoredMorphs(localPed, s);
             g_prevMorphIdx = -1;
             {
-                std::lock_guard<std::mutex> lk(g_mutex);
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
                 g_state.v2MorphValues = s.v2MorphValues;
                 g_state.v2PedScale = s.v2PedScale;
             }
@@ -517,9 +795,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
         case ActionId::V2TattooApply: {
             if (g_filtTattoos.empty() || !localPed) { pushToast("Tattoo catalog loading..."); return true; }
             int idx = std::clamp(s.v2TattooItemIdx, 0, (int)g_filtTattoos.size() - 1);
-            const auto& t = catalog::tattoos()[g_filtTattoos[idx]];
-            bool ok = R::streamAndApplyMetapedItem(localPed, t.itemHash, 0u, true);
-            pushToast(std::string(ok ? "Applying Tattoo: " : "Tattoo skipped: ") + t.name);
+            applyTattoo(localPed, player, catalog::tattoos()[g_filtTattoos[idx]]);
             return true;
         }
         case ActionId::V2TattooRemoveZone: {
@@ -536,14 +812,36 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
             float val = std::clamp(s.v2MorphValue, morphs[idx].minVal, morphs[idx].maxVal);
             if (idx < (int)s.v2MorphValues.size()) s.v2MorphValues[idx] = val;
             {
-                std::lock_guard<std::mutex> lk(g_mutex);
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
                 g_state.v2MorphValues = s.v2MorphValues;
             }
-            R::setPedBodyMorph(localPed, morphs[idx].exprHash, val);
-            R::applyPedBodyMorphs(localPed);
-            char msg[96]{};
-            std::snprintf(msg, sizeof(msg), "Morph: %s = %.2f", morphs[idx].name.c_str(), val);
+            applyAllStoredMorphs(localPed, s);
+            float back = 0.0f;
+            const bool has = R::getPedBodyMorph(localPed, morphs[idx].exprHash, back);
+            char msg[160]{};
+            if (has || g_morphMapCount < 0)
+                std::snprintf(msg, sizeof(msg), "Morph: %s = %.2f", morphs[idx].name.c_str(), val);
+            else
+                std::snprintf(msg, sizeof(msg), "Morph: %s = %.2f - this body has no '%s' morph (see ShadesScene.log)",
+                              morphs[idx].name.c_str(), val, morphs[idx].name.c_str());
             pushToast(msg);
+            return true;
+        }
+        case ActionId::BodyRebuildTest: {
+            if (!localPed) { pushToast("No player body found"); return true; }
+            if (!anyStoredMorph(s) && !body_sculptor::active(s)) {
+                pushToast("Set a Body Part amount first (Body Sculptor), then run the test");
+                return true;
+            }
+            writeStoredMorphs(localPed, s);
+            body_sculptor::writeAll(localPed, s);
+            const bool ok = R::streamAndApplyMetapedItem(localPed, R::hashes::kOutfitDefault, 0u, false);
+            g_rebuildHoldStart = GetTickCount();
+            g_rebuildHoldUntil = g_rebuildHoldStart + 4000;
+            shades::engine::scene_log::event("BODYSHAPE", "rebuild test: default outfit %s, holding sculpt values for 4 s",
+                                             ok ? "requested" : "request FAILED");
+            pushToast(ok ? "Rebuilding your body with the default outfit - watch the shape for 4 s"
+                         : "Could not request the outfit rebuild (see ShadesScene.log)");
             return true;
         }
         case ActionId::V2MorphResetAll: {
@@ -551,7 +849,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
             s.v2MorphValue = 0.0f;
             s.v2PedScale = 1.0f;
             {
-                std::lock_guard<std::mutex> lk(g_mutex);
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
                 g_state.v2MorphValues = s.v2MorphValues;
                 g_state.v2MorphValue = 0.0f;
                 g_state.v2PedScale = 1.0f;
@@ -560,7 +858,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
                 applyAllStoredMorphs(localPed, s);
                 R::setPedMetabolismScale(localPed, 1.0f);
             }
-            pushToast("Reset all 27 body morphs & scale to default");
+            pushToast("Body morphs & scale back to the game default");
             return true;
         }
         case ActionId::V2MorphPresetAthletic:
@@ -588,8 +886,11 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
             }
             applyAllStoredMorphs(localPed, s);
             {
-                std::lock_guard<std::mutex> lk(g_mutex);
+                const int sel = std::clamp(s.v2MorphIdx, 0, (int)s.v2MorphValues.size() - 1);
+                s.v2MorphValue = s.v2MorphValues[sel];          // keep the live slider in step with the preset
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
                 g_state.v2MorphValues = s.v2MorphValues;
+                g_state.v2MorphValue  = s.v2MorphValue;
             }
             pushToast(act == ActionId::V2MorphPresetHulk ? "Applied Bodybuilder / Hulk Morph Preset!"
                     : (act == ActionId::V2MorphPresetCurvy ? "Applied Curvy Morph Preset!" : "Applied Athletic Morph Preset!"));
@@ -599,6 +900,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
             if (!localPed) return true;
             float sc = std::clamp(s.v2PedScale, 0.5f, 2.0f);
             bool ok = R::setPedMetabolismScale(localPed, sc);
+            g_lastScaleSeen = sc;
             char msg[64]{};
             std::snprintf(msg, sizeof(msg), ok ? "Applied Ped Scale: %.2fx" : "Scale applied (%.2fx)", sc);
             pushToast(msg);
@@ -632,15 +934,35 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
         }
         case ActionId::V2ApplyMoveStyle: {
             if (!localPed) return true;
-            constexpr int n = (int)(sizeof(kMoveStyles) / sizeof(kMoveStyles[0]));
-            const auto& m = kMoveStyles[std::clamp(s.v2MoveStyleIdx, 0, n - 1)];
-            if (m.hash == 0u) R::resetPedMovementStyle(localPed);
-            else              R::setPedMovementStyle(localPed, m.hash);
-            pushToast(std::string("Movement Style: ") + m.label);
+            if (g_locoStyles.empty()) {   // motion type table unreadable in this build: the old fixed list
+                constexpr int n = (int)(sizeof(kMoveStyles) / sizeof(kMoveStyles[0]));
+                const auto& m = kMoveStyles[std::clamp(s.v2MoveStyleIdx, 0, n - 1)];
+                if (m.hash == 0u) R::resetPedMovementStyle(localPed);
+                else              R::setPedMovementStyle(localPed, m.hash);
+                pushToast(std::string("Movement Style: ") + m.label);
+                return true;
+            }
+            const int idx = std::clamp(s.v2MoveStyleIdx, 0, (int)g_locoStyles.size());
+            if (idx == 0) { R::resetPedMovementStyle(localPed); pushToast("Movement Style: Default"); return true; }
+            const LocoStyle& st = g_locoStyles[(size_t)idx - 1];
+            const int sup = R::pedLocoSupport(localPed, st.typeIdx);
+            bool borrowed = false;
+            if (sup == 0) {
+                borrowed = borrowLoco(localPed, st);
+                if (!borrowed) {
+                    pushToast(st.name + ": no character nearby has this style to borrow - try near other people");
+                    return true;
+                }
+            }
+            R::setPedMovementStyle(localPed, st.hash);
+            shades::engine::scene_log::event("LOCO", "style '%s' 0x%08X applied (%s)", st.name.c_str(), st.hash,
+                                             sup == 1 ? "own body" : (borrowed ? "borrowed" : "unknown support"));
+            pushToast("Movement Style: " + st.name + (borrowed ? " (borrowed from another body)" : ""));
             return true;
         }
         case ActionId::V2ResetMoveStyle: {
             if (localPed) R::resetPedMovementStyle(localPed);
+            restoreLocoPatches();
             pushToast("Movement style reset to default");
             return true;
         }
@@ -658,6 +980,10 @@ bool handleAction(ActionId act, ShadesState& s, Ped player) {
 }
 
 void shutdown() {
+    if (!g_locoPatches.empty()) {
+        if (void* p = R::getLocalPlayerPed()) R::resetPedMovementStyle(p);
+        restoreLocoPatches();
+    }
     g_pendingAnimDict = 0;
     if (g_activeAnimDict) {
         N::STREAMING::REMOVE_ANIM_DICT(g_activeAnimDict);

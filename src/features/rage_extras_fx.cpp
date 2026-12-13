@@ -126,7 +126,7 @@ void rebuildPinLabels(const ShadesState& s) {
         labels.emplace_back(buf);
         g_pinSeen[i] = p;
     }
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     g_pinSlotLabels = std::move(labels);
 }
 
@@ -281,19 +281,40 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, bool inVeh
         call(kDistantSirens, s.rxDistantSirens);
         g_prevDistantSirens = s.rxDistantSirens;
     }
-    if (FG_SCOPE(s.rxSnowCover); s.rxSnowCover) {
-        const float amt = clampF(s.rxSnowAmount, 0.0f, 1.0f, 0.6f);
-        if (!g_prevSnow || std::fabs(amt - g_appliedSnow) > 0.001f || now >= g_nextSnowRefresh) {
-            if (!g_prevSnow) shades::engine::scene_log::event("rx_snow", "on amount=%.2f", amt);
-            call(kSnow, amt);
-            g_appliedSnow = amt;
-            g_nextSnowRefresh = now + 2000;   // the weather system may rewrite it; keep it topped up
+    // Snow (2026-12-11). GTA VI's weather table (rage.tools weather.json, 168 types) has exactly one weather with a snow
+    // value: HAIL (0x75A9E268, snow 1.0, rain 0.3, data/timecycle/w_hail.xml). Its snow value is what the weather
+    // system feeds into the global snow level (read by GET_SNOW_LEVEL, 0xAB46208), i.e. the full-map ground cover.
+    // SET_SNOW alone is a per-script request (0x334B240 stores it in a map keyed by the calling script), which is why
+    // it only worked some of the time. "Hail Weather" source = the game's own full-map path; "Script Override" = the old one.
+    {
+        static int  s_snowSrcApplied = -1;
+        static uint64_t s_nextSnowLog = 0;
+        if (FG_SCOPE(s.rxSnowCover); s.rxSnowCover) {
+            const float amt = clampF(s.rxSnowAmount, 0.0f, 1.0f, 0.6f);
+            const int src = std::clamp(s.rxSnowSourceIdx, 0, 1);
+            if (src != s_snowSrcApplied) {
+                if (src == 0) N::WEATHER::SET_WEATHER_TYPE(0x75A9E268u /*HAIL*/, false, true, true, 6.0f, false, false);
+                else if (s_snowSrcApplied == 0) N::WEATHER::CLEAR_WEATHER_TYPE_PERSIST();
+                s_snowSrcApplied = src;
+            }
+            if (!g_prevSnow || std::fabs(amt - g_appliedSnow) > 0.001f || now >= g_nextSnowRefresh) {
+                if (!g_prevSnow) shades::engine::scene_log::event("rx_snow", "on amount=%.2f source=%s", amt, src == 0 ? "hail weather" : "script override");
+                call(kSnow, amt);
+                g_appliedSnow = amt;
+                g_nextSnowRefresh = now + 2000;   // the weather system may rewrite it; keep it topped up
+            }
+            if (now >= s_nextSnowLog) {   // proof for the next playtest: does the global level follow?
+                s_nextSnowLog = now + 10000;
+                shades::engine::scene_log::event("rx_snow", "global snow level %.2f (wanted %.2f)", shvi::invoke<float>(0xBE41E8F6E1A28D8Full), amt);
+            }
+            g_prevSnow = true;
+        } else if (g_prevSnow) {
+            call(kSnow, 0.0f);
+            if (s_snowSrcApplied == 0) N::WEATHER::CLEAR_WEATHER_TYPE_PERSIST();
+            s_snowSrcApplied = -1;
+            g_prevSnow = false;
+            g_appliedSnow = -1.0f;
         }
-        g_prevSnow = true;
-    } else if (g_prevSnow) {
-        call(kSnow, 0.0f);
-        g_prevSnow = false;
-        g_appliedSnow = -1.0f;
     }
 
     // ---- Map Pins: labels, live info, on-screen beacons ----

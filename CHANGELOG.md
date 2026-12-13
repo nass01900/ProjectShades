@@ -1,5 +1,71 @@
 # Changelog
 
+## v2.6.0 — 2026-12-13
+
+Four days of work and the largest update yet: about 56,000 new lines. It adds real body shaping, a proper mod shop, Lua scripting, addons, controller support for the Scene Studio and a set of world-editing tools.
+
+**Read this first:** a lot of this release reaches into game memory in new ways and has not all been playtested. Features marked **(Experimental)** below may do nothing or may crash on your setup. Feature Guard switches off an option that crashes, and saves are now backed up automatically. Everything is built for game build 1.0.2.1; features that depend on exact game code check it first and stay off on any other build.
+
+### Licence
+- ShadesMenu is now under the **PolyForm Noncommercial License 1.0.0**: free to use, fork and modify for noncommercial purposes, with the copyright notice kept. It may not be sold. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+
+### Body & character
+- **Body Shape Pro (Experimental):** Jason's and Lucia's real body controls (fat and muscle per body part and more), face shape, clothes fit and bounce.
+- **Body Shaper Engine (Experimental):** face and body shaping across every expression track, with **Learn My Body**, which measures what each value moves on your character. The older Body Sculptor is still there, unchanged.
+- **Bone Scaler (Experimental):** scale single bones (head, neck, spine, arms, hands, legs, feet).
+- **Wardrobe 2 (Experimental):** a second wardrobe with 6,311 clothing, hair and cosmetic items in 43 categories.
+- **Wear Their Look (Experimental):** stay Jason or Lucia and wear another character's whole look.
+- **Player+ (Experimental):** Heat Clear, First Person view, Fight As and Animal Controls.
+
+### Vehicles
+- **Vehicle Customizer v2:** a mod shop built on the game's own part lists, so every part shown fits the car you are in. Includes Random Build.
+- **Part crash guard:** cars carrying parts from other vehicles could crash the game when you got out. A guard now catches that case.
+- **Tyres no longer vanish** when swapping wheels.
+- **Police & Service Vehicles (Experimental):** police siren on any car or motorbike, service presets, trackers and nitrous.
+
+### World
+- **Real Water (Experimental):** place swimmable water that boats float on, plus a local World Flood. Fixed water you could not swim in, and placed water that vanished or crashed World Flood.
+- **Terrain Sculpt (Experimental):** raise, lower, flatten and smooth the ground's collision. The visible terrain does not change, only what you stand and drive on.
+- **Buildings catalog:** a Buildings folder in the Scene Studio Content Drawer, read from the buildings the game has placed.
+- **World AI:** vehicle AI and anchors for every vehicle type, **Mesh Swap** for any character (replaces Copy Look, which did nothing), and the "unhinged" morphs.
+- **Teleport Landing & Locations (Experimental):** teleports wait for the ground to load instead of dropping you under the map, with a locations list you can add to (`scripts\ShadesData\locations.txt`).
+- **In-Game Phone** options, including Phone Landscape (Experimental).
+
+### Weapons & items
+- **Give Weapons, rebuilt:** any gun, a whole category or every weapon, ammo, drop as a pickup, remove weapons, and store items (food, meds, tools).
+
+### Scripting & addons
+- **Lua Scripts (World > Lua Scripts):** drop `.lua` files in `scripts\ShadesScripts\lua\`. Each script runs in its own Lua 5.4 state and is stopped if it hangs. Scripts can call any game native, so only run scripts you trust, as you would an `.asi`. Sample: `hello.lua`.
+- **Addons (World > Addons):** ShadesMenu can now host addons written for Kerosene's addon API. The first one, **Heavy Weight** (GPL-3.0, by sweetbellly, ported to ScriptHookVI), ships in `scripts\ShadesAddons`.
+- **Hash Check Override (Settings > Developer & Diagnostics):** a debug tool that makes one hash-check native answer TRUE for the hashes listed in `scripts\config\hash_overrides.txt`.
+
+### Scene Studio & Sequencer
+- **Sequencer v2:** a rebuilt timeline panel on a new shared UI core.
+- **Controller support:** the Studio and Sequencer can be driven with a controller pointer (right stick on any controller, or the touchpad on DualSense / DualShock 4, which are now read natively).
+- **Vanishing panels fixed:** ScriptHookVI's overlay silently drops anything past 32,768 vertices per frame, which made panels and popups disappear on busy screens. The menu now budgets its drawing to stay under that limit.
+- Keyboard input is read once per frame for every panel, so keys are no longer swallowed and typing while alt-tabbed is ignored.
+
+### Safety
+- **Automatic save backups:** changed saves are copied to a `save_backups` folder, kept apart as clean or modded, so one bad autosave no longer costs you the save.
+- More crash shielding around the new features, and more detail in `ShadesScene.log`.
+
+### Fixed in the pre-release code review
+- **Unloading the menu:** every feature now shuts down in its own guard, so one failure cannot leave hooks or code patches pointing into the unloaded menu. A hook that cannot be taken out keeps the menu loaded instead of crashing the game.
+- **Menu lists rebuilt while being drawn** (Teleport places, Police & Service, Wardrobe 2, Wear Their Look, Body Shape Pro extras) could crash. They are now swapped in safely.
+- **Body Shape Pro:** presets, Random, the Resets, saved shapes and the Fat / Muscle masters were overwritten by the menu on the next frame. They now stick.
+- **Player+:** the heat icon toggles restarted a full memory scan every frame, Game First Person repeated its "not available" message every frame, and switching Animal Controls off left the animal's reactions blocked.
+- **Addons:** an error thrown inside an addon is contained, addon rows reach the menu complete, and one addon's fault no longer stops the others.
+- **Lua:** a text pattern that backtracks without end now stops with a script error instead of freezing the game.
+- Also: an entity left frozen when a teleport was cut short, the Vehicle Customizer working on a car you had left, nitrous left fitted at unload, Rig Self-Test writing an invalid value, and Restore Look putting one character's clothes on the other.
+
+### Known issues
+- Raised weapon carry limits are not put back for a character you switched away from.
+- A centaur's rider can be left without ragdoll and collision if the animal half disappears.
+- Wear Their Look can cause a small stutter about twice a second while a look is worn.
+- In the Sequencer's curve view, dragging keys sideways also moves selected keys on tracks that are not shown.
+- Save backups cannot be switched off yet.
+- When an addon changes its menu rows, the menu returns to the top level.
+
 ## v2.5.0 — 2026-12-09
 
 The biggest update so far: a cinematic sequencer, a much safer menu core, a friendlier Scene Studio and a batch of new features sourced from the rage.tools GTA VI natives database.

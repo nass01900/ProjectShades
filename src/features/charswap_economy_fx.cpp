@@ -1,6 +1,7 @@
 #include "features/charswap_economy_fx.h"
 #include "engine/feature_guard.h"
 #include "features/ptfx_spooner_fx.h"
+#include "features/player_plus_fx.h"
 #include "features/spawner_fx.h"
 #include "engine/rage_engine.h"
 #include "engine/crash_shield.h"
@@ -148,6 +149,11 @@ struct PlayerSpeakReq {
 };
 static PlayerSpeakReq      g_pSpeak;
 static ULONGLONG           g_pSpeakDoneMs = 0;
+// Auto voice scan after a Character Swap waits until the new character has settled: on 2026-12-10 14:19 a scan
+// started ~1 s after "Morphed into Lucia" froze the game for 8+ s inside an ambient-speech call (CRASH_GENERIC,
+// now in ShadesFreezeBlacklist.txt). A fresh ped's voice is still loading then.
+static Ped                 g_pVoiceAutoPed{};
+static ULONGLONG           g_pVoiceAutoAt = 0;
 
 static void startPlayerVoiceScan(Ped playerPed) {
     if (!playerPed.valid() || !N::ENTITY::DOES_ENTITY_EXIST(playerPed)) return;
@@ -240,6 +246,13 @@ static bool invokeChangePlayerPed(Ped targetPed) {
     }
     // Cleanly detach ped-bone PTFX loops before CHANGE_PLAYER_PED
     ptfx_spooner::clearPedAttachedLoops();
+    // Fight Like Your Character (Player+): what makes you a fighter, read before control moves
+    player_plus::FighterSnapshot fighter;
+    const bool toOriginal = g_origPlayerPed.valid() && targetPed == g_origPlayerPed;
+    if (!toOriginal) {
+        shades::engine::ScriptCtxGuard ctx;
+        if (ctx.active()) fighter = player_plus::captureFighter(N::PLAYER::PLAYER_PED_ID());
+    }
     // Verified 5-arg ABI from GTA6.dll @ 0x180049DB9..0x180049E26:
     // bool CHANGE_PLAYER_PED(Player playerIndex=0, Ped newPed, bool p2=false, bool p3=false, bool p4=false)
     // Must execute inside ScriptCtxGuard so active scrThread->m_handler is non-null!
@@ -250,6 +263,10 @@ static bool invokeChangePlayerPed(Ped targetPed) {
     }
     Ped nowPlayer = N::PLAYER::PLAYER_PED_ID();
     bool switched = (nowPlayer == targetPed);
+    if (switched && fighter.valid) {
+        shades::engine::ScriptCtxGuard ctx;
+        if (ctx.active()) player_plus::applyFighter(targetPed, fighter);
+    }
     char buf[160]{};
     std::snprintf(buf, sizeof(buf), "[ShadesMenu] CharSwap: CHANGE_PLAYER_PED ret=%d switched=%d (target=%llX now=%llX)",
         ret ? 1 : 0, switched ? 1 : 0,
@@ -561,7 +578,8 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                 std::snprintf(g_curCharLabel, sizeof(g_curCharLabel), "%s", lbl);
                 pushToast(std::string("Morphed into ") + lbl);
                 if (FG_SCOPE(s.charSwapAutoScanVoices); s.charSwapAutoScanVoices) {
-                    startPlayerVoiceScan(created);
+                    g_pVoiceAutoPed = created;                       // starts ~6 s later, see tick()
+                    g_pVoiceAutoAt  = GetTickCount64() + 6000;
                 }
             } else if (g_swap.ticks >= 30) {
                 // Declined after retries — remove spawned ped so no stray clone stands in front of you!
@@ -604,6 +622,14 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
     }
 
     // 6. Paced Async Player Voice Scanner (exact same safe audio-slot pacing as Scene Creator)
+    if (g_pVoiceAutoAt != 0 && GetTickCount64() >= g_pVoiceAutoAt) {
+        g_pVoiceAutoAt = 0;
+        if (g_pVoiceAutoPed.valid() && g_pVoiceAutoPed == playerPed && N::ENTITY::DOES_ENTITY_EXIST(playerPed)
+            && !N::ENTITY::IS_ENTITY_DEAD(playerPed)) {
+            startPlayerVoiceScan(playerPed);
+        }
+        g_pVoiceAutoPed = {};
+    }
     if (g_pSpeak.active) {
         if (g_pSpeak.drainTicks > 0) {
             --g_pSpeak.drainTicks;
@@ -642,7 +668,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             {
                 E::ScriptCtxGuard ctx;
                 if (ctx.active()) {
-                    while (g_pVoiceScan.curIdx < kSpCnt && tested < 4 && !hit) {
+                    while (g_pVoiceScan.curIdx < kSpCnt && tested < 2 && !hit) {
                         int i = g_pVoiceScan.curIdx++;
                         ++tested;
                         N::AUDIO::AmbientSpeechParams prm{};
@@ -678,7 +704,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                     pushToast("Voice Scan: " + std::to_string(g_pVoiceValidIdx.size()) + " working voicelines on " + std::string(g_curCharLabel) + "!");
                 }
                 {
-                    std::lock_guard<std::mutex> lk(g_mutex);
+                    std::lock_guard<std::recursive_mutex> lk(g_mutex);
                     g_playerVoiceLabels = std::move(labels);
                 }
                 s.charSwapVoiceIdx = 0;
@@ -702,6 +728,15 @@ static void onPlayerCloneSpawned(int /*tag*/, Entity ent, bool ok, uint32_t /*ha
     Ped clone(ent);
     N::PED::SET_PED_COMBAT_ATTRIBUTES(clone, 46, true);
     pushToast("Spawned Clone: " + label);
+}
+
+// Skin Swap > Myself with an animal (or any body-type change): the player becomes that character the same way the
+// Player tab's Character Swap does (animals have their own skeleton, so their body can't go on the player's rig).
+bool becomeModel(uint64_t key64, const std::string& label, Ped playerPed) {
+    uint32_t h32 = 0, packed = 0; std::string lbl;
+    if (!spawner::findPedByKey64(key64, h32, packed, lbl) || h32 == 0u) return false;
+    startCharSwapCustom(h32, key64, packed, label.empty() ? lbl : label, playerPed);
+    return true;
 }
 
 bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3 pPos, float pHeading) {

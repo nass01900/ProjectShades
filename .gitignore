@@ -25,3 +25,18 @@ release/
 *.suo
 __pycache__/
 *.pyc
+
+# Downloaded SDKs / toolchains (CEF, Node.js); the vendored Lua sources and the Kerosene addon SDK headers are kept in the repo
+third_party/*
+!third_party/lua/
+!third_party/kerosene_sdk/
+web/node_modules/
+web/dist/
+
+# Internal research notes, shelved prototypes and UI harness test scripts (not published)
+docs/
+vault/
+tools/ui_harness/*.txt
+
+# Heavy Weight ships stock settings as .ini files (the *.ini rule above is for user configs)
+!addons/heavy-weight/settings/*.ini

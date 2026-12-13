@@ -38,7 +38,23 @@ static const char* kSlotNames[(int)Slot::Count] = {
     "MetaTuning",
     "VehCustomsV2",
     "UiRender",
-    "Sequencer"
+    "Sequencer",
+    "LuaScripts",
+    "Phone",
+    "Customizer",
+    "BodyShaper",
+    "BoneScaler",
+    "HashOverride",
+    "BodyRig",
+    "HeatClear",
+    "FirstPersonGame",
+    "VehPolice",
+    "AsPlayer",
+    "Animals",
+    "WearLook",
+    "Wardrobe2",
+    "TpLanding",
+    "Addons"
 };
 
 // ============================================================================
@@ -326,7 +342,23 @@ bool runSlotRaw(Slot slot, RawVoidFn fn, void* ctx) {
     // Feature Guard breadcrumb: each slot starts clean; the outer slot's crumb comes back afterwards.
     const bool* outerCrumb = feature_guard::saveCrumb();
     feature_guard::clearCrumb();
-    if (callWithSeh(fn, ctx, &code, &addr)) {
+    // Stutter finder: a slot call that takes longer than a frame should is logged (PERF-SLOT, at most ~3 a second per slot).
+    LARGE_INTEGER perfT0;
+    QueryPerformanceCounter(&perfT0);
+    const bool sehOk = callWithSeh(fn, ctx, &code, &addr);
+    {
+        static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+        static std::atomic<uint64_t> nextLog[(int)Slot::Count]{};
+        LARGE_INTEGER perfT1;
+        QueryPerformanceCounter(&perfT1);
+        const double ms = double(perfT1.QuadPart - perfT0.QuadPart) * 1000.0 / double(freq.QuadPart);
+        const uint64_t nowTick = GetTickCount64();
+        if (ms > 25.0 && nowTick >= nextLog[idx].load(std::memory_order_relaxed)) {
+            nextLog[idx].store(nowTick + 300, std::memory_order_relaxed);
+            shades::engine::scene_log::event("PERF-SLOT", "%s took %.0f ms (thread %lu)", slotName(idx), ms, GetCurrentThreadId());
+        }
+    }
+    if (sehOk) {
         feature_guard::restoreCrumb(outerCrumb);
         if (g_slotConsecFaults[idx].load(std::memory_order_relaxed) > 0) {
             uint32_t clean = g_slotCleanTicks[idx].fetch_add(1u, std::memory_order_relaxed) + 1u;

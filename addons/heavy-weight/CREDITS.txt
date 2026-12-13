@@ -1,0 +1,14 @@
+CREDITS
+
+KLVS and Z-ROX: the body controls' store, its setter and the bone look-up are from Z-ROX, by KLVS and the Z-ROX contributors
+(GPL-3.0-or-later). Z-ROX is built on an upstream open framework, whose own notices stay in place.
+Modmee: the Modmee Character Editor (GPL-3.0-or-later), whose method of shaping bodies, clothes and bounce this follows.
+  https://github.com/Modmee/modmee-character-editor
+ACDevkit and the Kerosene contributors (MIT): Kerosene, its Body Shape code, from which parts of the pose hook, the skeleton's reading and the
+  spring come. https://github.com/ACDevkit/Kerosene
+NaVAWU: Kerosene's addon API.
+letilav0 (MIT): VISE, for the text labels. https://github.com/letilav0/VISE
+0x000NULL / Ethan Aldrich (MIT): ViceHook, the script hook. https://github.com/0x000NULL/vicehook
+modpapi (CC BY 4.0): GTA VI NativeDB, the native names.
+
+A fan project, not affiliated with Rockstar Games or Take-Two. No game files are included.

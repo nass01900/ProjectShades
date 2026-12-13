@@ -30,4 +30,12 @@ void onClose();
 // ignore its own keyboard shortcuts (Backspace = Back, Ctrl+Z ...) like it does for its own search boxes.
 bool wantsKeyboard();
 
+// Controller: the Studio says each frame whether the Sequencer dock has the pad (its zone is focused).
+// Then: D-pad Left/Right = frame step (L2/R2 shuttle), Up/Down = track, Cross = key, Square = play/pause,
+// Triangle = select keys at the playhead (hold + D-pad = nudge), Circle = clear selection, Options = Curves,
+// Create = cheat sheet, left stick = previous / next key + zoom. Cross / Square belong to the pointer while it is active.
+void setPadFocus(bool focused);
+// True for a frame or two after Circle was used inside the Sequencer (the Studio must not treat it as Back).
+bool padBackUsed();
+
 } // namespace shades::ui::seqpanel

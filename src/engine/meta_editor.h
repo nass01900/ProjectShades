@@ -31,6 +31,7 @@ struct VehLiveHandling {
     float     topSpeedMod = 1.0f;
     float     transSpeedMult = 1.0f;
     float     flatMaxVel = 0.0f;
+    float     gravity = 9.8f;       // physComp +0x448 (written by the game's gravity setter 0x11D9480)
 };
 
 struct WepLiveInfo {
@@ -45,6 +46,13 @@ bool isReady();
 bool readVehLiveHandling(void* vehPtr, VehLiveHandling& out);
 bool writeVehLiveHandling(void* vehPtr, float gripMult, float topSpeedMod, float transSpeedMult, float flatMaxVelOverride, float gravity);
 bool resetVehHandlingToStock(void* vehPtr);
+
+// Handling Studio v2 (2026-12-11). Raw values, no range guessing:
+//   +0x444 friction override (SET_VEHICLE_FRICTION_OVERRIDE writes it)
+//   +0x448 gravity          (0x11D9480 writes gravity * per-class scale)
+//   +0x460 top speed percent (MODIFY_VEHICLE_TOP_SPEED clamps it to -99..100)
+bool writeVehPhysRaw(void* vehPtr, float friction, float gravity, float topSpeedPct);
+bool setVehGravityGame(void* vehPtr, float gravity);
 
 // Active weapon live RAM probe
 bool readActiveWeaponInfo(void* pedPtr, WepLiveInfo& out);

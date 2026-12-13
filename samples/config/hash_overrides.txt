@@ -1,0 +1,16 @@
+# Shades - Hash Check Override list
+# Menu: Settings > Developer & Diagnostics > Hash Check Override (off by default).
+# After editing this file press "Reload Hash List" in the same menu.
+#
+# One hash per line, written as 0xXXXXXXXX (8 hex digits), for example:
+#   0x1A2B3C4D
+# Anything after # or ; is a comment. While the override is on, the hooked check returns TRUE for every
+# hash listed here; any other hash goes to the game's own function.
+#
+# The hooked check must be a native of the form BOOL NATIVE(Hash). GTA VI has no IS_DLC_PRESENT, so the
+# default is MISC::_IS_CONTENT_COLLECTION_AVAILABLE. To hook another one, remove the # in front of the
+# line below and put that native's 64-bit hash there:
+# native = 0x42123B112A826BCC
+
+0x1A2B3C4D # label here
+0x89ABCDEF ; another label

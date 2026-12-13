@@ -9,7 +9,7 @@ constexpr const char* kActionNames[] = {
 }
 
 // If this fires, the ActionId enum changed: re-run tools/gen_action_names.py (build.ps1 does it automatically).
-static_assert(sizeof(kActionNames) / sizeof(kActionNames[0]) == static_cast<size_t>(ActionId::UnloadScriptHook) + 1,
+static_assert(sizeof(kActionNames) / sizeof(kActionNames[0]) == static_cast<size_t>(ActionId::AddonAction15) + 1,   // last ActionId
               "action_names.inc is out of date with the ActionId enum");
 
 const char* actionName(ActionId id) {

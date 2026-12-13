@@ -807,7 +807,7 @@ static void rebuildFilteredCategory(int which, int catIdx, int& modelIdxRef) {
         }
         if (tmp.empty()) tmp.push_back("(No vehicles in this category)");
         if (modelIdxRef >= (int)tmp.size()) modelIdxRef = 0;
-        { std::lock_guard<std::mutex> lk(g_mutex); g_vehLabels = std::move(tmp); }
+        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_vehLabels = std::move(tmp); }
         g_curVehCat = ci;
     } else if (which == 1) {
         g_filtNpcs.clear();
@@ -821,7 +821,7 @@ static void rebuildFilteredCategory(int which, int catIdx, int& modelIdxRef) {
         }
         if (tmp.empty()) tmp.push_back("(No NPCs in this category)");
         if (modelIdxRef >= (int)tmp.size()) modelIdxRef = 0;
-        { std::lock_guard<std::mutex> lk(g_mutex); g_npcLabels = std::move(tmp); }
+        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_npcLabels = std::move(tmp); }
         g_curNpcCat = ci;
     } else if (which == 2) {
         g_filtAnimals.clear();
@@ -835,7 +835,7 @@ static void rebuildFilteredCategory(int which, int catIdx, int& modelIdxRef) {
         }
         if (tmp.empty()) tmp.push_back("(No animals in this category)");
         if (modelIdxRef >= (int)tmp.size()) modelIdxRef = 0;
-        { std::lock_guard<std::mutex> lk(g_mutex); g_animalLabels = std::move(tmp); }
+        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_animalLabels = std::move(tmp); }
         g_curAnimalCat = ci;
     } else if (which == 3) {
         g_filtProps.clear();
@@ -852,7 +852,7 @@ static void rebuildFilteredCategory(int which, int catIdx, int& modelIdxRef) {
         }
         if (tmp.empty()) tmp.push_back("(No props in this category)");
         if (modelIdxRef >= (int)tmp.size()) modelIdxRef = 0;
-        { std::lock_guard<std::mutex> lk(g_mutex); g_propLabels = std::move(tmp); }
+        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_propLabels = std::move(tmp); }
         g_curPropCat = ci;
     }
 }
@@ -877,7 +877,7 @@ static bool enumeratePools(ShadesState& s) {
         for (const auto& r : g_allNpcs) fullNpc.push_back(r.label);
         fullAni.reserve(g_allAnimals.size());
         for (const auto& r : g_allAnimals) fullAni.push_back(r.label);
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         if (!fullNpc.empty()) g_allNpcLabels = std::move(fullNpc);
         if (!fullAni.empty()) g_allAnimalLabels = std::move(fullAni);
     }
@@ -950,7 +950,7 @@ static bool stepIncrementalEnumeratePools(ShadesState& s, bool& outHasModels) {
                 for (const auto& r : g_allNpcs) fullNpc.push_back(r.label);
                 fullAni.reserve(g_allAnimals.size());
                 for (const auto& r : g_allAnimals) fullAni.push_back(r.label);
-                std::lock_guard<std::mutex> lk(g_mutex);
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
                 if (!fullNpc.empty()) g_allNpcLabels = std::move(fullNpc);
                 if (!fullAni.empty()) g_allAnimalLabels = std::move(fullAni);
             }
@@ -1404,6 +1404,13 @@ bool findPedByKey64(uint64_t key64, uint32_t& outHash32, uint32_t& outPacked, st
     return false;
 }
 
+bool findVehByKey64(uint64_t key64, uint32_t& outHash32, std::string& outLabel) {
+    for (const auto& r : g_allVehs) {
+        if (r.key64 == key64) { outHash32 = r.hash32; outLabel = r.label; return true; }
+    }
+    return false;
+}
+
 bool getFullPoolModel(int kind, int idx, uint32_t& outHash32, uint64_t& outKey64, uint32_t& outPacked, std::string& outLabel) {
     const auto& pool = (kind == 2) ? g_allAnimals : g_allNpcs;
     if (pool.empty()) return false;
@@ -1678,6 +1685,113 @@ int dropWeaponByHashAtPlayer(uint32_t weaponHash, uint8_t classIdx, Vec3 pPos, f
         return 1;
     }
     return 0;
+}
+
+// ---- One weapon -> its own ground pickup ------------------------------------------------------------------------
+// Weapon pickups in the pickup data manager (type 0xC38FD3EF) carry a reward list at data+0x18 (count u16 at +0x20).
+// Its element layout is not documented, so both readings are tried: hashes stored in the list itself, and hashes
+// in records the list points to. A pickup is matched to every known weapon hash found there; for each weapon the
+// pickup with the fewest weapons wins (a single-gun pickup over a kit). Read-only, all reads SEH-guarded.
+struct WeaponPickupRef { uint32_t pickup = 0; int weapons = 0; };
+static std::unordered_map<uint32_t, WeaponPickupRef> g_weaponToPickup;
+static size_t g_weaponMapFor = 0;   // number of weapon hashes the map was built for (0 = not built)
+
+static void buildWeaponPickupMap(const std::vector<uint32_t>& weaponHashes) {
+    g_weaponToPickup.clear();
+    g_weaponMapFor = weaponHashes.size();
+    std::unordered_set<uint32_t> want(weaponHashes.begin(), weaponHashes.end());
+    want.erase(0u);
+    uintptr_t base = E::mainModule().base, mgr = 0, arr = 0;
+    uint16_t count = 0;
+    if (!base || !E::safeRead<uintptr_t>(base + kPickupDataMgrRva, mgr) || mgr < 0x10000ULL) return;
+    if (!E::safeRead<uintptr_t>(mgr + 0x58, arr) || arr < 0x10000ULL) return;
+    if (!E::safeRead<uint16_t>(mgr + 0x60, count) || count == 0 || count > 32768u) return;
+    int weaponPickups = 0, dumped = 0;
+    for (uint16_t i = 0; i < count; ++i) {
+        const uintptr_t entry = arr + static_cast<uintptr_t>(i) * 0x68ULL;
+        uint32_t pickupHash = 0, typeTag = 0;
+        uintptr_t dataPtr = 0, wArr = 0;
+        uint16_t wCnt = 0;
+        if (!E::safeRead<uint32_t>(entry + 0x00, pickupHash) || pickupHash == 0) continue;
+        if (!E::safeRead<uintptr_t>(entry + 0x08, dataPtr) || dataPtr < 0x10000ULL) continue;
+        if (!E::safeRead<uint32_t>(entry + 0x18, typeTag) || typeTag != 0xC38FD3EFu) continue;
+        if (!E::safeRead<uintptr_t>(dataPtr + 0x18, wArr) || wArr < 0x10000ULL) continue;
+        if (!E::safeRead<uint16_t>(dataPtr + 0x20, wCnt) || wCnt == 0 || wCnt > 64u) continue;
+        ++weaponPickups;
+        std::vector<uint32_t> found;
+        auto scan = [&](uintptr_t p, size_t bytes) {
+            uint32_t buf[64]{};
+            bytes = std::min(bytes, sizeof(buf));
+            if (bytes < 4 || !E::safeReadBytes(p, buf, bytes)) return;
+            for (size_t k = 0; k < bytes / 4; ++k)
+                if (want.count(buf[k]) && std::find(found.begin(), found.end(), buf[k]) == found.end()) found.push_back(buf[k]);
+        };
+        scan(wArr, static_cast<size_t>(wCnt) * 16u);                       // inline records
+        for (uint16_t k = 0; k < wCnt && k < 16u; ++k) {                    // or pointers to records
+            uintptr_t rec = 0;
+            if (E::safeRead<uintptr_t>(wArr + static_cast<uintptr_t>(k) * 8ULL, rec) && rec >= 0x10000ULL && rec < 0x7FFFFFFF0000ULL)
+                scan(rec, 0x30);
+        }
+        if (dumped < 3) {   // evidence for the log: what a reward list looks like
+            uint8_t raw[0x20]{};
+            if (E::safeReadBytes(wArr, raw, sizeof(raw))) {
+                char hex[0x20 * 3 + 1]{};
+                for (int b = 0; b < 0x20; ++b) std::snprintf(hex + b * 3, 4, "%02X ", raw[b]);
+                char line[240]{};
+                std::snprintf(line, sizeof(line), "[ShadesMenu] WeaponPickupMap: pickup 0x%08X rewards=%u matched=%zu | %s",
+                              pickupHash, (unsigned)wCnt, found.size(), hex);
+                shviLog(line);
+                ++dumped;
+            }
+        }
+        for (uint32_t w : found) {
+            auto it = g_weaponToPickup.find(w);
+            if (it == g_weaponToPickup.end() || (int)found.size() < it->second.weapons)
+                g_weaponToPickup[w] = WeaponPickupRef{ pickupHash, (int)found.size() };
+        }
+    }
+    char line[160]{};
+    std::snprintf(line, sizeof(line), "[ShadesMenu] WeaponPickupMap: %zu of %zu weapons have a ground pickup (%d weapon pickups read)",
+                  g_weaponToPickup.size(), want.size(), weaponPickups);
+    shviLog(line);
+}
+
+int dropWeaponPickupAtPlayer(uint32_t weaponHash, const std::vector<uint32_t>& allWeaponHashes, Vec3 pPos, float pHeading,
+                             int& weaponsInPickup) {
+    weaponsInPickup = 0;
+    if (g_weaponMapFor == 0 || g_weaponMapFor != allWeaponHashes.size() || g_weaponToPickup.empty())
+        buildWeaponPickupMap(allWeaponHashes);
+    auto it = g_weaponToPickup.find(weaponHash);
+    if (it == g_weaponToPickup.end()) return 0;
+    uintptr_t base = E::mainModule().base;
+    uintptr_t pickupMgr = 0;
+    const bool engineReady = base && g_sites.lockOk && E::isInMainText(base + kCreatePickupRva) &&
+                             E::safeRead<uintptr_t>(base + kPickupMgrRva, pickupMgr) && pickupMgr >= 0x10000ULL;
+    if (!engineReady) return -1;
+    using CreatePickupFn = uintptr_t(__fastcall*)(uintptr_t, uint32_t, const float*, const float*, uint64_t, uint64_t, void*);
+    auto createFn = reinterpret_cast<CreatePickupFn>(base + kCreatePickupRva);
+    const float rad = pHeading * kDeg2Rad;
+    const float px = pPos.x - std::sin(rad) * 1.1f;
+    const float py = pPos.y + std::cos(rad) * 1.1f;
+    float pz = pPos.z, gz = pz;
+    if (N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ px, py, pz + 2.0f, 0.0f }, 0, &gz) != 0) pz = gz + 0.12f;
+    alignas(16) float pos4[4] = { px, py, pz, 0.0f };
+    alignas(16) float rot4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    alignas(16) uint8_t extBuf[48]{};
+    extBuf[0x20] = 0xFFu;
+    uintptr_t placement = 0;
+    const uint32_t pickupHash = it->second.pickup;
+    withGameLockSafe([&]() {
+        placement = createFn(pickupMgr, pickupHash, pos4, rot4, 0x1000000ULL, 0ULL, extBuf);
+    });
+    if (placement == 0) return -1;
+    trackSpawnedPickup(placement);
+    weaponsInPickup = it->second.weapons;
+    char line[160]{};
+    std::snprintf(line, sizeof(line), "[ShadesMenu] WeaponPickup: weapon 0x%08X -> pickup 0x%08X (%d weapons in it) dropped",
+                  weaponHash, pickupHash, weaponsInPickup);
+    shviLog(line);
+    return 1;
 }
 
 bool handleAction(ActionId act, ShadesState& s, Ped playerPed, Vehicle veh, Vec3 pPos, float pHeading) {
@@ -2060,6 +2174,28 @@ bool enqueuePedSpawnByKey64(uint64_t key64, const std::string& label, Vec3 pos, 
         rec.label = label;
     }
     g_sceneQueue.push_back(SceneSpawnRequest{ 1, rec, pos, headingDeg, tag, cb });
+    return true;
+}
+
+// Map buildings (Content Drawer "Buildings"): their archetypes are type-1 model infos like props, but they come from
+// the map's .ytyp files, so callers pass the exact 64-bit key read from the game's Building pool. Fails (false)
+// when that map area isn't loaded and the game has no streaming slot for the key.
+bool enqueueSceneObjectByKey64(uint64_t key64, uint32_t hash32, const std::string& label, Vec3 pos, float headingDeg, int tag, SceneSpawnCb cb) {
+    if (key64 == 0ULL || g_sceneQueue.size() >= 64) return false;
+    uint32_t sp = 0;
+    if (!lookupStreamPackedId(key64, sp) || sp == 0) {
+        char lbuf[160]{};
+        std::snprintf(lbuf, sizeof(lbuf), "[ShadesMenu] Spawner: enqueueSceneObjectByKey64 NOT LOADED key=0x%llX ('%s')",
+            static_cast<unsigned long long>(key64), label.c_str());
+        shviLog(lbuf);
+        return false;
+    }
+    ModelRec rec{};
+    rec.key64 = key64;
+    rec.hash32 = hash32;
+    rec.packed = sp;
+    rec.label = label;
+    g_sceneQueue.push_back(SceneSpawnRequest{ 3, std::move(rec), pos, headingDeg, tag, cb });
     return true;
 }
 

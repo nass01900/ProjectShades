@@ -1,0 +1,7 @@
+; The three native-call exports Heavy Weight needs. ViceHook and ScriptHookVI export them with the same
+; names and signatures, so the addon is linked against ScriptHookVI.dll instead of ViceHook.dll.
+LIBRARY ScriptHookVI.dll
+EXPORTS
+    nativeInit
+    nativePush64
+    nativeCall

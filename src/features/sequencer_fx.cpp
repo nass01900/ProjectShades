@@ -7,6 +7,7 @@
 #include "features/sequencer_fx.h"
 #include "features/sequencer_bridge.h"
 #include "engine/scene_log.h"
+#include "engine/math_utils.h"
 #include "engine/script_ctx.h"
 #include "native_caller.h"
 #include "natives.h"
@@ -101,32 +102,55 @@ float wrapNear(float v, float ref) {
 // ============================================================================
 // Guard
 // ============================================================================
+// Re-entrant on one thread (an inner Guard on a thread that already holds the lock just counts depth), timed with
+// QueryPerformanceCounter (GetTickCount64 has ~16 ms granularity, so "4000 us" used to wait 0 or 16 ms: frame
+// stutter, or the Sequencer panel skipping frames). A holder that vanished without unlocking (SEH fault on this
+// thread: depth says we are not inside a Guard, yet we own it) or one held > 1.5 s by another thread is reclaimed.
+namespace {
+thread_local int t_guardDepth = 0;
+double guardNowUs() {
+    static const double inv = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f.QuadPart > 0 ? 1e6 / static_cast<double>(f.QuadPart) : 0.1; }();
+    LARGE_INTEGER c{}; QueryPerformanceCounter(&c);
+    return static_cast<double>(c.QuadPart) * inv;
+}
+} // namespace
+
 Guard::Guard(int maxWaitUs) noexcept {
     const DWORD me = GetCurrentThreadId();
-    const uint64_t t0 = GetTickCount64();
+    if (t_guardDepth > 0) {
+        if (g_lockFlag.load(std::memory_order_acquire) && g_lockOwner.load(std::memory_order_relaxed) == me) {
+            ++t_guardDepth;           // nested on the owning thread
+            m_ok = true;
+            m_nested = true;
+            return;
+        }
+        t_guardDepth = 0;             // our outer Guard was stolen (held > 1.5 s): start over
+    }
+    const double t0 = guardNowUs();
+    const double budget = static_cast<double>(std::max(0, maxWaitUs));
     int spins = 0;
     for (;;) {
         bool expected = false;
         if (g_lockFlag.compare_exchange_weak(expected, true, std::memory_order_acquire)) {
             g_lockOwner.store(me, std::memory_order_relaxed);
             g_lockSince.store(GetTickCount64(), std::memory_order_relaxed);
+            t_guardDepth = 1;
             m_ok = true;
             return;
         }
         const DWORD own = g_lockOwner.load(std::memory_order_relaxed);
         const uint64_t since = g_lockSince.load(std::memory_order_relaxed);
-        // Same thread already "holds" it: that holder was aborted by an SEH fault (we never nest Guards).
-        // Another thread holding it for > 1.5 s: same story. Reclaim instead of freezing the game.
         if (own == me || (since != 0 && GetTickCount64() - since > 1500)) {
             g_lockOwner.store(me, std::memory_order_relaxed);
             g_lockSince.store(GetTickCount64(), std::memory_order_relaxed);
             g_lockSteals.fetch_add(1, std::memory_order_relaxed);
+            t_guardDepth = 1;
             m_ok = true;
             return;
         }
-        if (++spins > 64) {
-            if ((GetTickCount64() - t0) * 1000ull >= static_cast<uint64_t>(std::max(0, maxWaitUs))) return;
-            SwitchToThread();
+        if (++spins > 48) {
+            if (guardNowUs() - t0 >= budget) return;
+            if (spins > 400) Sleep(0); else SwitchToThread();
         } else {
             YieldProcessor();
         }
@@ -135,14 +159,21 @@ Guard::Guard(int maxWaitUs) noexcept {
 
 Guard::~Guard() noexcept {
     if (!m_ok) return;
+    if (m_nested) {
+        if (t_guardDepth > 1) --t_guardDepth;
+        return;
+    }
+    t_guardDepth = 0;
     if (g_lockOwner.load(std::memory_order_relaxed) != GetCurrentThreadId()) return;   // stolen from us
     g_lockOwner.store(0, std::memory_order_relaxed);
     g_lockSince.store(0, std::memory_order_relaxed);
     g_lockFlag.store(false, std::memory_order_release);
 }
 
+PathView   g_path;
 Sequence&  seq() { return g_seq; }
 Transport& transport() { return g_tp; }
+const PathView& pathView() { return g_path; }
 void       markDirty() { g_rev.fetch_add(1, std::memory_order_relaxed); }
 uint32_t   revision() { return g_rev.load(std::memory_order_relaxed); }
 
@@ -997,6 +1028,20 @@ int      g_autoKeyTick = 0;
 std::vector<AnimRun> g_animRuns;
 std::vector<int>     g_animTouched;          // uids the sequencer animated (restored on stop)
 std::unordered_map<int, XformOut> g_lastApplied;
+// Bound items the user moved by hand while stopped and has not keyed yet. While an item is here, scrubbing / stepping
+// does NOT snap it back to the keyed pose (UE drops such moves silently, which reads as "the Sequencer ignores me");
+// it is cleared by keying it, Esc (DropUnkeyed) or Play (then the keys win, with a toast).
+std::unordered_map<int, int> g_unkeyed;   // uid -> frame it was noticed at
+std::unordered_map<int, uint32_t> g_editsSeen;   // uid -> the item's hand-edit count when the Sequencer last placed / keyed it
+
+bool poseMoved(const XformOut& applied, const SB::ItemInfo& cur) {
+    for (int i = 0; i < 3; ++i) {
+        if (std::fabs(applied.pos[i] - cur.pos[i]) > 0.03f) return true;
+        if (std::fabs(wrapNear(cur.rot[i], applied.rot[i]) - applied.rot[i]) > 0.5f) return true;
+    }
+    if ((applied.mask & 0xC0) && (std::fabs(applied.scale[0] - cur.scale[0]) > 0.005f || std::fabs(applied.scale[1] - cur.scale[1]) > 0.005f)) return true;
+    return false;
+}
 std::vector<int>     g_scaleRefused;         // uids whose scale key was refused (toast once per playback)
 bool     g_timeScaleActive = false;          // we changed the world time scale (restore 1.0 when done)
 float    g_timeScaleLast = 1.0f;
@@ -1261,6 +1306,8 @@ void doCaptureCommands(const std::vector<Cmd>& cmds, std::vector<std::string>& t
                 std::memcpy(xo.rot, info.rot, sizeof(xo.rot));
                 xo.scale[0] = info.scale[0]; xo.scale[1] = info.scale[1];
                 g_lastApplied[uid] = xo;
+                g_unkeyed.erase(uid);
+                g_editsSeen[uid] = info.userEdits;
                 char tb[96]; std::snprintf(tb, sizeof(tb), "Sequencer: keyed %s @ %04d", t->name, c.frame);
                 toasts.emplace_back(tb);
                 break;
@@ -1303,6 +1350,11 @@ void doCaptureCommands(const std::vector<Cmd>& cmds, std::vector<std::string>& t
                 break;
             }
             case CmdType::AddTracksForItem: {
+                int atFrame = c.frame;
+                if (atFrame < 0) {   // dropped from the Outliner: key at the playhead
+                    Guard pg(2500);
+                    atFrame = pg ? static_cast<int>(std::lround(std::max(0.0f, g_tp.frame))) : 0;
+                }
                 SB::ItemInfo info;
                 if (c.uid <= 0 || !SB::getItem(c.uid, info)) { toasts.emplace_back("Sequencer: that item is no longer in the scene"); break; }
                 const int want = c.param & (kAddXform | kAddVis | kAddAnim);
@@ -1334,7 +1386,7 @@ void doCaptureCommands(const std::vector<Cmd>& cmds, std::vector<std::string>& t
                         else {
                             std::snprintf(nm, sizeof(nm), "%.36s - Visible", info.label);
                             if (Track* t = addTrack(TrackType::Visibility, nm, c.uid)) {
-                                setKey(t->ch[0], c.frame, info.visible ? 1.0f : 0.0f, Interp::Constant, false);
+                                setKey(t->ch[0], atFrame, info.visible ? 1.0f : 0.0f, Interp::Constant, false);
                                 g_tp.selTrackId = t->id;
                                 ++added;
                             } else why = "track limit reached";
@@ -1351,7 +1403,7 @@ void doCaptureCommands(const std::vector<Cmd>& cmds, std::vector<std::string>& t
                     }
                 }
                 if (keyXformTrack) {
-                    Cmd k; k.type = CmdType::KeyTransformFromItem; k.trackId = keyXformTrack; k.frame = c.frame;
+                    Cmd k; k.type = CmdType::KeyTransformFromItem; k.trackId = keyXformTrack; k.frame = atFrame;
                     std::vector<Cmd> one{ k };
                     g_inNestedCmd = true;
                     doCaptureCommands(one, toasts);
@@ -1383,6 +1435,18 @@ void doCaptureCommands(const std::vector<Cmd>& cmds, std::vector<std::string>& t
             case CmdType::StopAndRestore:
                 restoreTouchedAnims();
                 break;
+            case CmdType::DropUnkeyed: {
+                int n = 0;
+                for (auto it = g_unkeyed.begin(); it != g_unkeyed.end();) {
+                    if (c.uid == 0 || it->first == c.uid) { g_lastApplied.erase(it->first); it = g_unkeyed.erase(it); ++n; }
+                    else ++it;
+                }
+                if (n > 0) {
+                    toasts.emplace_back(n == 1 ? "Sequencer: unkeyed move reverted to the keyed pose" : "Sequencer: unkeyed moves reverted to the keyed poses");
+                    SL::event("SEQ", "unkeyed moves dropped n=%d", n);
+                }
+                break;
+            }
         }
     }
 }
@@ -1424,6 +1488,15 @@ void tick(const TickCtx& ctx) {
     int fps = 30;
     bool frameChanged = false;
     bool publishItems = false;
+    static std::vector<float>   s_pathW, s_pathKeyW;      // world x,y,z triples (path samples / keys)
+    static std::vector<int>     s_pathKeyF;
+    static std::vector<uint8_t> s_pathKeySel;
+    static int      s_pathTrack = -1;
+    static uint32_t s_pathRev = 0;
+    static PathView s_pv;
+    int   pathTrack = 0;
+    bool  pathCam = false;
+    float pathHead[3]{};
 
     // Real elapsed time (the script tick rate varies); clamped so a hitch never jumps the playhead far.
     static LARGE_INTEGER s_qpf{}, s_last{};
@@ -1470,6 +1543,7 @@ void tick(const TickCtx& ctx) {
                 r.attached = s.attached;
                 r.pending = s.pending;
                 r.visible = s.visible;
+                r.unkeyed = g_unkeyed.count(s.uid) != 0;
                 r.scale[0] = std::isfinite(s.scale[0]) ? s.scale[0] : 1.0f;
                 r.scale[1] = std::isfinite(s.scale[1]) ? s.scale[1] : 1.0f;
                 std::snprintf(r.label, sizeof(r.label), "%s", s.label);
@@ -1485,7 +1559,9 @@ void tick(const TickCtx& ctx) {
         const float prev = tp.frame;
         if (tp.playing) {
             const float dt = realDt;
-            float nf = tp.frame + dt * static_cast<float>(fps) * (tp.dir >= 0 ? 1.0f : -1.0f);
+            if (!std::isfinite(tp.playRate)) tp.playRate = 1.0f;
+            const float rate = std::clamp(tp.playRate, 0.1f, 4.0f);
+            float nf = tp.frame + dt * static_cast<float>(fps) * rate * (tp.dir >= 0 ? 1.0f : -1.0f);
             const float s0 = static_cast<float>(q.startFrame), e0 = static_cast<float>(q.endFrame);
             if (tp.dir >= 0) {
                 if (nf < s0) nf = s0;
@@ -1520,6 +1596,47 @@ void tick(const TickCtx& ctx) {
 
         const int camId = activeCameraTrack(frame);
         if (camId) evalCamera(camId, frame, pose);
+
+        // Motion path of the selected camera / transform track: the dense curve is re-sampled only when the data
+        // changes, the key markers (selection) and the playhead every tick. Pure math, no natives.
+        pathTrack = 0;
+        if (tp.showPath && ctx.menuOpen) {
+            const Track* pt = findTrack(tp.selTrackId);
+            if (pt && (pt->type == TrackType::Camera || pt->type == TrackType::Transform) &&
+                !pt->ch[0].keys.empty() && !pt->ch[1].keys.empty() && !pt->ch[2].keys.empty()) {
+                pathTrack = pt->id;
+                pathCam = pt->type == TrackType::Camera;
+                if (s_pathTrack != pt->id || s_pathRev != revision()) {
+                    s_pathTrack = pt->id;
+                    s_pathRev = revision();
+                    int f0 = kMaxFrame, f1 = -kMaxFrame;
+                    for (int c = 0; c < 3; ++c) {
+                        f0 = std::min(f0, pt->ch[c].keys.front().frame);
+                        f1 = std::max(f1, pt->ch[c].keys.back().frame);
+                    }
+                    const int n = std::clamp(f1 - f0 + 1, 2, kPathMax);
+                    s_pathW.clear();
+                    for (int i = 0; i < n; ++i) {
+                        const float f = static_cast<float>(f0) + static_cast<float>(f1 - f0) * static_cast<float>(i) / static_cast<float>(n - 1);
+                        for (int c = 0; c < 3; ++c) s_pathW.push_back(evalCurve(pt->ch[c], f, 0.0f));
+                    }
+                }
+                s_pathKeyF.clear(); s_pathKeySel.clear(); s_pathKeyW.clear();
+                for (int c = 0; c < 3; ++c) {
+                    for (const auto& k : pt->ch[c].keys) {
+                        auto itf = std::lower_bound(s_pathKeyF.begin(), s_pathKeyF.end(), k.frame);
+                        const size_t at = static_cast<size_t>(itf - s_pathKeyF.begin());
+                        if (itf != s_pathKeyF.end() && *itf == k.frame) { if (k.selected) s_pathKeySel[at] = 1; continue; }
+                        if (s_pathKeyF.size() >= static_cast<size_t>(kPathKeysMax)) continue;
+                        s_pathKeyF.insert(itf, k.frame);
+                        s_pathKeySel.insert(s_pathKeySel.begin() + static_cast<std::ptrdiff_t>(at), k.selected ? 1 : 0);
+                    }
+                }
+                for (int kf : s_pathKeyF)
+                    for (int c = 0; c < 3; ++c) s_pathKeyW.push_back(evalCurve(pt->ch[c], static_cast<float>(kf), 0.0f));
+                for (int c = 0; c < 3; ++c) pathHead[c] = evalCurve(pt->ch[c], frame, 0.0f);
+            }
+        }
 
         float fade = 0.0f;
         for (const auto& t : q.tracks) {
@@ -1639,6 +1756,20 @@ void tick(const TickCtx& ctx) {
         g_animRuns.erase(std::remove_if(g_animRuns.begin(), g_animRuns.end(), [&](const AnimRun& r) { return gone(r.uid); }), g_animRuns.end());
         g_scaleRefused.erase(std::remove_if(g_scaleRefused.begin(), g_scaleRefused.end(), gone), g_scaleRefused.end());
     }
+    if (playing && !g_unkeyed.empty()) {
+        // Play: the keys win. Say which hand moves were not keyed (they are dropped, not silently lost)
+        std::string names;
+        int n = 0;
+        for (const auto& [uid, f] : g_unkeyed) {
+            SB::ItemInfo cur;
+            if (n < 3 && SB::getItem(uid, cur)) { if (!names.empty()) names += ", "; names += cur.label; }
+            ++n;
+        }
+        toasts.emplace_back("Sequencer: unkeyed move" + std::string(n == 1 ? " on " : "s on ") + (names.empty() ? std::string("items") : names) +
+                            " dropped by Play - key it (K) before playing");
+        SL::event("SEQ", "play dropped %d unkeyed move(s)", n);
+        g_unkeyed.clear();
+    }
     for (auto& xo : xforms) {
         // Channels without keys keep the item's current value (deleting Location.Y keys never teleports to y = 0)
         if ((xo.mask & 0x3F) != 0x3F || (xo.mask & 0xC0) != 0xC0) {
@@ -1652,6 +1783,32 @@ void tick(const TickCtx& ctx) {
             if (!(xo.mask & (1u << kXfScaleZ)))  xo.scale[1] = cur.scale[1];
         }
         if (!sane3(xo.pos) || !isFinite3(xo.rot)) continue;
+        // Hand-moved while stopped and not keyed yet: hold the user's pose instead of snapping back on a scrub
+        // (only a real hand edit counts: physics settling or a drifting live NPC never holds the pose)
+        SB::ItemInfo cur;
+        const bool haveCur = SB::getItem(xo.uid, cur);
+        if (!playing) {
+            auto la = g_lastApplied.find(xo.uid);
+            auto es = g_editsSeen.find(xo.uid);
+            const bool handEdited = haveCur && es != g_editsSeen.end() && es->second != cur.userEdits;
+            if (la != g_lastApplied.end() && haveCur && !cur.pending && !cur.attached && handEdited) {
+                if (poseMoved(la->second, cur)) {
+                    if (g_unkeyed.find(xo.uid) == g_unkeyed.end()) {
+                        g_unkeyed[xo.uid] = static_cast<int>(std::lround(frame));
+                        if (!autoKey) {
+                            char tb[160];
+                            std::snprintf(tb, sizeof(tb), "Sequencer: %s moved - press Key (K) to keep it at the frame you want (Esc reverts, Play drops it)", cur.label);
+                            toasts.emplace_back(tb);
+                        }
+                        SL::event("SEQ", "unkeyed move uid=%d at frame %d", xo.uid, static_cast<int>(std::lround(frame)));
+                    }
+                } else {
+                    g_unkeyed.erase(xo.uid);   // moved back onto its keyed pose
+                    g_editsSeen[xo.uid] = cur.userEdits;
+                }
+            }
+            if (g_unkeyed.count(xo.uid)) continue;
+        }
         auto it = g_lastApplied.find(xo.uid);
         bool same = false, sameScale = false;
         if (it != g_lastApplied.end()) {
@@ -1676,7 +1833,10 @@ void tick(const TickCtx& ctx) {
                 SL::event("SEQ", "scale key refused uid=%d", xo.uid);
             }
         }
-        if (applied) g_lastApplied[xo.uid] = xo;
+        if (applied) {
+            g_lastApplied[xo.uid] = xo;
+            if (haveCur) g_editsSeen[xo.uid] = cur.userEdits;
+        }
     }
     for (const auto& vo : visOuts) SB::setItemVisible(vo.uid, vo.visible);
     if (stoppedNow) g_scaleRefused.clear();
@@ -1689,6 +1849,9 @@ void tick(const TickCtx& ctx) {
             if (!SB::getItem(uid, info) || info.attached || info.pending) continue;
             auto it = g_lastApplied.find(uid);
             if (it == g_lastApplied.end()) continue;
+            // Auto Key only keys hand edits (not physics settling / a live NPC walking off)
+            auto es = g_editsSeen.find(uid);
+            if (es != g_editsSeen.end() && es->second == info.userEdits) continue;
             bool moved = false;
             for (int i = 0; i < 3; ++i) {
                 if (std::fabs(it->second.pos[i] - info.pos[i]) > 0.01f || std::fabs(wrapNear(info.rot[i], it->second.rot[i]) - it->second.rot[i]) > 0.2f) moved = true;
@@ -1756,10 +1919,35 @@ void tick(const TickCtx& ctx) {
     }
     g_wasPlaying = playing;
 
+    // ---------------- 6b. Project the motion path (host view matrix, no game natives) ----------------
+    s_pv.trackId = 0;
+    if (pathTrack) {
+        float vp[16]{};
+        if (shviGetRenderViewProj(vp)) {
+            namespace M = shades::math;
+            auto proj = [&](const float* w, float& ox, float& oy) -> bool {
+                M::Vec3 p{ w[0], w[1], w[2], 0.0f };
+                return std::isfinite(w[0]) && std::isfinite(w[1]) && std::isfinite(w[2]) && M::worldToScreenNorm(vp, p, ox, oy);
+            };
+            s_pv.trackId = pathTrack;
+            s_pv.camera = pathCam;
+            s_pv.n = std::min(kPathMax, static_cast<int>(s_pathW.size() / 3));
+            for (int i = 0; i < s_pv.n; ++i) s_pv.ok[i] = proj(&s_pathW[static_cast<size_t>(i) * 3], s_pv.x[i], s_pv.y[i]) ? 1 : 0;
+            s_pv.nk = std::min(kPathKeysMax, static_cast<int>(s_pathKeyF.size()));
+            for (int i = 0; i < s_pv.nk; ++i) {
+                s_pv.kok[i] = proj(&s_pathKeyW[static_cast<size_t>(i) * 3], s_pv.kx[i], s_pv.ky[i]) ? 1 : 0;
+                s_pv.ksel[i] = s_pathKeySel[static_cast<size_t>(i)];
+                s_pv.kframe[i] = s_pathKeyF[static_cast<size_t>(i)];
+            }
+            s_pv.headOk = proj(pathHead, s_pv.hx, s_pv.hy);
+        }
+    }
+
     // ---------------- 7. Publish status ----------------
     {
         Guard g(2500);
         if (g) {
+            g_path = s_pv;
             g_tp.camLive = camLive;
             g_tp.camScript = camScript;
             g_tp.liveCamTrackId = pose.valid ? pose.trackId : 0;
@@ -1793,6 +1981,8 @@ void shutdown() {
     g_animRuns.clear();
     g_animTouched.clear();
     g_lastApplied.clear();
+    g_unkeyed.clear();
+    g_editsSeen.clear();
     g_scaleRefused.clear();
 }
 

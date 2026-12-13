@@ -1,4 +1,6 @@
 #pragma once
+#include <unordered_map>
+#include <cstdint>
 
 #include "state.h"
 #include "native_caller.h"
@@ -25,5 +27,11 @@ void shutdown();
 
 // True while a game script thread with this name hash is alive (safe engine read; ~0.05 ms).
 bool isScriptRunning(uint32_t scriptHash);
+
+// Name hashes of every live game script thread (value = thread state, always < 4).
+void runningScripts(std::unordered_map<uint32_t, uint8_t>& out);
+
+// The game's script thread slots: how many exist and how many are free (for launch diagnostics).
+void scriptThreadSlots(int& total, int& freeSlots);
 
 } // namespace shades::features::telemetry

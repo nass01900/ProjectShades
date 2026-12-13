@@ -1,11 +1,13 @@
-# SHADES MENU v2.5
+# SHADES MENU v2.6
 
 **An all-in-one GTA VI mod menu, live engine tuner, and UE5-style Scene Creator Studio — powered by ScriptHookVI & DirectRAGE.**
 
 > [!WARNING]
 > **Early Build Disclaimer:** ShadesMenu is currently in a **very early build**. With the sheer number of options packed into the menu, some features may not work as intended or may behave unexpectedly. A lot of systems are actively being worked on for upcoming hotfixes as we speak—especially upgrading and polishing the **Scene Creator Studio** to make it even better. That said, there are already **way more than enough working features** here to completely break the game, mess around, and have a blast!
 
-> **New in v2.5.0:** Cinematic Sequencer, Simple/Advanced mode, Feature Guard crash isolation, Encounters & Side Content launcher, Map Pins, Water FX kit, sharper asset previews and 25+ new rage.tools options. See [CHANGELOG.md](CHANGELOG.md).
+> **New in v2.6.0:** Body Shape Pro and the Body Shaper Engine, Vehicle Customizer v2, Lua scripts, hosted addons (Heavy Weight), Sequencer v2 with full controller support in the Scene Studio, placeable real water, Terrain Sculpt, a Buildings catalog, automatic save backups and a rebuilt Give Weapons. Many of the new features are marked Experimental. See [CHANGELOG.md](CHANGELOG.md).
+
+> **Licence:** free for noncommercial use. You can fork and modify ShadesMenu, but you cannot sell it or remove the copyright notice. See [LICENSE](LICENSE).
 
 > **One-click download, extract & play.** Every release ships as a single all-in-one `.zip` bundled with ScriptHookVI, the compiled `ShadesMenu.asi`, external catalogs, 26k+ object/MLO data packs, and sample macros.
 
@@ -60,6 +62,7 @@ A dedicated **4-zone UE5-style director UI** built right into the DX12 overlay:
 - **Atmosphere & Audio:** **168 weathers**, **4,564 timecycle modifiers**, **143 radio stations** (including hidden stations), Flood World (live sea-level & wave control), and Freeze Nearby World.
 - **Sandbox & Fun Modes:** **Arthur Morgan & Horse Mode** (rideable/morphable horse, whistle summon, Dead Eye slow-mo, greet/antagonize, custom `.wav` voice pack support), **Zombie Apocalypse & Horde**, **Chaos Mode**, Tornado Vortex, World Zero-G, and Drive-in-Air.
 - **`.ms` Macro Engine:** Automate multi-step sequences with built-in sample macros (`tactical_starter.ms`, `vice_city_flood.ms`) + **145 mission launchers**.
+- **Lua Scripts (World → Lua Scripts):** Drop `.lua` files in `scripts\ShadesScripts\lua\` and run, stop or reload them from the menu. Each script gets its own Lua 5.4 state with a trimmed standard library (no file, OS or package access) with `wait(ms)`, `toast()`, `log()`/`print()`, `player_ped()`, `player_pos()`, `now()`, `joaat()` and `native(hash, ...)` (plus `native_float/bool/entity/vec3`). Natives the game build doesn't have are refused, a crashing native call is blocked, and a script that loops without `wait()` (about 5M instructions or 100 ms in one go) is stopped instead of freezing the game. Scripts can call any game native through `native()`, so they are as trusted as an `.asi`: only run scripts you trust. Sample: `samples\lua\hello.lua`.
 
 ### DX12 UI & Dual-Layer CrashShield
 - **CrashShield:** Per-subsystem SEH isolation (`/EHa` stack-unwinding safe) + pattern-verified engine VEH guards with automatic per-module quarantine so faults don't crash your session.
@@ -86,7 +89,7 @@ Requires **Visual Studio 2022 Build Tools** (x64 MSVC) and the **ScriptHookVI SD
 Builds a single ready-to-launch `release\ShadesMenu-<version>.zip` containing ScriptHookVI, `ShadesMenu.asi`, `ShadesCatalog.json`, `ShadesData\*.spack`, `ShadesScripts\*.ms`, and `INSTALL.txt`:
 
 ```powershell
-.\package_release.ps1 -Version v2.5.0
+.\package_release.ps1 -Version v2.6.0
 ```
 
 ### Optional Data & Audio Tools
@@ -97,3 +100,17 @@ Builds a single ready-to-launch `release\ShadesMenu-<version>.zip` containing Sc
 
 ## Credits
 - **ScriptHookVI & Nod Renderer SDK:** Travers (MIT License)
+- **Lua 5.4:** Lua.org, PUC-Rio (MIT License), vendored in `third_party/lua`
+- **Lua script runner design** (one state per script, coroutine `wait`, per-resume instruction budget, trimmed standard library) inspired by [SixM](https://github.com/CodingRule/SixM) (MIT License); no SixM code is included
+- **Kerosene** by ACDevkit and the Kerosene contributors (MIT License): Body Shape Pro, Player+, Police & Service Vehicles, Teleport Landing, Wear Their Look and Wardrobe 2 are ports of Kerosene 0.11 features, and the addon host runs addons written for Kerosene's addon API
+- **Heavy Weight** by sweetbellly (GPL-3.0): shipped as a separate addon in `addons/heavy-weight`, ported to ScriptHookVI for ShadesMenu
+- **VISE** (letilav0), **ViceHook** (0x000NULL), **Pocket-iOS for GTA VI** (FaZeBuns), **rage.tools**, **GTA VI NativeDB** (modpapi) and **gtadb.org** for research, headers and data
+- Full list and licence texts: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+
+## Licence
+ShadesMenu is **source-available**, under the [PolyForm Noncommercial License 1.0.0](LICENSE). In short:
+- You may use it, read the code, fork it, change it and share your version, for any noncommercial purpose.
+- You must keep the `Required Notice` copyright line and the licence with every copy, changed or not.
+- You may not sell it, paywall it, or ship it inside a paid product or service.
+
+The vendored Lua sources, the Kerosene SDK headers and the Heavy Weight addon keep their own licences (MIT, MIT and GPL-3.0).

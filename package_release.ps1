@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "v2.5.0",
+    [string]$Version = "v2.6.0",
     [string]$ScriptHookDir = "",
     [switch]$SkipBuild
 )
@@ -68,6 +68,42 @@ if (Test-Path $macrosSrc) {
     Get-ChildItem $macrosSrc -Filter "*.ms" | Copy-Item -Destination $macrosStage -Force
 }
 
+# Sample Lua scripts come from the repo (the deployed folder may hold the user's own scripts)
+$luaStage = Join-Path $macrosStage "lua"
+New-Item -ItemType Directory -Force -Path $luaStage | Out-Null
+Get-ChildItem (Join-Path $root "samples\lua") -Filter "*.lua" -ErrorAction SilentlyContinue | Copy-Item -Destination $luaStage -Force
+
+# Empty Hash Check Override list (comment header only); the menu also writes it on first start if missing
+$configStage = Join-Path $scriptsStage "config"
+New-Item -ItemType Directory -Force -Path $configStage | Out-Null
+Copy-Item (Join-Path $root "samples\config\hash_overrides.txt") -Destination $configStage -Force -ErrorAction SilentlyContinue
+
+# ShadesData text lists (locations, peds, vehicles, weapons, scenarios) and their licence notes come from the repo
+Get-ChildItem (Join-Path $root "samples\ShadesData") -File -ErrorAction SilentlyContinue | Copy-Item -Destination $dataStage -Force
+
+# Hosted addon: Heavy Weight (GPL-3.0). Its DLL comes from the addon build; its licence files, source and stock
+# settings come from the repo, never from the deployed folder (that one holds the user's own state and settings).
+$hwDll = Join-Path $root "build\addons\HeavyWeight.dll"
+if (Test-Path $hwDll) {
+    $addonStage = Join-Path $scriptsStage "ShadesAddons"
+    $hwStage    = Join-Path $addonStage "heavy-weight"
+    New-Item -ItemType Directory -Force -Path $hwStage | Out-Null
+    Copy-Item $hwDll -Destination (Join-Path $addonStage "HeavyWeight.dll") -Force
+    $hwSrc = Join-Path $root "addons\heavy-weight"
+    Get-ChildItem (Join-Path $hwSrc "settings") -File | Copy-Item -Destination $hwStage -Force
+    foreach ($f in "LICENSE", "LICENCES.txt", "CREDITS.txt", "README.md", "heavy_weight.cpp", "heavy_weight.upstream-0.25.0.cpp.txt", "shades_shim.cpp") {
+        Copy-Item (Join-Path $hwSrc $f) -Destination $hwStage -Force
+    }
+} else {
+    Write-Warning "HeavyWeight.dll not found at $hwDll (run addons\build_addons.ps1); the zip will not include the addon."
+}
+
+# ShadesMenu's own licence and the third-party notices
+foreach ($f in "LICENSE", "THIRD_PARTY_NOTICES.md") {
+    $p = Join-Path $root $f
+    if (Test-Path $p) { Copy-Item $p -Destination (Join-Path $stageDir ("ShadesMenu-" + $f)) -Force }
+}
+
 # 3. Clean consumer INSTALL.txt
 @"
 ====================================================================
@@ -86,6 +122,13 @@ INCLUDED:
   - scripts\ShadesCatalog.json      (Peds, Vehicles, Weapons, Wardrobe, Tattoos, Missions)
   - scripts\ShadesData\*.spack      (26k+ Objects, 1,357 MLOs, 4,564 Timecycles, Attachments)
   - scripts\ShadesScripts\*.ms      (Sample macros: tactical_starter.ms, vice_city_flood.ms)
+  - scripts\ShadesScripts\lua\*.lua (Sample Lua script: hello.lua - World > Lua Scripts)
+  - scripts\ShadesData\*.txt        (Teleport locations and model name lists; add your own lines)
+  - scripts\ShadesAddons\           (Heavy Weight addon, GPL-3.0, source and licence beside it)
+
+LICENCE:
+  ShadesMenu is free for noncommercial use (PolyForm Noncommercial 1.0.0, see ShadesMenu-LICENSE).
+  It may not be sold or bundled into anything paid. Third-party parts: ShadesMenu-THIRD_PARTY_NOTICES.md.
 
 CONTROLS:
   Open / Close Menu  : F4 / Insert  |  Controller: RB + D-Pad Left

@@ -9,4 +9,10 @@ namespace shades::data {
 // Returns false (and writes "Unknown area") when the position is outside every known area.
 bool describeMapPosition(float x, float y, char* out, size_t outSize);
 
+// True when (x, y) lies inside a named land area (a county or anything smaller that is not water).
+bool isLandPosition(float x, float y);
+
+// Box around every named land area.
+void mapBounds(float& minX, float& maxX, float& minY, float& maxY);
+
 } // namespace shades::data

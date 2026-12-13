@@ -13,6 +13,7 @@ extern std::vector<std::string> g_outfitLabels;
 extern std::vector<std::string> g_tattooZoneLabels;
 extern std::vector<std::string> g_tattooItemLabels;
 extern std::vector<std::string> g_morphLabels;
+extern std::vector<std::string> g_locoStyleLabels;   // player walk styles (guarded by g_mutex)
 extern std::vector<std::string> g_animCatLabels;
 extern std::vector<std::string> g_animLabels;
 

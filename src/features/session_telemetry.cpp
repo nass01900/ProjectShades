@@ -176,9 +176,34 @@ static void readActiveScripts(std::unordered_map<uint32_t, uint8_t>& out) {
         uint8_t   state = 0;
         uint32_t  hash = 0;
         if (!E::safeRead<uintptr_t>(t + 0x000, vtbl) || vtbl != expectedVtbl) continue;
+        // Verified 2026-12-11 (GET_NAME_OF_SCRIPT_WITH_THIS_ID -> 0x5E52510, thread create 0x3DEC030):
+        // +0x2B8 = script NAME hash, +0x344 = state (4/5/6 ending, 7 invalid), +0x348 = thread id (0 = free slot).
+        // This used to read +0x348 as the name, so "is X running" never matched anything.
+        uint32_t tid = 0;
+        if (!E::safeRead<uint32_t>(t + 0x348, tid) || tid == 0u) continue;
         if (!E::safeRead<uint8_t>(t + 0x344, state)) continue;
-        if (!E::safeRead<uint32_t>(t + 0x348, hash) || hash == 0u) continue;
-        out[hash] = state;
+        if (!E::safeRead<uint32_t>(t + 0x2B8, hash) || hash == 0u) continue;
+        auto it = out.find(hash);
+        if (it == out.end() || it->second >= 4u) out[hash] = state;   // keep a live copy over an ending one
+    }
+}
+
+// Counts the game's script thread slots and how many are free (id 0), for launch diagnostics.
+static void countThreadSlots(int& total, int& freeSlots) {
+    total = 0; freeSlots = 0;
+    const uintptr_t base = E::mainModule().base;
+    if (!base) return;
+    uintptr_t arrPtr = 0;
+    uint16_t  count  = 0;
+    if (!E::safeRead<uintptr_t>(base + 0x9DF7858, arrPtr) || arrPtr < 0x10000ULL) return;
+    if (!E::safeRead<uint16_t>(base + 0x9DF7860, count) || count == 0) return;
+    if (count > 512u) count = 512u;
+    for (uint16_t i = 0; i < count; ++i) {
+        uintptr_t t = 0;
+        if (!E::safeRead<uintptr_t>(arrPtr + static_cast<uintptr_t>(i) * 8ULL, t) || t < 0x10000ULL) continue;
+        ++total;
+        uint32_t tid = 0;
+        if (E::safeRead<uint32_t>(t + 0x348, tid) && tid == 0u) ++freeSlots;
     }
 }
 
@@ -601,8 +626,17 @@ bool isScriptRunning(uint32_t scriptHash) {
     std::unordered_map<uint32_t, uint8_t> cur;
     readActiveScripts(cur);
     auto it = cur.find(scriptHash);
-    return it != cur.end() && it->second != 2u;   // 2 = killed (slot not yet recycled)
+    return it != cur.end() && it->second < 4u;   // 4/5/6 = ending, 7 = invalid
 }
+
+void runningScripts(std::unordered_map<uint32_t, uint8_t>& out) {
+    readActiveScripts(out);
+    for (auto it = out.begin(); it != out.end();) {
+        if (it->second >= 4u) it = out.erase(it); else ++it;
+    }
+}
+
+void scriptThreadSlots(int& total, int& freeSlots) { countThreadSlots(total, freeSlots); }
 
 void shutdown() {
     std::lock_guard<std::mutex> lk(g_logMtx);

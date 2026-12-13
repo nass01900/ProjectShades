@@ -11,3 +11,11 @@ void tick(shvi::Vehicle veh, bool inVeh, HudSnapshot& snap);
 bool handleAction(ActionId act, ShadesState& s, shvi::Vehicle veh, bool inVeh);
 
 } // namespace shades::features::chopshop
+
+// Vehicle Customizer v2 (features/vehicle_customizer_fx.cpp): mod shop on the game's own part lists.
+namespace shades::features::customizer {
+
+void tick(const ShadesState& s, shvi::Vehicle veh, bool inVeh, HudSnapshot& snap);
+bool handleAction(ActionId act, ShadesState& s, shvi::Vehicle veh, bool inVeh);
+
+} // namespace shades::features::customizer

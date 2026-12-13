@@ -3,8 +3,14 @@
 #include "state.h"
 #include "engine/crash_shield.h"
 #include "engine/scene_log.h"
+#include "engine/dualsense.h"
+#include "engine/rage_engine.h"
 #include "ui/shades_ui.h"
 #include "features/shades_features.h"
+#include "features/phone_fx.h"
+#include "features/vehicle_part_guard.h"
+#include "features/bone_scaler_fx.h"
+#include "features/hash_override_fx.h"
 
 #include <windows.h>
 #include <atomic>
@@ -52,9 +58,13 @@ static void shadesScriptMain() {
     shades::engine::crash_shield::install();
     shades::engine::scene_log::setThreadRole(shades::engine::scene_log::Role::Script);
     shades::engine::scene_log::init(shades::kShadesVersion);
+    // First thing after the log is up: a save with a Random Build 2.0 car on it crashes the game ~3 s after this
+    // point, so the part guards go in before anything else.
+    shades::features::partguard::tick();
 
     shviLog("[ShadesMenu] Boot 1: loadConfigIni");
     shades::loadConfigIni();
+    shades::features::hash_override::reloadList(false);   // scripts\config\hash_overrides.txt (nothing is hooked yet)
     shviLog("[ShadesMenu] Boot 2: initMenuTree (2 MB stack)");
     {
         // Explicit 2 MB stack thread so large menu trees never overflow ScriptHookVI's fiber stack
@@ -94,6 +104,7 @@ static void shadesScriptMain() {
     }
 
     drainAndUnregisterUi();
+    shades::engine::dualsense::shutdown();   // the HID reader thread lives in this module: stop it before unload
     shades::engine::crash_shield::runSlot(shades::engine::crash_shield::Slot::CoreTick, []() {
         shades::features::shutdownRestore();
     });
@@ -116,6 +127,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
                     shades::g_bridge->unregisterUiCallback(&safeOnRenderFrame);
                 }
             }
+            shades::engine::dualsense::emergencyStop();   // no wait under the loader lock
+            // Code patches that send the game into this module (ocean wave direction / fetch): both are no-ops when
+            // the normal shutdown already took them out.
+            shades::engine::rage::restoreOceanWaveHooks();
+            shades::engine::rage::restoreSeaStateLimits();
+            shades::features::phone::emergencyUnhook();   // no-op if shutdown already took the hook out
+            shades::features::bone_scaler::emergencyUnhook();
+            shades::features::partguard::emergencyUnhook();
+            shades::features::hash_override::emergencyUnhook();
             shades::engine::crash_shield::uninstall();
             scriptUnregister(hModule);
         }

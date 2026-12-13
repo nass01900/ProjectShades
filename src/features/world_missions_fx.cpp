@@ -26,6 +26,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <unordered_map>
 
 using namespace shvi;
 namespace N = shvi::natives;
@@ -157,7 +158,7 @@ static void scanMacroFiles() {
     if (names.empty()) names.push_back("(No .ms files in scripts\\ShadesScripts)");
     g_macroPaths = std::move(paths);
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_macroLabels = std::move(names);
     }
 }
@@ -179,7 +180,7 @@ static void rebuildMissionFilter(int chapIdx, int& missionIdxRef) {
     if (labels.empty()) labels.push_back("(No missions)");
     if (missionIdxRef >= (int)labels.size()) missionIdxRef = 0;
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_missionLabels = std::move(labels);
     }
     g_curChap = ci;
@@ -202,7 +203,7 @@ static void rebuildLocFilter(int catIdx, int& locIdxRef) {
     if (labels.empty()) labels.push_back("(No locations)");
     if (locIdxRef >= (int)labels.size()) locIdxRef = 0;
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_locLabels = std::move(labels);
     }
     g_curLocCat = ci;
@@ -217,7 +218,7 @@ static void syncCatalogOnce(ShadesState& s) {
     if (chaps.empty()) chaps.push_back("All");
     if (lcats.empty()) lcats.push_back("All");
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_missionChapLabels = std::move(chaps);
         g_locCatLabels      = std::move(lcats);
     }
@@ -288,7 +289,7 @@ static void stepMacro(ShadesState& s, Ped player, Vehicle veh, bool inVeh, float
             for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             bool on = (v == "1" || v == "on" || v == "true");
             s.godMode = on;
-            { std::lock_guard<std::mutex> lk(g_mutex); g_state.godMode = on; }
+            { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_state.godMode = on; }
         } else if (cmd == "wanted") {
             int lvl = 0; iss >> lvl;
             if (localPed) R::setWantedLevel(localPed, std::clamp(lvl, 0, 5));
@@ -298,22 +299,22 @@ static void stepMacro(ShadesState& s, Ped player, Vehicle veh, bool inVeh, float
                 s.v2WaterOffset = std::clamp(off, -100.0f, 120.0f);
                 R::setWaterHeightOffset(s.v2WaterOffset);
                 g_prevWaterOffset = s.v2WaterOffset;
-                { std::lock_guard<std::mutex> lk(g_mutex); g_state.v2WaterOffset = s.v2WaterOffset; }
+                { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_state.v2WaterOffset = s.v2WaterOffset; }
             }
         } else if (cmd == "seastate") {
             int st = -1;
             if (iss >> st) {
-                s.v2SeaState = std::clamp(st, -1, 12);
+                s.v2SeaState = std::clamp(st, -1, 58);
                 R::setWaterSeaState(s.v2SeaState);
                 g_prevSeaState = s.v2SeaState;
-                { std::lock_guard<std::mutex> lk(g_mutex); g_state.v2SeaState = s.v2SeaState; }
+                { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_state.v2SeaState = s.v2SeaState; }
             }
         } else if (cmd == "fov") {
             float f = 0.0f;
             if ((iss >> f) && std::isfinite(f)) {
                 f = (f <= 0.0f) ? 0.0f : std::clamp(f, 20.0f, 130.0f);
                 s.v2CamFovDeg = f;
-                { std::lock_guard<std::mutex> lk(g_mutex); g_state.v2CamFovDeg = f; }
+                { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_state.v2CamFovDeg = f; }
             }
         } else if (cmd == "time") {
             int h = 12, m = 0; iss >> h >> m;
@@ -393,17 +394,52 @@ static void cancelLaunch() {
     g_launch.phase = LaunchPhase::Idle;
 }
 
+// START_NEW_SCRIPT_WITH_NAME_HASH (0x5ACCC56D14E3983C, handler 0x3DDF420): the same native the game's own scripts use
+// to start other scripts. Second route when the direct start (0x29DE990) gives no thread.
+static uint32_t invokeStartNative(uint32_t hash) {
+    return shvi::invoke<uint32_t>(0x5ACCC56D14E3983Cull, hash, static_cast<void*>(nullptr), 0, 0);
+}
+static uint32_t sehStartNative(uint32_t hash) {
+    __try { return invokeStartNative(hash); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0u; }
+}
+
+// The story mission whose script is running right now (0 = free roam). Uses the live thread list.
+// (The old engine getter at 0x289E1E0 returned a value even in free roam, so every launch was told
+//  "a story mission is running".)
+static uint32_t activeStoryMission() {
+    std::unordered_map<uint32_t, uint8_t> live;
+    telemetry::runningScripts(live);
+    if (live.empty()) return 0u;
+    for (const auto& m : catalog::missions()) {
+        if (m.scriptHash != 0u && live.count(m.scriptHash)) return m.scriptHash;
+    }
+    return 0u;
+}
+
 static void startLaunchedScript(ULONGLONG now) {
     SL::setRiskNote(kRiskKind, g_launch.hash, g_launch.name.c_str());
     g_launch.riskSet = true;
-    const uint32_t tid = R::startScriptByHash(g_launch.hash);
+    const int progState = R::scriptProgramState(g_launch.hash);
+    uint32_t tid = R::startScriptByHash(g_launch.hash);
+    const char* route = "direct";
+    if (tid == 0u && shviIsNativeAvailable(0x5ACCC56D14E3983Cull)) {
+        tid = sehStartNative(g_launch.hash);
+        route = "native";
+    }
     releaseLaunchStream();   // a running thread holds its own reference to the program
-    SL::event("LAUNCH", "%s '%s' 0x%08X -> thread %u", g_launch.mission ? "mission" : "script",
-        g_launch.name.c_str(), g_launch.hash, tid);
+    int slots = 0, freeSlots = 0;
+    telemetry::scriptThreadSlots(slots, freeSlots);
+    SL::event("LAUNCH", "%s '%s' 0x%08X -> thread %u via %s (program %s, free thread slots %d/%d)",
+        g_launch.mission ? "mission" : "script", g_launch.name.c_str(), g_launch.hash, tid, route,
+        progState == 2 ? "loaded" : progState == 1 ? "NOT loaded" : progState == 0 ? "name unknown" : progState == -2 ? "?(build)" : "?(fault)",
+        freeSlots, slots);
     if (tid == 0u) {
         dropRiskNote();
         g_launch.phase = LaunchPhase::Idle;
-        pushToast("The game refused to start \"" + g_launch.name + "\". Nothing changed.");
+        if (slots > 0 && freeSlots == 0) pushToast("The game has no free script slot right now. Stop something (or quit the current mission) and try again.");
+        else if (progState == 0) pushToast("\"" + g_launch.name + "\" isn't in this game version's script list.");
+        else pushToast("The game refused to start \"" + g_launch.name + "\". Nothing changed (details in ShadesScene.log).");
         launchStatus(g_launch.mission, "Couldn't start %s", g_launch.name.c_str());
         return;
     }
@@ -418,7 +454,7 @@ static void startLaunchedScript(ULONGLONG now) {
 
 // Starting anything while a story mission runs can break that mission: it takes a second press.
 static bool passMissionGate(uint32_t hash, const std::string& name) {
-    const uint32_t active = R::getActiveMissionHash();
+    const uint32_t active = activeStoryMission();
     if (active == 0u || active == hash) return true;
     const ULONGLONG now = GetTickCount64();
     if (g_confirmHash == hash && now < g_confirmUntil) {
@@ -427,7 +463,9 @@ static bool passMissionGate(uint32_t hash, const std::string& name) {
     }
     g_confirmHash  = hash;
     g_confirmUntil = now + 6000;
-    pushToast("A story mission is running. Quit it first, or press again within 6 s to start \"" + name + "\" anyway.");
+    const char* activeName = "a story mission";
+    for (const auto& m : catalog::missions()) if (m.scriptHash == active) { activeName = m.name.c_str(); break; }
+    pushToast(std::string("\"") + activeName + "\" is running. Quit it first, or press again within 6 s to start \"" + name + "\" anyway.");
     return false;
 }
 
@@ -548,7 +586,7 @@ static void buildWsCatLabelsOnce() {
     labels.push_back("All (" + std::to_string(kWorldScriptCount) + ")");
     for (int c = 0; c < kWorldScriptCatCount; ++c)
         labels.push_back(std::string(kWorldScriptCats[c]) + " (" + std::to_string(counts[c]) + ")");
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     g_wsCatLabels = std::move(labels);
 }
 
@@ -570,7 +608,7 @@ static void rebuildWsFilter(int catIdxRaw) {
     const int n = static_cast<int>(labels.size());
     const bool catChanged = (g_curWsCat != -1);
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_wsLabels = std::move(labels);
         if (catChanged || g_state.wsIdx < 0 || g_state.wsIdx >= n) g_state.wsIdx = 0;
     }
@@ -593,9 +631,56 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, bool inVeh
         R::setWaterHeightOffset(s.v2WaterOffset);
         g_prevWaterOffset = s.v2WaterOffset;
     }
-    if (s.v2SeaState != g_prevSeaState) {
-        R::setWaterSeaState(s.v2SeaState);
+    // wave shape: written when it changes, and every 2 s while it is not the game's own (the game may reload its tables)
+    {
+        static float s_lastShape[7] = { 1, 1, 1, 1, 1, 1, 1 };
+        static DWORD s_shapeRecheck = 0;
+        static float s_lastExtra[17] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+        const float shape[7] = { s.oceanWaveHeight[0], s.oceanWaveHeight[1], s.oceanWaveHeight[2], s.oceanWaveLength[0],
+                                 s.oceanWaveLength[1], s.oceanWaveLength[2], s.oceanKeepSmallSharp ? 1.0f : 0.0f };
+        float extra[17];
+        extra[0] = s.oceanWaveSteep; extra[1] = s.oceanWaveSpeed;
+        for (int i = 0; i < 15; ++i) extra[2 + i] = s.oceanWaveRaw[i];
+        bool changed = false, custom = false;
+        for (int i = 0; i < 7; ++i) { changed |= shape[i] != s_lastShape[i]; if (i < 6) custom |= std::fabs(shape[i] - 1.0f) > 0.001f; }
+        bool exChanged = false;
+        for (int i = 0; i < 17; ++i) { exChanged |= extra[i] != s_lastExtra[i]; custom |= std::fabs(extra[i] - 1.0f) > 0.001f; }
+        custom |= !s.oceanKeepSmallSharp;
+        if (!custom && (changed || exChanged)) {
+            R::resetOceanWaveTuning();   // all back to 1x: the game's own wave tables again
+            for (int i = 0; i < 7; ++i) s_lastShape[i] = shape[i];
+            for (int i = 0; i < 17; ++i) s_lastExtra[i] = extra[i];
+        } else if (changed || exChanged || (custom && (int)(GetTickCount() - s_shapeRecheck) >= 0)) {
+            R::setOceanWaveExtras(s.oceanWaveSteep, s.oceanWaveSpeed, s.oceanWaveRaw);   // before the shape: one table rebuild
+            R::setOceanWaveShape(s.oceanWaveHeight, s.oceanWaveLength, s.oceanKeepSmallSharp);
+            for (int i = 0; i < 7; ++i) s_lastShape[i] = shape[i];
+            for (int i = 0; i < 17; ++i) s_lastExtra[i] = extra[i];
+            s_shapeRecheck = GetTickCount() + 2000;
+        }
+    }
+    // wave direction + turbulence: code overrides, written when they change
+    {
+        static int s_dirMode = 0, s_dirDeg = 0, s_turb = -1;
+        static float s_dirSpin = 20.0f;
+        static bool s_dirInstant = true;
+        if (s.oceanDirMode != s_dirMode || s.oceanDirDeg != s_dirDeg || s.oceanDirSpin != s_dirSpin || s.oceanDirInstant != s_dirInstant) {
+            if (!R::setOceanWaveDirection(s.oceanDirMode, (float)s.oceanDirDeg, s.oceanDirSpin, s.oceanDirInstant) && s.oceanDirMode > 0)
+                pushToast("Wave direction: this game build's code did not match - see ShadesScene.log");
+            s_dirMode = s.oceanDirMode; s_dirDeg = s.oceanDirDeg; s_dirSpin = s.oceanDirSpin; s_dirInstant = s.oceanDirInstant;
+        }
+        if (s.oceanTurbulence != s_turb) {
+            const float km = s.oceanTurbulence < 0 ? 0.0f : 1000.0f * std::pow(10.0f, -3.0f * (float)std::min(s.oceanTurbulence, 100) / 100.0f);
+            if (!R::setOceanTurbulence(km) && km > 0.0f) pushToast("Wave turbulence: this game build's code did not match - see ShadesScene.log");
+            s_turb = s.oceanTurbulence;
+        }
+        R::tickOceanWaves();
+    }
+    static DWORD s_seaRecheck = 0;
+    const bool seaOverride = s.v2SeaState > 12 && (int)(GetTickCount() - s_seaRecheck) >= 0;   // past the game's limit:
+    if (s.v2SeaState != g_prevSeaState || seaOverride) {                                     // re-assert every 2 s in case
+        R::setWaterSeaState(s.v2SeaState);                                                   // the game reloads its wave tables
         g_prevSeaState = s.v2SeaState;
+        s_seaRecheck = GetTickCount() + 2000;
     }
 
     // Direct World Ped & Vehicle Density + Ghost Town (unified with Population sliders!)
@@ -669,7 +754,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, bool inVeh
     // Poll active mission hash at 1 Hz
     if (++g_missionPollTick >= 60) {
         g_missionPollTick = 0;
-        uint32_t activeH = R::getActiveMissionHash();
+        uint32_t activeH = activeStoryMission();
         if (g_missionNote[0] && GetTickCount64() < g_missionNoteUntil) {
             std::snprintf(g_missionStatusBuf, sizeof(g_missionStatusBuf), "%s", g_missionNote);
         } else if (activeH == 0u) {
@@ -699,7 +784,7 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
         s.v2WaterOffset = meters;
         g_prevWaterOffset = meters;
         R::setWaterHeightOffset(meters);
-        { std::lock_guard<std::mutex> lk(g_mutex); g_state.v2WaterOffset = meters; }
+        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_state.v2WaterOffset = meters; }
         pushToast(std::string("Water Level: ") + label);
     };
 
@@ -759,6 +844,91 @@ bool handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, bool in
         case ActionId::V2WaterPresetAtlantis: setWaterPreset(45.0f,   "Atlantis (+45 m)"); return true;
         case ActionId::V2WaterPresetSky:      setWaterPreset(110.0f,  "Sky Ocean (+110 m)"); return true;
         case ActionId::V2WaterPresetDry:      setWaterPreset(-100.0f, "Dry Ocean (-100 m)"); return true;
+        case ActionId::OceanWaveShapeReset: {
+            for (int i = 0; i < 3; ++i) { s.oceanWaveHeight[i] = 1.0f; s.oceanWaveLength[i] = 1.0f; }
+            s.oceanKeepSmallSharp = true;
+            {
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
+                for (int i = 0; i < 3; ++i) { g_state.oceanWaveHeight[i] = 1.0f; g_state.oceanWaveLength[i] = 1.0f; }
+                g_state.oceanKeepSmallSharp = true;
+            }
+            pushToast("Wave shape back to the game's own");
+            return true;
+        }
+        case ActionId::OceanResetAllWater: {
+            // everything on the Ocean & Flood page, its sub folders included, back to the game's own water
+            setWaterPreset(0.0f, "Normal (0 m)");
+            {
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
+                ShadesState& g = g_state;
+                g.v2SeaState = -1;
+                for (int i = 0; i < 3; ++i) { g.oceanWaveHeight[i] = 1.0f; g.oceanWaveLength[i] = 1.0f; }
+                g.oceanKeepSmallSharp = true;
+                g.oceanWaveSteep = 1.0f;
+                g.oceanWaveSpeed = 1.0f;
+                g.oceanTurbulence = -1;
+                g.oceanDirMode = 0;
+                g.oceanDirDeg = 0;
+                g.oceanDirSpin = 20.0f;
+                g.oceanDirInstant = true;
+                for (float& r : g.oceanWaveRaw) r = 1.0f;
+                g.oceanPattern = 0;
+                g.calmOcean = false;
+                g.waveCalmDecay = 1.0f;
+                g.waterRising = false;
+                s.v2SeaState = g.v2SeaState;
+                s.calmOcean = false;
+                s.waveCalmDecay = 1.0f;
+                s.waterRising = false;
+            }
+            g_prevSeaState = -1;
+            R::resetOceanToGame();
+            N::WEATHER::SET_OCEAN_WAVE_CALM_SCALER(1.0f);
+            pushAction(ActionId::WaterClearAll);   // placed water + World Flood
+            pushToast("All water back to normal: sea level, sea state, wave shape, wave motion and placed water");
+            return true;
+        }
+        case ActionId::OceanWaveRawReset: {
+            std::lock_guard<std::recursive_mutex> lk(g_mutex);
+            for (float& r : g_state.oceanWaveRaw) r = 1.0f;
+            g_state.oceanWaveSpeed = 1.0f;
+            pushToast("Raw wave values back to the game's own");
+            return true;
+        }
+        case ActionId::OceanWavePatternApply: {
+            // height big/med/small, length big/med/small, steepness, turbulence, direction mode, degrees, spin
+            struct Pattern { const char* name; float h[3], l[3], steep; int turb, dir, deg; float spin; };
+            static const Pattern kPatterns[] = {
+                { "Game Default",     { 1.0f, 1.0f, 1.0f },   { 1.0f, 1.0f, 1.0f }, 1.0f, -1, 0, 0, 20.0f },
+                { "Long Ocean Swell", { 1.3f, 0.4f, 0.3f },   { 1.6f, 1.0f, 1.0f }, 0.8f,  0, 0, 0, 20.0f },
+                { "Choppy Chaos",     { 0.8f, 1.8f, 3.0f },   { 1.0f, 0.7f, 0.5f }, 1.6f, 90, 0, 0, 20.0f },
+                { "Steep Breakers",   { 1.6f, 1.3f, 1.0f },   { 0.8f, 0.8f, 1.0f }, 2.5f, 50, 0, 0, 20.0f },
+                { "Glass Calm",       { 0.05f, 0.05f, 0.1f }, { 1.0f, 1.0f, 1.0f }, 0.5f,  0, 0, 0, 20.0f },
+                { "Rogue Monsters",   { 4.0f, 1.2f, 1.0f },   { 2.2f, 1.0f, 1.0f }, 1.3f, 20, 0, 0, 20.0f },
+                { "Whirlpool Spin",   { 1.2f, 1.5f, 1.5f },   { 1.0f, 1.0f, 1.0f }, 1.2f, 70, 3, 0, 45.0f },
+                { "Crosswind Storm",  { 1.3f, 1.6f, 2.0f },   { 1.0f, 1.0f, 1.0f }, 1.4f, 60, 2, 90, 20.0f },
+                { "Tsunami Rollers",  { 6.0f, 0.3f, 0.2f },   { 4.0f, 1.0f, 1.0f }, 0.9f,  0, 0, 0, 20.0f },
+            };
+            const int n = (int)(sizeof(kPatterns) / sizeof(kPatterns[0]));
+            const Pattern& pt = kPatterns[std::clamp(s.oceanPattern, 0, n - 1)];
+            {
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
+                for (int i = 0; i < 3; ++i) { g_state.oceanWaveHeight[i] = pt.h[i]; g_state.oceanWaveLength[i] = pt.l[i]; }
+                g_state.oceanWaveSteep = pt.steep;
+                g_state.oceanTurbulence = pt.turb;
+                g_state.oceanDirMode = pt.dir;
+                g_state.oceanDirDeg = pt.deg;
+                g_state.oceanDirSpin = pt.spin;
+                g_state.oceanKeepSmallSharp = true;
+                if (std::clamp(s.oceanPattern, 0, n - 1) == 0) {
+                    for (float& r : g_state.oceanWaveRaw) r = 1.0f;
+                    g_state.oceanWaveSpeed = 1.0f;
+                    g_state.oceanDirInstant = true;
+                }
+            }
+            pushToast(std::string("Wave pattern: ") + pt.name);
+            return true;
+        }
 
         case ActionId::V2WarpCatalogLoc: {
             if (g_filtLocs.empty()) { pushToast("Location catalog loading..."); return true; }
@@ -837,6 +1007,8 @@ void shutdown() {
     unfreezeAllTracked();
     if (std::fabs(g_prevWaterOffset) > 0.05f) R::setWaterHeightOffset(0.0f);
     if (g_prevSeaState != -1) R::setWaterSeaState(-1);
+    R::restoreSeaStateLimits();
+    R::restoreOceanWaveHooks();
     if (g_prevGhostTown || std::fabs(g_prevPedDens - 1.0f) > 0.02f) R::setPedDensityMult(1.0f);
     if (g_prevGhostTown || std::fabs(g_prevVehDens - 1.0f) > 0.02f) R::setVehDensityMult(1.0f);
     if (g_prevCamFov >= 20.0f) R::setCamFovDeg(std::clamp(g_savedGameFov, 45.0f, 65.0f));

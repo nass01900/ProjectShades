@@ -179,7 +179,7 @@ bool handleAction(ActionId act, ShadesState& s, Vehicle veh, bool inVeh) {
             bool any = s.v2NeonLeft || s.v2NeonRight || s.v2NeonFront || s.v2NeonBack;
             if (!any) {
                 s.v2NeonLeft = s.v2NeonRight = s.v2NeonFront = s.v2NeonBack = true;
-                std::lock_guard<std::mutex> lk(g_mutex);
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
                 g_state.v2NeonLeft = g_state.v2NeonRight = g_state.v2NeonFront = g_state.v2NeonBack = true;
             }
             R::vehSetNeonChannels(ShviGuid{ veh.lo, veh.hi }, s.v2NeonLeft, s.v2NeonRight, s.v2NeonFront, s.v2NeonBack);

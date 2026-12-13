@@ -11,6 +11,8 @@ extern std::vector<std::string> g_outlinerLabels;
 extern std::vector<std::string> g_diskSceneLabels;
 extern std::vector<std::string> g_actorSpeechLabels;
 extern std::vector<std::string> g_actorScenarioLabels;
+extern int                      g_actorScenCat;        // Actor Director scenario category (UI writes)
+extern std::vector<std::string> g_actorScenCatLabels;  // guarded by g_mutex
 extern std::vector<std::string> g_sceneVehPartLabels;
 extern std::vector<std::string> g_sceneVehLookLabels;
 
@@ -27,6 +29,10 @@ const char* fxPresetLabel(int fxType, int idx);
 
 // Initializes default dropdown entries and scans ShadesScenes\ directory
 void initDefaults();
+
+// Bumped every time the Details fields are reloaded from the selected item (new selection, delete, undo...).
+// The tick write-back copies every Details field to the UI state when this changed during the tick.
+unsigned uiResyncSerial();
 
 // Runs every script tick
 void tick(ShadesState& s, HudSnapshot& snap, shvi::Ped playerPed, shvi::Vehicle veh, shvi::Vec3 pPos, float pHeading);

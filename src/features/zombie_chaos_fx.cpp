@@ -9,6 +9,7 @@
 #include "engine/native_firewall.h"
 
 #include <algorithm>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -35,7 +36,44 @@ struct TrackedZombie {
     float deadTimer = 0.0f;
     bool  setupDone = false;
     int   setupDelayTicks = 8;
+    bool  isBoss = false;
+    bool  roundZombie = false;   // spawned by Round Mode (pays out, counts toward the round)
 };
+
+// ---- Zombie Rounds (2026-12-11) ---------------------------------------------------------------------------------
+// Round r sends 6..60 zombies (round 50 = 60), a few at a time. Every 6th round adds a miniboss: a big zombie with lots
+// of health, an aura and one special ability (ground slam, charge, summon or enrage). Kills pay $50, a miniboss pays
+// $1,000-5,000 by round and difficulty. Dying ends the run.
+constexpr int kMaxRound = 50;
+struct RoundRun {
+    bool  active = false;
+    int   round = 0;
+    int   toSpawn = 0;          // still to spawn this round
+    int   leftThisRound = 0;    // still to kill this round (spawned + to spawn)
+    float breakTimer = 0.0f;    // > 0: pause before the next round
+    bool  bossRound = false;
+    bool  bossQueued = false;
+    Ped   boss{};
+    int   bossAbility = 0;      // 0 slam, 1 charge, 2 summon, 3 enrage
+    float bossAbilityTimer = 0.0f;
+    float bossAuraTimer = 0.0f;
+    bool  bossEnraged = false;
+    int   earned = 0;
+    int   kills = 0;
+    int   best = 0;
+    int   pendingSpawns = 0;    // round spawns queued, not yet arrived
+    bool  nextSpawnIsBoss = false;
+};
+static RoundRun g_run;
+static bool     g_prevRoundsOn = false;
+static char     g_roundStatus[96] = "Off";
+
+static int roundZombieCount(int r) { return std::clamp((int)std::lround(6.0 + (r - 1) * (54.0 / 49.0)), 6, 60); }
+static int roundMaxAlive(int r, int diff) { return std::clamp(6 + r / 3 + diff * 2, 6, 24); }
+static void payCash(int amount) {
+    if (amount <= 0) return;
+    if (void* lp = shades::engine::rage::getLocalPlayerPed()) shades::engine::rage::invAddCash(lp, static_cast<uint32_t>(amount));
+}
 
 static std::vector<TrackedZombie> g_spawnedZombies;
 static int   g_zombiesKilled = 0;
@@ -88,9 +126,13 @@ static void applyZombieBehavior(Ped p, Ped player, const ShadesState& s, bool is
 static void onRealZombieSpawned(int tag, Entity ent, bool ok, uint32_t, const std::string&) {
     if (g_zombiePending > 0) --g_zombiePending;
     const bool isFallbackTag = (tag >= 10);
-    const bool isBrute = (tag == 2 || tag == 12);
+    const bool isBrute = (tag == 2 || tag == 12 || tag == 3 || tag == 13);
     if (!ok || !ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(ent) || !N::ENTITY::IS_ENTITY_A_PED(ent)) {
         g_zombieHordeTimer = -3.5f;
+        if (g_run.active) {   // give the failed spawn back to the round
+            if (tag == 3 || tag == 13) g_run.bossQueued = false;
+            else if (g_run.pendingSpawns > 0) { --g_run.pendingSpawns; ++g_run.toSpawn; }
+        }
         if (!isFallbackTag) {
             ++g_tvZombieModelFails;
             if (g_tvZombieModelFails >= 2 && !g_zombieUseFallbackPeds) {
@@ -103,10 +145,15 @@ static void onRealZombieSpawned(int tag, Entity ent, bool ok, uint32_t, const st
     }
     if (!isFallbackTag) g_tvZombieModelFails = 0;
     Ped p(ent);
-    g_spawnedZombies.push_back(TrackedZombie{ p, isBrute, false, 0.0f, false, 8 });
+    TrackedZombie z{ p, isBrute, false, 0.0f, false, 8 };
+    z.isBoss = (tag == 3 || tag == 13);
+    if (z.isBoss) { if (g_run.active) { g_run.boss = p; z.roundZombie = true; } }
+    else if (g_run.active && g_run.pendingSpawns > 0) { --g_run.pendingSpawns; z.roundZombie = true; }
+    g_spawnedZombies.push_back(z);
 }
 
-static bool queueRealZombieAt(bool isBrute, Vec3 pos, float headingDeg) {
+static bool queueRealZombieAt(bool isBrute, Vec3 pos, float headingDeg, bool isBoss = false) {
+    if (isBoss) isBrute = true;
     float gz = pos.z + 0.15f;
     float testZ = pos.z;
     if (N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ pos.x, pos.y, pos.z + 4.0f, 0.0f }, 0, &testZ) != 0) {
@@ -126,7 +173,7 @@ static bool queueRealZombieAt(bool isBrute, Vec3 pos, float headingDeg) {
             ? shades::engine::rage::hashes::kZombiePedMale2
             : kTvWalkers[(s_tvZombieRot++) & 1];
         const char* lbl = isBrute ? "Arcade Zombie #2 (ag_beuz_m_01)" : "Arcade Zombie (ag_beuz)";
-        if (spawner::enqueuePedSpawnByKey64(key64, lbl, spawnPos, headingDeg, isBrute ? 2 : 1, &onRealZombieSpawned)) {
+        if (spawner::enqueuePedSpawnByKey64(key64, lbl, spawnPos, headingDeg, isBoss ? 3 : (isBrute ? 2 : 1), &onRealZombieSpawned)) {
             ++g_zombiePending;
             return true;
         }
@@ -141,11 +188,109 @@ static bool queueRealZombieAt(bool isBrute, Vec3 pos, float headingDeg) {
     bool got = isBrute
         ? spawner::findModelByKeywords(1, kBruteKws, 8, 1, s_fbVariant++, h32, lbl)
         : spawner::findModelByKeywords(1, kWalkerKws, 9, 1, s_fbVariant++, h32, lbl);
-    if (got && spawner::enqueueSceneSpawn(1, h32, spawnPos, headingDeg, isBrute ? 12 : 11, &onRealZombieSpawned)) {
+    if (got && spawner::enqueueSceneSpawn(1, h32, spawnPos, headingDeg, isBoss ? 13 : (isBrute ? 12 : 11), &onRealZombieSpawned)) {
         ++g_zombiePending;
         return true;
     }
     return false;
+}
+
+static void setupBoss(Ped b, Ped player, const ShadesState& s) {
+    const int r = std::max(1, g_run.round);
+    const int diff = std::clamp(s.zombieRoundDifficulty, 0, 3);
+    const int hp = std::clamp(1500 + r * 120 + diff * 600, 1500, 12000);
+    N::PED::SET_PED_MAX_HEALTH(b, hp);
+    N::ENTITY::SET_ENTITY_HEALTH(b, hp);
+    shades::engine::rage::setEntityScaleNative(b, 1.5f, 1.5f, true);   // even size: skeleton scale, stays on while it moves
+    N::PED::SET_PED_CAN_RAGDOLL(b, false);
+    N::PED::SET_PED_MOVE_RATE_OVERRIDE(b, 1.15f);
+    g_run.bossAbility = (r / 6 - 1) % 4;
+    g_run.bossAbilityTimer = 4.0f;
+    g_run.bossAuraTimer = 0.0f;
+    g_run.bossEnraged = false;
+    N::WEATHER::FORCE_LIGHTNING_FLASH_AT_COORDS(N::ENTITY::GET_ENTITY_COORDS(b, true));
+    static const char* kAbility[4] = { "Ground Slam", "Charge", "Summoner", "Enrage" };
+    pushToast(std::string("MINIBOSS! ") + kAbility[g_run.bossAbility] + " zombie - " + std::to_string(hp) + " HP");
+    (void)player;
+}
+
+static void tickBoss(Ped player, Vec3 pPos, const ShadesState& s, float ft, float simTime) {
+    Ped b = g_run.boss;
+    if (!b.valid() || !N::ENTITY::DOES_ENTITY_EXIST(b) || N::ENTITY::IS_ENTITY_DEAD(b)) return;
+    Vec3 bp = N::ENTITY::GET_ENTITY_COORDS(b, true);
+    const float d = vDist(bp, pPos);
+    // aura: a cosmetic blast effect at its feet every 1.5 s (no damage)
+    g_run.bossAuraTimer -= ft;
+    if (g_run.bossAuraTimer <= 0.0f) {
+        g_run.bossAuraTimer = 1.5f;
+        shades::engine::ScriptCtxGuard ctx;
+        if (ctx.active()) {
+            if (!shades::xnat::hasNamedPtfxAssetLoaded(0x4F527C3Cu)) shades::xnat::requestNamedPtfxAsset(0x4F527C3Cu);
+            else {
+                shades::xnat::useParticleFxAsset(0x4F527C3Cu);
+                shades::xnat::startParticleFxNonLoopedAtCoord(data::kCustomVfxBlasts[0].vfxHash, Vec3{ bp.x, bp.y, bp.z - 0.9f, 0 }, Vec3{ 0, 0, 0, 0 }, 0.45f);
+            }
+        }
+    }
+    const int diff = std::clamp(s.zombieRoundDifficulty, 0, 3);
+    g_run.bossAbilityTimer -= ft;
+    switch (g_run.bossAbility) {
+        case 0:   // Ground Slam: knocks you down and hurts when close
+            if (d < 6.0f && g_run.bossAbilityTimer <= 0.0f) {
+                g_run.bossAbilityTimer = 6.0f - diff * 0.8f;
+                N::WEATHER::FORCE_LIGHTNING_FLASH_AT_COORDS(bp);
+                N::PED::SET_PED_TO_RAGDOLL(player, 1800, 2600);
+                Vec3 away = vNorm(vSub(pPos, bp));
+                N::ENTITY::SET_ENTITY_VELOCITY(player, vAdd(vScale(away, 9.0f), Vec3{ 0, 0, 4.5f, 0 }));
+                const int hp = N::ENTITY::GET_ENTITY_HEALTH(player);
+                N::ENTITY::SET_ENTITY_HEALTH(player, std::max(1, hp - (15 + diff * 8)));
+            }
+            break;
+        case 1:   // Charge: sprints at you every few seconds
+            if (d > 5.0f && d < 45.0f && g_run.bossAbilityTimer <= 0.0f) {
+                g_run.bossAbilityTimer = 5.0f - diff * 0.6f;
+                Vec3 to = vNorm(vSub(pPos, bp));
+                N::ENTITY::SET_ENTITY_VELOCITY(b, vAdd(vScale(to, 14.0f + diff * 2.0f), Vec3{ 0, 0, 1.5f, 0 }));
+            }
+            break;
+        case 2:   // Summoner: calls 3 extra zombies every 15 s
+            if (g_run.bossAbilityTimer <= 0.0f) {
+                g_run.bossAbilityTimer = 15.0f - diff * 2.0f;
+                g_run.toSpawn += 3; g_run.leftThisRound += 3;
+                N::WEATHER::FORCE_LIGHTNING_FLASH_AT_COORDS(bp);
+                pushToast("The miniboss called more zombies!");
+            }
+            break;
+        default: { // Enrage: under half health it gets much faster
+            const int hp = N::ENTITY::GET_ENTITY_HEALTH(b), mx = std::max(1, N::ENTITY::GET_ENTITY_MAX_HEALTH(b));
+            if (!g_run.bossEnraged && hp * 2 < mx) {
+                g_run.bossEnraged = true;
+                N::PED::SET_PED_MOVE_RATE_OVERRIDE(b, 1.7f + diff * 0.1f);
+                N::WEATHER::FORCE_LIGHTNING_FLASH_AT_COORDS(bp);
+                pushToast("The miniboss is ENRAGED!");
+            }
+            break;
+        }
+    }
+    (void)simTime;
+}
+
+static void startRound(int r, const ShadesState& s) {
+    g_run.round = r;
+    g_run.toSpawn = roundZombieCount(r);
+    g_run.bossRound = (r % 6) == 0;
+    g_run.bossQueued = false;
+    g_run.boss = Ped{};
+    g_run.leftThisRound = g_run.toSpawn + (g_run.bossRound ? 1 : 0);
+    g_run.breakTimer = 0.0f;
+    (void)s;
+    pushToast("ROUND " + std::to_string(r) + (g_run.bossRound ? "  -  MINIBOSS ROUND" : "") + "  (" + std::to_string(g_run.leftThisRound) + " zombies)");
+}
+
+static void endRun(const char* why) {
+    g_run.best = std::max(g_run.best, g_run.round);
+    pushToast(std::string(why) + " Round " + std::to_string(g_run.round) + ", " + std::to_string(g_run.kills) + " kills, $" + std::to_string(g_run.earned) + " earned.");
+    g_run.active = false;
 }
 
 } // namespace
@@ -174,6 +319,8 @@ void clearAllSpawnedZombies() {
         }
     }
     g_spawnedZombies.clear();
+    g_run.pendingSpawns = 0;
+    g_run.boss = Ped{};
     g_zombiesKilled = 0;
     g_zombiePending = 0;
     g_tvZombieModelFails = 0;
@@ -204,6 +351,79 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, Entity mov
         }
     }
 
+    // ---- Zombie Rounds ----
+    if (FG_SCOPE(s.zombieRounds); s.zombieRounds && !g_prevRoundsOn) {
+        clearAllSpawnedZombies();
+        g_run = RoundRun{ };
+        g_run.active = true;
+        g_run.best = 0;
+        s.zombieHordeAuto = false;
+        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_state.zombieHordeAuto = false; }
+        g_run.breakTimer = 3.0f;
+        g_run.round = 0;
+        pushToast("Zombie Rounds: get ready...");
+    } else if (!s.zombieRounds && g_prevRoundsOn) {
+        if (g_run.active) endRun("Rounds stopped.");
+        clearAllSpawnedZombies();
+    }
+    g_prevRoundsOn = s.zombieRounds;
+    if (g_run.active && !s.zombieRounds) g_run.active = false;
+    if (g_run.active) {
+        if (N::ENTITY::IS_ENTITY_DEAD(player)) {
+            endRun("You died.");
+            s.zombieRounds = false; g_prevRoundsOn = false;
+            { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_state.zombieRounds = false; }
+        } else if (g_run.breakTimer > 0.0f) {
+            g_run.breakTimer -= ft;
+            if (g_run.breakTimer <= 0.0f) {
+                if (g_run.round >= kMaxRound) {
+                    payCash(10000); endRun("YOU SURVIVED ALL 50 ROUNDS! +$10,000.");
+                    s.zombieRounds = false; g_prevRoundsOn = false;
+                    { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_state.zombieRounds = false; }
+                }
+                else startRound(g_run.round + 1, s);
+            }
+        } else {
+            const int diff = std::clamp(s.zombieRoundDifficulty, 0, 3);
+            int alive = 0;
+            for (const auto& z : g_spawnedZombies) if (z.roundZombie && !z.countedDead) ++alive;
+            const int cap = roundMaxAlive(g_run.round, diff);
+            static float s_roundSpawnT = 0.0f;
+            s_roundSpawnT += ft;
+            const bool wantBoss = g_run.bossRound && !g_run.bossQueued && g_run.toSpawn <= roundZombieCount(g_run.round) / 2;
+            if (s_roundSpawnT >= 0.9f && g_zombiePending < 3 && (alive + g_run.pendingSpawns) < cap && (g_run.toSpawn > 0 || wantBoss)) {
+                s_roundSpawnT = 0.0f;
+                static int s_k = 0;
+                const int k = s_k++;
+                const float ang = k * 2.39996f + simTime * 0.21f;
+                const bool sky = (pPos.z > 120.0f);
+                const float rad = sky ? (7.0f + (k % 3) * 2.0f) : (16.0f + (k % 4) * 3.0f);
+                Vec3 dst{ pPos.x + std::cos(ang) * rad, pPos.y + std::sin(ang) * rad, pPos.z, 0.0f };
+                const float faceDeg = std::fmod(std::atan2(pPos.x - dst.x, pPos.y - dst.y) * (180.0f / kPi) + 360.0f, 360.0f);
+                if (wantBoss) {
+                    if (queueRealZombieAt(true, dst, faceDeg, true)) g_run.bossQueued = true;
+                } else {
+                    const bool brute = (g_run.round >= 4) && ((k % std::max(2, 6 - g_run.round / 8)) == 0);
+                    if (queueRealZombieAt(brute, dst, faceDeg)) { --g_run.toSpawn; ++g_run.pendingSpawns; }
+                }
+            }
+            tickBoss(player, pPos, s, ft, simTime);
+            if (g_run.toSpawn <= 0 && g_run.pendingSpawns <= 0 && alive == 0 && (!g_run.bossRound || g_run.bossQueued) && g_run.leftThisRound <= 0) {
+                const int bonus = 100 * g_run.round;
+                payCash(bonus);
+                g_run.earned += bonus;
+                pushToast("Round " + std::to_string(g_run.round) + " cleared! +$" + std::to_string(bonus) + "  - next round in 10 s");
+                g_run.breakTimer = 10.0f;
+            }
+        }
+        std::snprintf(g_roundStatus, sizeof(g_roundStatus), "Round %d/%d | %d left | %d kills | $%d%s",
+            g_run.round, kMaxRound, std::max(0, g_run.leftThisRound), g_run.kills, g_run.earned,
+            g_run.breakTimer > 0.0f ? " | break" : (g_run.bossRound ? " | BOSS" : ""));
+    } else if (g_run.round > 0) {
+        std::snprintf(g_roundStatus, sizeof(g_roundStatus), "Last run: round %d, %d kills, $%d", g_run.round, g_run.kills, g_run.earned);
+    }
+    std::snprintf(snap.zombieRoundStatus, sizeof(snap.zombieRoundStatus), "%s", g_roundStatus);
+
     // Real GTA VI Zombie Horde Manager
     if (FG_SCOPE(s.zombieHordeAuto); s.zombieHordeAuto && !g_prevZombieHordeAuto) {
         g_zombieHordeTimer = 1.05f;
@@ -212,7 +432,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, Entity mov
     }
     g_prevZombieHordeAuto = s.zombieHordeAuto;
 
-    if (!g_spawnedZombies.empty() || s.zombieHordeAuto || g_zombiePending > 0) {
+    if (!g_spawnedZombies.empty() || s.zombieHordeAuto || g_zombiePending > 0 || g_run.active) {
         int aliveCount = 0;
         const bool reassert = (++g_zombieManageTick >= 25);
         if (reassert) g_zombieManageTick = 0;
@@ -220,12 +440,29 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, Entity mov
         for (int i = (int)g_spawnedZombies.size() - 1; i >= 0; --i) {
             auto& z = g_spawnedZombies[i];
             if (!z.ped.valid() || !N::ENTITY::DOES_ENTITY_EXIST(z.ped)) {
-                if (!z.countedDead) ++g_zombiesKilled;
+                if (!z.countedDead) {
+                    if (z.roundZombie && g_run.active) { if (z.isBoss) g_run.bossQueued = false; else ++g_run.toSpawn; }   // vanished: respawn it
+                    else ++g_zombiesKilled;
+                }
                 g_spawnedZombies.erase(g_spawnedZombies.begin() + i);
                 continue;
             }
             if (N::ENTITY::IS_ENTITY_DEAD(z.ped)) {
-                if (!z.countedDead) { z.countedDead = true; ++g_zombiesKilled; }
+                if (!z.countedDead) {
+                    z.countedDead = true; ++g_zombiesKilled;
+                    if (z.roundZombie && g_run.active) {
+                        ++g_run.kills; --g_run.leftThisRound;
+                        const int diff = std::clamp(s.zombieRoundDifficulty, 0, 3);
+                        int pay = 50;
+                        if (z.isBoss) {
+                            pay = std::clamp(1000 + (g_run.round * 3000) / 48 + diff * 330, 1000, 5000);
+                            pushToast("MINIBOSS DOWN! +$" + std::to_string(pay));
+                            g_run.boss = Ped{};
+                        }
+                        payCash(pay);
+                        g_run.earned += pay;
+                    }
+                }
                 z.deadTimer += ft;
                 if (z.deadTimer >= 9.0f) {
                     N::ENTITY::SET_ENTITY_VISIBLE(z.ped, false);
@@ -239,6 +476,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, Entity mov
             if (dist > 115.0f) {
                 N::ENTITY::SET_ENTITY_VISIBLE(z.ped, false);
                 N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(z.ped, Vec3{ 0.0f, 0.0f, -500.0f, 0.0f });
+                if (z.roundZombie && g_run.active) { if (z.isBoss) g_run.bossQueued = false; else ++g_run.toSpawn; }   // left behind: respawn near you
                 g_spawnedZombies.erase(g_spawnedZombies.begin() + i);
                 continue;
             }
@@ -248,6 +486,13 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped player, Vehicle veh, Entity mov
                     --z.setupDelayTicks;
                 } else {
                     applyZombieBehavior(z.ped, player, s, z.isBrute, true);
+                    if (z.roundZombie && !z.isBoss) {   // health grows with the round and difficulty
+                        const int diff = std::clamp(s.zombieRoundDifficulty, 0, 3);
+                        const int hp = std::clamp((int)((z.isBrute ? 1.6f : 1.0f) * (120 + g_run.round * 12) * (0.75f + diff * 0.25f)), 100, 2400);
+                        N::PED::SET_PED_MAX_HEALTH(z.ped, hp);
+                        N::ENTITY::SET_ENTITY_HEALTH(z.ped, hp);
+                    }
+                    if (z.isBoss) setupBoss(z.ped, player, s);
                     z.setupDone = true;
                 }
             } else if (reassert) {

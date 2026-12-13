@@ -104,10 +104,8 @@ static void stopPtfxGroup(int group) {
     for (int i = (int)g_activePtfx.size() - 1; i >= 0; --i) {
         if (group == 0 || g_activePtfx[i].group == group) {
             int h = g_activePtfx[i].handle;
-            if (h > 0) {
-                X::stopParticleFxLooped(h);
-                X::removeParticleFx(h);
-            }
+            // one call only: STOP and REMOVE are the same game routine, and both on one handle released the effect twice
+            if (h > 0 && X::doesParticleFxLoopedExist(h)) X::removeParticleFx(h);
             g_activePtfx.erase(g_activePtfx.begin() + i);
         }
     }
@@ -436,8 +434,8 @@ int attachSceneLoopedFx(Entity ent, int loopPresetIdx, float scale) {
 
 void stopSceneLoopedFx(int handle) {
     if (handle <= 0) return;
-    X::stopParticleFxLooped(handle);
-    X::removeParticleFx(handle);
+    // one call only (see stopPtfxGroup), and only while the game still knows the handle
+    if (X::doesParticleFxLoopedExist(handle)) X::removeParticleFx(handle);
 }
 
 void clearPedAttachedLoops() {

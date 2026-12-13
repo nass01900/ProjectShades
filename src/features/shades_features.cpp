@@ -12,11 +12,31 @@
 #include "features/sequencer_fx.h"
 #include "features/session_telemetry.h"
 #include "features/inventory_armory_fx.h"
+#include "features/give_weapons_fx.h"
 #include "features/wardrobe_morphs_fx.h"
+#include "features/body_sculptor_fx.h"
+#include "features/body_shaper_fx.h"
+#include "features/body_rig_fx.h"
+#include "features/player_plus_fx.h"
+#include "features/police_vehicles_fx.h"
+#include "features/tp_landing_fx.h"
+#include "features/wear_look_fx.h"
+#include "features/addon_host_fx.h"
+#include "features/wardrobe2_fx.h"
+#include "features/bone_scaler_fx.h"
 #include "features/world_missions_fx.h"
 #include "features/vehicle_customs_v2_fx.h"
 #include "features/meta_tuning_fx.h"
 #include "features/rage_extras_fx.h"
+#include "features/world_ai_fx.h"
+#include "features/water_place_fx.h"
+#include "features/terrain_probe_fx.h"
+#include "features/terrain_sculpt_fx.h"
+#include "features/lua_scripts_fx.h"
+#include "features/phone_fx.h"
+#include "features/vehicle_part_guard.h"
+#include "features/save_backup_fx.h"
+#include "features/hash_override_fx.h"
 #include "state.h"
 #include "natives.h"
 #include "engine/native_firewall.h"
@@ -85,6 +105,14 @@ static bool raycastFromCam(Entity ignore, float maxDist, Vec3& outHitPos, Entity
 }
 
 static void safeTeleportEntity(Entity ent, Vec3 pos, bool probeGround) {
+    // Teleport Landing (tp_landing_fx, Kerosene's method): a ground search, or a far exact spot, is held until its
+    // collision has streamed in, one step a frame. Short hops (nudges, forward) stay instant.
+    {
+        const Vec3 cur = N::ENTITY::GET_ENTITY_COORDS(ent, true);
+        const float dx = cur.x - pos.x, dy = cur.y - pos.y;
+        const bool farHop = dx * dx + dy * dy > 250.0f * 250.0f;
+        if ((probeGround || farHop) && tp_landing::begin(ent, pos, probeGround, std::string())) return;
+    }
     N::WORLD::REQUEST_COLLISION_AT_COORD(pos);
     float gz = pos.z;
     if (probeGround) {
@@ -135,6 +163,7 @@ struct OrbitalTarget  { Entity ent; float timer = 0.0f; bool slammed = false; };
 static std::vector<Entity>         g_attachedEnts;
 static std::vector<HiddenModelRec> g_hiddenModels;
 static std::vector<OrbitalTarget>  g_orbitalTargets;
+static std::vector<OrbitalTarget>  g_balloonTargets;   // Balloon Gun (special gun 23)
 static Entity   g_gravHeldEnt{};
 static Entity   g_frozenNearestNpc{};
 static int      g_vegSphereHandle = 0;
@@ -321,8 +350,11 @@ static void applyBodyAndRelationshipNow(Ped player, const ShadesState& s, bool a
     // Run natives inside CrashShield SEH slot nested INSIDE ScriptCtxGuard so ~ScriptCtxGuard() ALWAYS pops TLS cleanly!
     shades::engine::crash_shield::runSlot(shades::engine::crash_shield::Slot::Actions, [&]() {
     if (applyBody) {
+        // Research 2026-12-11 (docs/fable_body_stats_shape_research.md): attribute 29 is Muscle - its base-rank
+        // setter feeds the save stat `muscle`. Weight is not an attribute (it is the stat `weight`), so the old
+        // slot-14 write changed some other attribute and is gone. The body itself is never rebuilt from these
+        // values, so the instant look comes from the Body Sculptor's Muscle / Fat tagged parts (Link Body Stats).
         int mBefore  = N::PED::GET_ATTRIBUTE_RANK(player, 29);
-        int wBefore  = N::PED::GET_ATTRIBUTE_RANK(player, 14);
         int stBefore = N::PED::GET_ATTRIBUTE_RANK(player, 19);
         int hpBefore = N::PED::GET_ATTRIBUTE_RANK(player, 0);
         int smBefore = N::PED::GET_ATTRIBUTE_RANK(player, 1);
@@ -334,8 +366,7 @@ static void applyBodyAndRelationshipNow(Ped player, const ShadesState& s, bool a
         int smVal = std::clamp(s.bodyStaminaStatSave, 0, 100);
 
         N::PED::SET_ATTRIBUTE_BASE_RANK(player, 29, mVal);
-        N::PED::SET_ATTRIBUTE_BASE_RANK(player, 14, wVal);
-        N::PED::SET_ATTRIBUTE_BASE_RANK(player, 19, stVal);
+        N::PED::SET_ATTRIBUTE_BASE_RANK(player, 19, stVal);   // unconfirmed slot (kept: it reads back as set)
         N::PED::SET_ATTRIBUTE_BASE_RANK(player, 0,  hpVal);
         N::PED::SET_ATTRIBUTE_BASE_RANK(player, 1,  smVal);
 
@@ -352,10 +383,16 @@ static void applyBodyAndRelationshipNow(Ped player, const ShadesState& s, bool a
 
         if (logOnce) {
             int mAfter = N::PED::GET_ATTRIBUTE_RANK(player, 29);
-            int wAfter = N::PED::GET_ATTRIBUTE_RANK(player, 14);
             int stAfter = N::PED::GET_ATTRIBUTE_RANK(player, 19);
-            shviLogf("[ShadesMenu] BodyStats apply (protag=%d): Mus %d->%d(req %d) Wt %d->%d(req %d) Str %d->%d(req %d) HP %d->%d Stm %d->%d",
-                isProtag ? 1 : 0, mBefore, mAfter, mVal, wBefore, wAfter, wVal, stBefore, stAfter, stVal, hpBefore, hpVal, smBefore, smVal);
+            int muscleStat = -1;
+            const uint32_t pf = N::ENTITY::GET_ENTITY_MODEL(player) == 0x6B13B6B43F959856ULL
+                                    ? shades::engine::rage::hashes::kStatPrefixProtagB : shades::engine::rage::hashes::kStatPrefixProtagA;
+            const bool gotStat = shades::engine::rage::statGetInt(0xBA36579Au, pf, muscleStat);
+            shviLogf("[ShadesMenu] BodyStats apply (protag=%d): Mus attr29 %d->%d(req %d) muscle-stat=%d%s Fat(visual only) %d Str %d->%d(req %d) HP %d->%d Stm %d->%d",
+                isProtag ? 1 : 0, mBefore, mAfter, mVal, gotStat ? muscleStat : -1, gotStat ? "" : "(unreadable)", wVal,
+                stBefore, stAfter, stVal, hpBefore, hpVal, smBefore, smVal);
+            shades::engine::scene_log::event("BODYSTATS", "apply: muscle attr29 %d->%d (req %d), muscle stat %d, fat %d (sculptor link), str %d",
+                mBefore, mAfter, mVal, gotStat ? muscleStat : -1, wVal, stAfter);
         }
     }
     if (applyRel) {
@@ -379,12 +416,19 @@ static void refreshBodyStatsReadout(Ped player) {
         return;
     }
     int m  = N::PED::GET_ATTRIBUTE_RANK(player, 29);
-    int w  = N::PED::GET_ATTRIBUTE_RANK(player, 14);
     int st = N::PED::GET_ATTRIBUTE_RANK(player, 19);
     int hp = N::PED::GET_ATTRIBUTE_RANK(player, 0);
     int sm = N::PED::GET_ATTRIBUTE_RANK(player, 1);
+    const uint32_t pf = N::ENTITY::GET_ENTITY_MODEL(player) == 0x6B13B6B43F959856ULL
+                            ? shades::engine::rage::hashes::kStatPrefixProtagB : shades::engine::rage::hashes::kStatPrefixProtagA;
+    int muscleStat = 0, weightStat = 0;
+    const bool gm = shades::engine::rage::statGetInt(0xBA36579Au, pf, muscleStat);
+    const bool gw = shades::engine::rage::statGetInt(0x9C0E774Cu, pf, weightStat);
+    char ms[16], ws[16];
+    if (gm) std::snprintf(ms, sizeof(ms), "%d", muscleStat); else std::snprintf(ms, sizeof(ms), "?");
+    if (gw) std::snprintf(ws, sizeof(ws), "%d", weightStat); else std::snprintf(ws, sizeof(ws), "?");
     std::snprintf(g_bodyReadoutCache, sizeof(g_bodyReadoutCache),
-        "Mus:%d  Wt:%d  Str:%d  HP:%d  Stm:%d", m, w, st, hp, sm);
+        "Mus %d (stat %s)  Wt stat %s  Str %d  HP %d  Stm %d", m, ms, ws, st, hp, sm);
 }
 static bool     g_prevVehInvisible = false;
 static bool     g_prevVehGhost = false;
@@ -493,7 +537,7 @@ static void tuneRadioFully(ShadesState& s, Ped player, Vehicle veh, bool inVeh, 
         N::AUDIO::TUNE_PLAYER_RADIO(stationHash, 1u);
         s.mobileRadio = true;
         g_prevMobileRadio = true;
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_state.mobileRadio = true;
     }
 }
@@ -507,6 +551,119 @@ static constexpr int kMaxPool = 512;
 static ShviGuid g_pedBuf[kMaxPool];
 static ShviGuid g_vehBuf[kMaxPool];
 static ShviGuid g_objBuf[kMaxPool];
+
+// ---- Traffic Chaos (rebuilt 2026-12-11) ------------------------------------------------------------------------------
+// The old "Eject Drivers" called TASK_EVERYONE_LEAVE_VEHICLE on every car within 55 m EVERY frame: re-tasking the same
+// peds 60x a second is what crashed the game (same pattern as the Scene Editor scenario crash). One-shot effects now
+// fire once per car (remembered by handle), the rest are paced, and the range is a slider (default 150 m).
+static std::unordered_map<uint64_t, float> g_chaosOnce;   // car -> sim time it got its one-shot effect
+static float g_chaosOnceReset = 0.0f;
+static int   g_chaosOnceThisTick = 0;
+static uint64_t chaosKey(const Entity& e) { return e.lo ^ (e.hi * 0x9E3779B97F4A7C15ull); }
+
+static void tickTrafficChaos(ShadesState& s, Vehicle v, Vec3 vp, Vec3 pPos, Ped player, Vehicle myVeh, bool inVeh, int i, float ft) {
+    (void)ft; (void)myVeh; (void)inVeh;
+    const uint64_t key = chaosKey(v);
+    auto once = [&](float again) -> bool {   // true once per car (again = seconds before it may repeat, 0 = never)
+        if (g_chaosOnceThisTick >= 3) return false;   // at most 3 one-shot effects per frame
+        auto it = g_chaosOnce.find(key);
+        if (it != g_chaosOnce.end() && (again <= 0.0f || g_simTime - it->second < again)) return false;
+        g_chaosOnce[key] = g_simTime; ++g_chaosOnceThisTick;
+        return true;
+    };
+    Ped drv = N::VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, -1);
+    const bool hasNpcDriver = drv.valid() && drv != player && N::ENTITY::DOES_ENTITY_EXIST(drv) && !N::PED::IS_PED_A_PLAYER(drv);
+    if (!hasNpcDriver && s.trafficChaosIdx != 9 && s.trafficChaosIdx != 14) return;   // parked cars only join a few modes
+    const float phase = g_simTime + (float)i * 0.37f;
+    switch (s.trafficChaosIdx) {
+        case 1: N::VEHICLE::SET_VEHICLE_FORWARD_SPEED(v, 45.0f); break;                                         // Reckless Speeders
+        case 2: N::VEHICLE::SET_VEHICLE_STEER_BIAS(v, std::sin(g_simTime * 3.0f + i) * 0.8f); break;            // All Cars Swerve
+        case 3: if (once(0.0f)) N::VEHICLE::SET_VEHICLE_OUT_OF_CONTROL(v, false, false); break;                 // Out-of-Control
+        case 4: N::VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE(v, 5.0f); break;                                   // Pit-Crew Turbo
+        case 5:                                                                                                  // Eject Drivers
+            if (once(0.0f)) {
+                if (N::ENTITY::GET_ENTITY_SPEED(v) < 25.0f) N::PED::TASK_LEAVE_VEHICLE(drv, v, 4160 /*jump out, don't close door*/);
+                else N::PED::KNOCK_PED_OFF_VEHICLE(drv);
+            }
+            break;
+        case 6: {                                                                                                // Kamikaze (Chase You)
+            Vec3 to = vNorm(vSub(pPos, vp));
+            Vec3 cur = N::ENTITY::GET_ENTITY_VELOCITY(v);
+            Vec3 want = vScale(to, 28.0f);
+            N::ENTITY::SET_ENTITY_VELOCITY(v, { cur.x + (want.x - cur.x) * 0.06f, cur.y + (want.y - cur.y) * 0.06f, cur.z, 0 });
+            break;
+        }
+        case 7: if (std::fmod(phase, 2.4f) < 0.03f) N::ENTITY::SET_ENTITY_VELOCITY(v, vAdd(N::ENTITY::GET_ENTITY_VELOCITY(v), { 0, 0, 7.0f, 0 })); break; // Bunny Hop Traffic
+        case 8: N::VEHICLE::SET_VEHICLE_FORWARD_SPEED(v, -14.0f); break;                                        // Reverse Gear
+        case 9: {                                                                                                // Moon Traffic (Float)
+            N::WORLD::ACTIVATE_PHYSICS(v);
+            Vec3 vv = N::ENTITY::GET_ENTITY_VELOCITY(v);
+            N::ENTITY::SET_ENTITY_VELOCITY(v, { vv.x, vv.y, std::clamp(vv.z + 0.35f, -2.0f, 1.6f), 0 });
+            break;
+        }
+        case 10: N::ENTITY::SET_ENTITY_ANGULAR_VELOCITY(v, { 0, 0, 3.5f, 0 }); break;                           // Spin Cycle
+        case 11: if (once(6.0f) && (std::rand() % 4) == 0) N::ENTITY::SET_ENTITY_VELOCITY(v, vAdd(N::ENTITY::GET_ENTITY_VELOCITY(v), { 0, 0, 32.0f, 0 })); break; // Rocket Launch
+        case 12:                                                                                                 // Explode on Impact
+            if (N::ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING(v) && N::ENTITY::_GET_COLLISION_INTENSITY(v) > 3.0f && once(0.0f))
+                N::VEHICLE::EXPLODE_VEHICLE(v, true, false);
+            break;
+        case 13: N::VEHICLE::SET_VEHICLE_BURNOUT(v, true); break;                                               // Burnouts Everywhere
+        case 14: if (once(8.0f)) N::VEHICLE::START_VEHICLE_ALARM(v); break;                                      // Alarm Chorus
+        case 15: {                                                                                               // Bumper Cars
+            Vec3 cur = N::ENTITY::GET_ENTITY_VELOCITY(v);
+            float a = phase * 0.8f;
+            N::ENTITY::SET_ENTITY_VELOCITY(v, { cur.x + std::cos(a) * 0.9f, cur.y + std::sin(a) * 0.9f, cur.z, 0 });
+            break;
+        }
+        default: break;
+    }
+}
+
+// ---- Make All Random NPCs Flee / Calm City (rebuilt 2026-12-11) ----------------------------------------------------
+// SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME and SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME alone did nothing visible here. Now each
+// nearby ped gets a real task, once (re-checked every 10 s), at most a few per frame so nobody is re-tasked every frame.
+static std::unordered_map<uint64_t, float> g_crowdTasked;   // ped -> sim time of its last flee / calm task
+static std::unordered_map<uint64_t, float> g_calmStage;     // ped -> sim time it was soft-cleared (wander follows)
+
+static void tickCrowdControl(ShadesState& s, Ped player, Vec3 pPos, const ShviGuid* peds, int pedN) {
+    const bool flee = s.allPedsFlee, calm = s.calmCity && !s.allPedsFlee;
+    if (!flee && !calm) { g_crowdTasked.clear(); g_calmStage.clear(); return; }
+    const float range = std::clamp(s.crowdControlRange, 30.0f, 250.0f);
+    const Guid myGroup = N::PED::GET_PED_GROUP_INDEX(player);
+    int budget = 5;
+    for (int i = 0; i < pedN && budget > 0; ++i) {
+        Ped p(peds[i]);
+        if (!p.valid() || p == player || !N::ENTITY::DOES_ENTITY_EXIST(p) || N::ENTITY::IS_ENTITY_DEAD(p)) continue;
+        if (N::PED::IS_PED_A_PLAYER(p) || N::ENTITY::IS_ENTITY_A_MISSION_ENTITY(p) || N::PED::IS_PED_GROUP_MEMBER(p, myGroup)) continue;
+        Vec3 ep = N::ENTITY::GET_ENTITY_COORDS(p, true);
+        if (vDist(ep, pPos) > range) continue;
+        const uint64_t key = chaosKey(p);
+        if (flee) {
+            auto it = g_crowdTasked.find(key);
+            const bool fleeing = shvi::invoke<int>(0xC7E07B7D44331FF4ull, p) != 0;   // IS_PED_FLEEING
+            if (it != g_crowdTasked.end() && (fleeing || g_simTime - it->second < 10.0f)) continue;
+            N::PED::TASK_FLEE_PED(p, player, 0, 0);
+            g_crowdTasked[key] = g_simTime; --budget;
+        } else {
+            // Calm: people who are panicking or fighting are soft-cleared, then sent back to walking around.
+            auto st = g_calmStage.find(key);
+            if (st != g_calmStage.end()) {
+                if (g_simTime - st->second > 0.25f) { N::PED::TASK_WANDER_STANDARD(p); g_calmStage.erase(st); g_crowdTasked[key] = g_simTime; --budget; }
+                continue;
+            }
+            auto it = g_crowdTasked.find(key);
+            if (it != g_crowdTasked.end() && g_simTime - it->second < 10.0f) continue;
+            const bool fleeing = shvi::invoke<int>(0xC7E07B7D44331FF4ull, p) != 0;
+            const bool fighting = N::PED::IS_PED_IN_COMBAT(p);
+            if (!fleeing && !fighting) continue;
+            if (N::PED::IS_PED_IN_ANY_VEHICLE(p)) { g_crowdTasked[key] = g_simTime; continue; }
+            FW::CLEAR_PED_TASKS(p, false);
+            g_calmStage[key] = g_simTime; --budget;
+        }
+    }
+    if (g_crowdTasked.size() > 2048) g_crowdTasked.clear();
+}
+
 
 // ============================================================================
 // Execute Queued One-Shot Actions (100% Real Natives)
@@ -695,7 +852,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             g_syncBodyToState = true;
             applyBodyAndRelationshipNow(player, s, false, true);
             g_bodySaveDebounce = 0.05f;
-            { std::lock_guard<std::mutex> lk(g_mutex); g_state.v2RelTier = 3; g_state.v2RelScore = 100; }
+            { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_state.v2RelTier = 3; g_state.v2RelScore = 100; }
             pushToast("Maxed Jason & Lucia Bond (Tier 3 / +100) & saved!");
             break;
         case ActionId::PlaySelectedEmote: {
@@ -1630,7 +1787,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
                 N::AUDIO::TURN_ENTITY_RADIO_OFF(player, true);
                 s.mobileRadio = false;
                 g_prevMobileRadio = false;
-                std::lock_guard<std::mutex> lk(g_mutex);
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
                 g_state.mobileRadio = false;
             }
             pushToast("Radio OFF");
@@ -1653,7 +1810,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             g_pendingScannerMode = 1;
             g_pendingScannerPos = pPos;
             g_pendingScannerTicks = 3;
-            pushToast("Scanner player APB sent");
+            pushToast("Police report queued (plays when the police are listening)");
             break;
         case ActionId::ScannerVehicleApb:
             N::AUDIO::CANCEL_ALL_POLICE_REPORTS();
@@ -1677,7 +1834,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
             g_pendingScannerMode = 4;
             g_pendingScannerPos = pPos;
             g_pendingScannerTicks = 2;
-            pushToast("Dispatch chirp played");
+            pushToast("Siren blip");
             break;
         case ActionId::TriggerMusicCue: {
             constexpr int n = (int)(sizeof(data::kDynamicMusicCues) / sizeof(data::kDynamicMusicCues[0]));
@@ -1796,6 +1953,7 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
         case ActionId::SaveSettingsIni: saveConfigIni(); break;
         case ActionId::ResetAllDefaults: resetStateDefaults(); pushToast("Settings reset to defaults"); break;
         case ActionId::ReloadAsiPlugins: shviReloadPlugins(); break;
+        case ActionId::HashOverrideReload: hash_override::reloadList(true); break;
         // ---- Minigame, PS5 Places & Secrets Teleports ----
         case ActionId::TeleportMinigame: {
             constexpr int n = (int)(sizeof(data::kMinigameLocations) / sizeof(data::kMinigameLocations[0]));
@@ -1829,6 +1987,39 @@ static void handleAction(ActionId act, ShadesState& s, Ped player, Vehicle veh, 
 // ============================================================================
 // Main Per-Tick Script Fiber Execution
 // ============================================================================
+// Scene Studio fields that both the UI (Details panel, Outliner) and the scene tick write. The tick runs on a copy
+// of g_state; afterwards only the fields the tick itself changed are copied back. Before, every field was copied
+// back whenever anything changed, so a Details edit or Outliner click made while a (slow) tick ran was undone.
+#define SHADES_SCENE_UI_FIELDS(X) \
+    X(sceneFrozen) X(sceneSelectedIdx) X(scenePlaceHeading) X(sceneReticleDist) X(sceneEditOffX) X(sceneEditOffY) \
+    X(sceneEditOffZ) X(sceneEditPitch) X(sceneEditRoll) X(sceneEditYaw) X(sceneEditFrozen) X(sceneEditInvincible) \
+    X(sceneEditScale) X(sceneEditScaleXY) X(sceneEditScaleZ) X(sceneEditVisible) X(sceneEditCollision) \
+    X(sceneEditDynamic) X(sceneEditGravity) X(sceneEditKickable) X(sceneEditAlpha) X(sceneEditTintIdx) \
+    X(sceneEditBurnLevel) X(sceneEditMatFill) X(sceneEditLodDist) X(sceneEditBreakScale) X(sceneEditVehDirt) \
+    X(sceneEditVehLivery) X(sceneEditVehNeonOn) X(sceneEditVehPaintIdx) X(sceneEditVehSecIdx) X(sceneEditVehNeonIdx) \
+    X(sceneActorScenIdx) X(sceneEditFxPresetIdx) X(sceneEditFxScale) X(sceneEditFxPulse) X(sceneEditFxType) \
+    X(sceneEditFxR) X(sceneEditFxG) X(sceneEditFxB) X(sceneEditFxRange) X(sceneEditFxIntensity) X(sceneEditFxExtX) \
+    X(sceneEditFxExtY) X(sceneEditFxExtZ) X(sceneEditFxFeather) X(sceneEditFxStrength) X(sceneEditFxTcIdx) \
+    X(sceneEditFxFogIdx) X(sceneActorKitIdx) X(sceneActorAnimIdx) X(sceneActorFactionIdx) X(sceneActorRoleIdx) \
+    X(sceneActorSpeechIdx) X(sceneEditAttachBoneIdx) X(sceneEditAttachCol)
+struct SceneUiBase {
+#define X(f) decltype(ShadesState::f) f;
+    SHADES_SCENE_UI_FIELDS(X)
+#undef X
+};
+static void captureSceneUiBase(SceneUiBase& b, const ShadesState& s) {
+#define X(f) b.f = s.f;
+    SHADES_SCENE_UI_FIELDS(X)
+#undef X
+}
+// all = the tick reloaded the Details fields from a (new) selected item: copy everything so stale UI values
+// for the old item can't be applied to the new one.
+static void writeBackSceneUi(ShadesState& dst, const ShadesState& s, const SceneUiBase& b, bool all) {
+#define X(f) if (all || !(s.f == b.f)) dst.f = s.f;
+    SHADES_SCENE_UI_FIELDS(X)
+#undef X
+}
+
 void tickFeatures() {
     auto t0 = std::chrono::steady_clock::now();
     if (!shviIsReady()) return;
@@ -1847,7 +2038,7 @@ void tickFeatures() {
             std::string label;
             bool turnedOff = false;
             {
-                std::lock_guard<std::mutex> lk(g_mutex);
+                std::lock_guard<std::recursive_mutex> lk(g_mutex);
                 bool* f = reinterpret_cast<bool*>(reinterpret_cast<char*>(&g_state) + off);
                 if (*f) { *f = false; turnedOff = true; }
                 label = shades::ui::labelForStateFlag(f);
@@ -1865,10 +2056,13 @@ void tickFeatures() {
     }
 
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         s = g_state;
         actions.swap(g_pendingActions);
     }
+    SceneUiBase sceneUiBase;
+    captureSceneUiBase(sceneUiBase, s);
+    const unsigned sceneResyncAtStart = scene_creator::uiResyncSerial();
 
     // Anti-crash bookkeeping (cheap): sync the toggle, keep our crash filter on top, announce blocked crashes.
     {
@@ -1944,7 +2138,7 @@ void tickFeatures() {
     // Stability: NEVER scan all 3 entity pools (especially CObject!) just because a menu button was clicked!
     // Submodule actions (Scene Studio, Spawner, CharSwap, Telemetry) never use g_pedBuf/g_vehBuf/g_objBuf,
     // and scanning CObject mints hundreds of fwScriptGuid entries into GTA VI's internal allocator.
-    const bool needPedPool = meleeNeedPools || needPedAuraLoop || s.zeusStormAura || s.aimAssistAds ||
+    const bool needPedPool = meleeNeedPools || needPedAuraLoop || s.zeusStormAura || s.aimAssistAds || s.allPedsFlee || s.calmCity ||
                              s.showTacticalRadar || s.espPeds || s.espWildlife ||
                              s.zombieApocalypse || s.chaosModeEnabled || s.blackHoleGun;
     const bool needVehPool = meleeNeedPools || needVehAuraLoop || s.autoUnlockLockedVeh ||
@@ -1980,18 +2174,18 @@ void tickFeatures() {
             }
             if (shades::engine::feature_guard::actionBlocked(static_cast<uint32_t>(a))) {
                 std::string lbl;
-                { std::lock_guard<std::mutex> lk(g_mutex); lbl = shades::ui::labelForAction(a); }
+                { std::lock_guard<std::recursive_mutex> lk(g_mutex); lbl = shades::ui::labelForAction(a); }
                 pushToast("\"" + lbl + "\" is off because it crashed twice. Settings > Safety turns it back on.");
                 continue;
             }
             if (a == ActionId::ClearBookmarks) {
-                { std::lock_guard<std::mutex> lk(g_mutex); g_bookmarks.clear(); }
+                { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_bookmarks.clear(); }
                 saveConfigIni(false);
                 pushToast("Cleared all bookmarked options");
                 continue;
             }
             if (a == ActionId::ClearAllKeybinds) {
-                { std::lock_guard<std::mutex> lk(g_mutex); g_keybinds.clear(); }
+                { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_keybinds.clear(); }
                 saveConfigIni(false);
                 pushToast("Cleared all custom keybinds");
                 continue;
@@ -2049,6 +2243,10 @@ void tickFeatures() {
                     s.bodyAutoLockSave = false; s.bodyStatsLoadedFromIni = keep.bodyStatsLoadedFromIni;
                     s.savedSlots = keep.savedSlots;
                 }
+                world_ai::shutdownRestore();   // anchors, hybrids, glitched bodies
+                water_place::shutdownRestore(); // game's own water list back
+                lua_scripts::stopAll();
+                addon_host::effectsOff();       // hosted addons switch off what they apply
                 g_syncPanicReset = true;
                 pushToast("PANIC RESET — All active mods safely disabled & restored!");
                 continue;
@@ -2057,17 +2255,33 @@ void tickFeatures() {
             const bool actionOk = shades::engine::crash_shield::runSlot(shades::engine::crash_shield::Slot::Actions, [&]() {
                 if (!telemetry::handleAction(a, s, player, veh, inVeh, pPos, pHeadDeg, g_hud.scriptTickMs) &&
                     !meta_tuning::handleAction(a, s, player, veh, inVeh, pPos) &&
+                    !give_weapons::handleAction(a, s, player) &&
                     !inventory_armory::handleAction(a, s, player) &&
                     !wardrobe_morphs::handleAction(a, s, player) &&
+                    !body_sculptor::handleAction(a, s, player) &&
+                    !body_shaper::handleAction(a, s, player) &&
+                    !body_rig::handleAction(a, s, player) &&
+                    !player_plus::handleAction(a, s, player) &&
+                    !bone_scaler::handleAction(a, s, player) &&
                     !world_missions::handleAction(a, s, player, veh, inVeh) &&
                     !vehicle_customs_v2::handleAction(a, s, veh, inVeh) &&
+                    !police_vehicles::handleAction(a, s, player, veh, inVeh) &&
+                    !tp_landing::handleAction(a, s, (inVeh && veh.valid()) ? Entity(veh) : player) &&
+                    !wear_look::handleAction(a, s, player) &&
+                    !addon_host::handleAction(a) &&
+                    !wardrobe2::handleAction(a, s, player) &&
                     !ptfx_spooner::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
                     !spawner::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
                     !charswap_econ::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
                     !combat_veh_tweaks::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
                     !scene_creator::handleAction(a, s, player, veh, pPos, pHeadDeg) &&
                     !chopshop::handleAction(a, s, veh, inVeh) &&
-                    !rage_extras::handleAction(a, s, player, veh, inVeh, pPos))
+                    !customizer::handleAction(a, s, veh, inVeh) &&
+                    !rage_extras::handleAction(a, s, player, veh, inVeh, pPos) &&
+                    !world_ai::handleAction(a, s, player, veh, inVeh, pPos) &&
+                    !water_place::handleAction(a, s, player, pPos) &&
+                    !terrain_probe::handleAction(a, s, player, pPos) && !terrain_sculpt::handleAction(a, s, player, pPos) &&
+                    !lua_scripts::handleAction(a, s))
                 {
                     // Lazily populate ped/veh/obj pools ONLY when a legacy action actually runs!
                     if (poolsReady && !legacyPoolsLoaded) {
@@ -2090,7 +2304,7 @@ void tickFeatures() {
                 // Per-action isolation: the first crash is just stopped, a second one blocks that action.
                 const int faults = shades::engine::feature_guard::noteActionFault(static_cast<uint32_t>(a));
                 std::string lbl;
-                { std::lock_guard<std::mutex> lk(g_mutex); lbl = shades::ui::labelForAction(a); }
+                { std::lock_guard<std::recursive_mutex> lk(g_mutex); lbl = shades::ui::labelForAction(a); }
                 shades::engine::scene_log::event("FGUARD", "action '%s' (%s) faulted x%d%s", lbl.c_str(),
                                                  actionName(a), faults, faults >= 2 ? " -> blocked" : "");
                 pushToast(faults >= 2 ? ("Turned off \"" + lbl + "\" because it crashed twice.")
@@ -2185,18 +2399,31 @@ void tickFeatures() {
             shades::engine::ScriptCtxGuard ctx;
             N::AUDIO::SET_POLICE_SCANNER_ENABLED(true);
             bool ret = true;
-            if (g_pendingScannerMode == 1) {
-                N::AUDIO::PLAY_SCANNER_DISPATCH_CHIRP();
-                N::AUDIO::PLAY_POLICE_SCANNER_PLAYER_REPORT();
-            } else if (g_pendingScannerMode == 2) {
-                N::AUDIO::PLAY_SCANNER_DISPATCH_CHIRP();
-                ret = N::AUDIO::PLAY_POLICE_SCANNER_VEHICLE_REPORT(player, true);
-                if (!ret) ret = N::AUDIO::PLAY_POLICE_SCANNER_COORD_REPORT(g_pendingScannerPos);
+            // 2026-12-11: the SDK names for these hashes are GTA V guesses. In GTA VI (rage.tools natives.json):
+            //   0x30378601D0006082 = _QUEUE_LAW_REPORT_PED(ped, bool)     ("PLAY_POLICE_SCANNER_VEHICLE_REPORT" in the SDK)
+            //   0x6BB578E4FC89D874 = _QUEUE_LAW_REPORT_LOCATION(pos)      ("PLAY_POLICE_SCANNER_COORD_REPORT")
+            //   0x6E1B592683AFCE7D = _NOTIFY_PLAYER_DIED                  ("PLAY_SCANNER_DISPATCH_CHIRP")  -> never call
+            //   0x5F6457FA0A39DB7F = _REPORT_LOCAL_PLAYER_DEATH_TO_LAW    ("PLAY_POLICE_SCANNER_PLAYER_REPORT") -> never call
+            // The old buttons told the game the player had died, which is why nothing sensible happened.
+            if (g_pendingScannerMode == 1 || g_pendingScannerMode == 2) {
+                ret = N::AUDIO::PLAY_POLICE_SCANNER_VEHICLE_REPORT(player, g_pendingScannerMode == 1);   // _QUEUE_LAW_REPORT_PED
             } else if (g_pendingScannerMode == 3) {
-                N::AUDIO::PLAY_SCANNER_DISPATCH_CHIRP();
-                ret = N::AUDIO::PLAY_POLICE_SCANNER_COORD_REPORT(g_pendingScannerPos);
+                ret = N::AUDIO::PLAY_POLICE_SCANNER_COORD_REPORT(g_pendingScannerPos);                   // _QUEUE_LAW_REPORT_LOCATION
             } else if (g_pendingScannerMode == 4) {
-                N::AUDIO::PLAY_SCANNER_DISPATCH_CHIRP();
+                // Siren blip: your own car, or the closest car around you (police cars have the sound)
+                Vehicle sv = inVeh ? veh : Vehicle{};
+                if (!sv.valid() && poolsReady) {
+                    if (vehN == 0) vehN = shades::engine::pools::getAllVehicles(g_vehBuf, kMaxPool);
+                    float best = 80.0f;
+                    for (int i = 0; i < vehN; ++i) {
+                        Vehicle v(g_vehBuf[i]);
+                        if (!N::ENTITY::DOES_ENTITY_EXIST(v) || N::VEHICLE::GET_VEHICLE_CLASS(v) != 18 /*emergency*/) continue;
+                        const float d = vDist(N::ENTITY::GET_ENTITY_COORDS(v, true), g_pendingScannerPos);
+                        if (d < best) { best = d; sv = v; }
+                    }
+                }
+                if (sv.valid()) shvi::invoke<void>(0x73BC36E97F8814A2ull, sv);   // BLIP_SIREN
+                ret = sv.valid();
             }
             {
                 char sbuf[128]{};
@@ -2700,9 +2927,18 @@ void tickFeatures() {
                 N::PED::SET_RELATIONSHIP_BETWEEN_GROUPS(3, data::kGangGroupHashes[a], data::kGangGroupHashes[b]);
         g_prevGangWars = false;
     }
+    // Six stars (Kerosene research/wanted, traced in game on 1.0.2.1): the game also caps the wanted SCORE one point under
+    // the 6-star threshold (17010 < 17011), so a level-6 raise stopped at 5 stars. When the game gives the 6th star itself
+    // a script calls SET_MAX_WANTED_LEVEL(6) and _SET_MAX_WANTED_LEVEL_2(20000): the "_2" native is the score cap.
+    constexpr uint64_t kSetMaxWantedScore = 0xEA51341D15921F32ull;   // _SET_MAX_WANTED_LEVEL_2 (score cap)
+    constexpr uint64_t kRaiseWanted       = 0x88C97E5E37D82C5Full;   // VI_RAISE_PLAYER_WANTED_LEVEL (ped, level): only raises
+    auto sixStarCap = [&](int cap) {
+        if (cap >= 6 && shviIsNativeAvailable(kSetMaxWantedScore)) shvi::invoke<void>(kSetMaxWantedScore, 20000);
+    };
     if (s.maxWantedCap != g_prevMaxWantedCap) {
         shades::engine::rage::setMaxWantedLevel(s.maxWantedCap);
         N::PLAYER::SET_MAX_WANTED_LEVEL(s.maxWantedCap);
+        sixStarCap(s.maxWantedCap);
         g_prevMaxWantedCap = s.maxWantedCap;
     }
     if (s.wantedLevel != g_prevWantedLevel) {
@@ -2711,7 +2947,13 @@ void tickFeatures() {
             N::PLAYER::SET_MAX_WANTED_LEVEL(s.wantedLevel);
             g_prevMaxWantedCap = s.wantedLevel;
         }
-        shades::engine::rage::setWantedLevel(shades::engine::rage::getLocalPlayerPed(), s.wantedLevel);
+        sixStarCap((std::max)(s.wantedLevel, g_prevMaxWantedCap));
+        if (s.wantedLevel > 0 && shviIsNativeAvailable(kRaiseWanted)) {
+            N::PLAYER::CLEAR_PLAYER_WANTED_LEVEL(player);                 // the raise only goes up, hence the clear first
+            shvi::invoke<void>(kRaiseWanted, player, s.wantedLevel);
+        }
+        if (N::PLAYER::GET_PLAYER_WANTED_LEVEL(player) != s.wantedLevel)
+            shades::engine::rage::setWantedLevel(shades::engine::rage::getLocalPlayerPed(), s.wantedLevel);
         if (s.wantedLevel == 0) N::PLAYER::CLEAR_PLAYER_WANTED_LEVEL(player);
         g_prevWantedLevel = s.wantedLevel;
     }
@@ -2764,23 +3006,38 @@ void tickFeatures() {
     }
 
     // ---- 2. TELEPORT / NOCLIP / FREEZE (KB + Full XInput Controller) ----
+    // The game's own walk / jump / crouch / drive inputs are blocked while flying: the frozen ped used to keep
+    // trying to walk and jump under us (the twitching), and Space/Ctrl also crouched and jumped.
+    static constexpr Hash kFlyBlockedInputs[] = {
+        0x4D8FB4C1u /*INPUT_MOVE_LR*/, 0xFDA83190u /*INPUT_MOVE_UD*/, 0xD9D0E1C0u /*INPUT_JUMP*/,
+        0x8FFC75D6u /*INPUT_SPRINT*/,  0xDB096B85u /*INPUT_DUCK*/,
+        0x5B9FD4E2u /*INPUT_VEH_ACCELERATE*/, 0x6E1F639Bu /*INPUT_VEH_BRAKE*/, 0x65D24C98u /*INPUT_VEH_HANDBRAKE*/
+    };
+    static Vec3 s_noclipVel{};
     if (FG_SCOPE(s.noclip); s.noclip && !s.sceneStudioCam) {
+        const bool menuOpen = g_menuOpen.load();
+        for (Hash c : kFlyBlockedInputs) N::PAD::DISABLE_CONTROL_ACTION(0, c, true);
         N::ENTITY::FREEZE_ENTITY_POSITION(moveEnt, true);
         N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(moveEnt, false, false);
-        const bool padFly = featPad.connected && !g_menuOpen.load();
-        const bool boost  = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) ||
+        N::ENTITY::SET_ENTITY_VELOCITY(moveEnt, { 0.0f, 0.0f, 0.0f, 0.0f });
+        const bool padFly = featPad.connected && !menuOpen;
+        const bool kbFly  = !menuOpen;   // arrow keys / Enter drive the menu; never fly while it is open
+        const bool boost  = (kbFly && (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) ||
                             (padFly && (featPad.held(shades::engine::gamepad::kLeftThumb) || featPad.held(shades::engine::gamepad::kBtnA)));
-        const bool slow   = ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ||
+        const bool slow   = (kbFly && (GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ||
                             (padFly && featPad.held(shades::engine::gamepad::kLeftShoulder));
         float spd = s.noclipSpeed * (boost ? 3.0f : (slow ? 0.30f : 1.0f));
         Vec3 right = vNorm({ fwd.y, -fwd.x, 0.0f, 0.0f });
         float mFwd = 0.0f, mRight = 0.0f, mUp = 0.0f;
-        if (GetAsyncKeyState('W') & 0x8000) mFwd += 1.0f;
-        if (GetAsyncKeyState('S') & 0x8000) mFwd -= 1.0f;
-        if (GetAsyncKeyState('D') & 0x8000) mRight += 1.0f;
-        if (GetAsyncKeyState('A') & 0x8000) mRight -= 1.0f;
-        if (GetAsyncKeyState(VK_SPACE) & 0x8000)   mUp += 1.0f;
-        if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mUp -= 1.0f;
+        if (kbFly) {
+            if (GetAsyncKeyState('W') & 0x8000) mFwd += 1.0f;
+            if (GetAsyncKeyState('S') & 0x8000) mFwd -= 1.0f;
+            if (GetAsyncKeyState('D') & 0x8000) mRight += 1.0f;
+            if (GetAsyncKeyState('A') & 0x8000) mRight -= 1.0f;
+            if (GetAsyncKeyState(VK_SPACE) & 0x8000)   mUp += 1.0f;
+            if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState('Q') & 0x8000)) mUp -= 1.0f;
+            if (GetAsyncKeyState('E') & 0x8000) mUp += 1.0f;
+        }
         if (padFly) {
             mFwd   += featPad.ly;
             mRight += featPad.lx;
@@ -2789,32 +3046,107 @@ void tickFeatures() {
         mFwd   = std::clamp(mFwd,   -1.0f, 1.0f);
         mRight = std::clamp(mRight, -1.0f, 1.0f);
         mUp    = std::clamp(mUp,    -1.0f, 1.0f);
-        Vec3 delta{
+        Vec3 dir{
             fwd.x * mFwd + right.x * mRight,
             fwd.y * mFwd + right.y * mRight,
             fwd.z * mFwd + mUp,
             0.0f
         };
-        if (vLen(delta) > 0.01f) {
+        if (vLen(dir) > 1.0f) dir = vNorm(dir);
+        // Smooth glide: velocity eases toward the input (~0.1 s), so starts and stops don't jerk.
+        const Vec3 target = vScale(dir, spd);
+        const float k = 1.0f - std::exp(-ft * 10.0f);
+        s_noclipVel = vAdd(s_noclipVel, vScale(vSub(target, s_noclipVel), k));
+        if (vLen(target) < 0.01f && vLen(s_noclipVel) < 0.05f) s_noclipVel = Vec3{};
+        if (vLen(s_noclipVel) > 0.01f) {
             Vec3 cur = N::ENTITY::GET_ENTITY_COORDS(moveEnt, true);
-            N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(moveEnt, vAdd(cur, vScale(delta, spd * ft)), true, false, false, 0);
+            N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(moveEnt, vAdd(cur, vScale(s_noclipVel, ft)), true, false, false, 0);
         }
+        // Face where the camera looks, so W always flies "forward" from the body's point of view too.
+        if (std::fabs(fwd.x) + std::fabs(fwd.y) > 0.05f) N::ENTITY::SET_ENTITY_HEADING(moveEnt, std::atan2(-fwd.x, fwd.y));
     } else if (g_prevNoclip) {
+        s_noclipVel = Vec3{};
         N::ENTITY::FREEZE_ENTITY_POSITION(moveEnt, false);
         N::ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(moveEnt, true, true);
-        if (FG_SCOPE(s.noclipGroundSnap); s.noclipGroundSnap) safeTeleportEntity(moveEnt, N::ENTITY::GET_ENTITY_COORDS(moveEnt, true), true);
+        if (FG_SCOPE(s.noclipGroundSnap); s.noclipGroundSnap) {
+            // Smart snap: drop onto the floor directly BELOW you (a room, a bridge deck), not the highest roof
+            // above you as before. Only when nothing is below (under the map) does it go up to the surface.
+            Vec3 cur = N::ENTITY::GET_ENTITY_COORDS(moveEnt, true);
+            const float lift = inVeh ? 0.6f : 1.0f;
+            N::WORLD::REQUEST_COLLISION_AT_COORD(cur);
+            int h = N::SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(
+                Vec3{ cur.x, cur.y, cur.z + 0.3f, 0.0f }, Vec3{ cur.x, cur.y, cur.z - 1500.0f, 0.0f }, -1, moveEnt, 7);
+            int hit = 0; float end4[4]{}; float norm4[4]{}; Entity hitEnt{};
+            N::SHAPETEST::GET_SHAPE_TEST_RESULT(h, &hit, end4, norm4, &hitEnt, true);
+            if (hit && hitEnt != Entity(player)) {
+                N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(moveEnt, Vec3{ cur.x, cur.y, end4[2] + lift, 0.0f }, true, false, false, 0.0f);
+            } else {
+                safeTeleportEntity(moveEnt, cur, true);
+            }
+            if (inVeh) N::VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY(veh);
+        }
     }
     g_prevNoclip = (s.noclip && !s.sceneStudioCam);
 
     if (FG_SCOPE(s.freezePos); s.freezePos || g_prevFreeze) { N::ENTITY::FREEZE_ENTITY_POSITION(moveEnt, s.freezePos); g_prevFreeze = s.freezePos; }
+    // Zero gravity (space walk). The old version added +0.34 m/s up EVERY frame and fought the ground,
+    // so you either rocketed up or jittered. Now we own the vertical velocity: gravity is switched off on
+    // the body, we hold the speed you had (no acceleration down), Space/E or pad A rise, Ctrl/Q or pad B
+    // sink, WASD drifts you along the camera like a jetpack, and walls/floors/ceilings stop you.
+    static Vec3 s_zgVel{};
     if (FG_SCOPE(s.zeroPlayerGravity); s.zeroPlayerGravity && !inVeh && !s.noclip) {
-        // Pure velocity buoyancy (avoids faulting PED::SET_PED_GRAVITY 0x495269F5600BB849)
-        Vec3 zv = N::ENTITY::GET_ENTITY_VELOCITY(player);
-        float nz = std::clamp(zv.z + 0.34f, -0.35f, 2.2f);
-        N::ENTITY::SET_ENTITY_VELOCITY(player, { zv.x, zv.y, nz, 0.0f });
+        if (!g_prevZeroG) {
+            s_zgVel = N::ENTITY::GET_ENTITY_VELOCITY(player);
+            if (!N::ENTITY::IS_ENTITY_IN_AIR(player)) s_zgVel.z = std::max(s_zgVel.z, 1.6f);   // lift off
+        }
+        N::ENTITY::SET_ENTITY_HAS_GRAVITY(player, false);
+        N::PED::SET_PED_CAN_RAGDOLL(player, false);
+        N::PAD::DISABLE_CONTROL_ACTION(0, 0xD9D0E1C0u /*INPUT_JUMP*/, true);
+        N::PAD::DISABLE_CONTROL_ACTION(0, 0xDB096B85u /*INPUT_DUCK*/, true);
+        const bool menuOpen = g_menuOpen.load();
+        const bool padOk = featPad.connected && !menuOpen;
+        float up = 0.0f, mFwd = 0.0f, mRight = 0.0f;
+        if (!menuOpen) {
+            if ((GetAsyncKeyState(VK_SPACE) & 0x8000) || (GetAsyncKeyState('E') & 0x8000)) up += 1.0f;
+            if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState('Q') & 0x8000)) up -= 1.0f;
+            if (GetAsyncKeyState('W') & 0x8000) mFwd += 1.0f;
+            if (GetAsyncKeyState('S') & 0x8000) mFwd -= 1.0f;
+            if (GetAsyncKeyState('D') & 0x8000) mRight += 1.0f;
+            if (GetAsyncKeyState('A') & 0x8000) mRight -= 1.0f;
+        }
+        if (padOk) {
+            if (featPad.held(shades::engine::gamepad::kBtnA)) up += 1.0f;
+            if (featPad.held(shades::engine::gamepad::kBtnB)) up -= 1.0f;
+            mFwd += featPad.ly; mRight += featPad.lx;
+        }
+        up = std::clamp(up, -1.0f, 1.0f);
+        mFwd = std::clamp(mFwd, -1.0f, 1.0f);
+        mRight = std::clamp(mRight, -1.0f, 1.0f);
+        Vec3 camF = camForwardVec();
+        Vec3 flatF = vNorm({ camF.x, camF.y, 0.0f, 0.0f });
+        Vec3 flatR = vNorm({ flatF.y, -flatF.x, 0.0f, 0.0f });
+        // Thrust 5 m/s^2, light drag so you coast, top speed 8 m/s.
+        const float thrust = 5.0f * ft;
+        s_zgVel.x += (flatF.x * mFwd + flatR.x * mRight) * thrust;
+        s_zgVel.y += (flatF.y * mFwd + flatR.y * mRight) * thrust;
+        s_zgVel.z += up * thrust;
+        const float drag = std::exp(-ft * 0.35f);
+        s_zgVel = vScale(s_zgVel, drag);
+        if (vLen(s_zgVel) > 8.0f) s_zgVel = vScale(vNorm(s_zgVel), 8.0f);
+        // Hit something? The real velocity is far below what we asked for on that axis -> stop on that axis.
+        Vec3 real = N::ENTITY::GET_ENTITY_VELOCITY(player);
+        if (g_prevZeroG) {
+            if (std::fabs(s_zgVel.z) > 0.6f && std::fabs(real.z) < 0.15f) s_zgVel.z = 0.0f;
+            if (std::fabs(s_zgVel.x) > 0.6f && std::fabs(real.x) < 0.15f) s_zgVel.x *= 0.2f;
+            if (std::fabs(s_zgVel.y) > 0.6f && std::fabs(real.y) < 0.15f) s_zgVel.y *= 0.2f;
+        }
+        N::ENTITY::SET_ENTITY_VELOCITY(player, s_zgVel);
         g_prevZeroG = true;
     } else if (g_prevZeroG) {
         g_prevZeroG = false;
+        s_zgVel = Vec3{};
+        N::ENTITY::SET_ENTITY_HAS_GRAVITY(player, true);
+        N::PED::SET_PED_CAN_RAGDOLL(player, !s.noRagdoll);
     }
     if (FG_SCOPE(s.lockInteriorRoom); s.lockInteriorRoom) {
         int iid = N::INTERIOR::GET_INTERIOR_FROM_ENTITY(player);
@@ -3006,8 +3338,77 @@ void tickFeatures() {
                     N::PED::TASK_KNOCKED_OUT(hitE, 15000, false);
                 }
                 break;
+            // ---- added 2026-12-11 ----
+            case 22: // Delete Gun: removes the ped / car / prop you shoot (never you or your car)
+                if (hit && hitE.valid() && hitE != player && hitE != veh && N::ENTITY::DOES_ENTITY_EXIST(hitE)) {
+                    Entity del = hitE;
+                    shades::xnat::setEntityAsMissionEntity(del, true, true);
+                    shades::xnat::deleteEntity(del);
+                }
+                break;
+            case 23: // Balloon Gun: whatever you hit floats up for a few seconds
+                if (hit && hitE.valid() && hitE != player && hitE != veh) {
+                    if (N::ENTITY::IS_ENTITY_A_PED(hitE)) N::PED::SET_PED_TO_RAGDOLL(hitE, 6000, 7000);
+                    bool dup = false;
+                    for (auto& b : g_balloonTargets) if (b.ent == hitE) { b.timer = 6.0f; dup = true; }
+                    if (!dup && g_balloonTargets.size() < 24) g_balloonTargets.push_back(OrbitalTarget{ hitE, 6.0f, false });
+                }
+                break;
+            case 24: // Magnet Gun: yanks the target to you
+                if (hit && hitE.valid() && hitE != player && hitE != veh) {
+                    if (N::ENTITY::IS_ENTITY_A_PED(hitE)) N::PED::SET_PED_TO_RAGDOLL(hitE, 2000, 3000);
+                    Vec3 tp = N::ENTITY::GET_ENTITY_COORDS(hitE, true);
+                    Vec3 dir = vNorm(vSub(pPos, tp));
+                    float d = vDist(pPos, tp);
+                    N::ENTITY::SET_ENTITY_VELOCITY(hitE, vAdd(vScale(dir, std::clamp(d * 1.4f, 8.0f, 40.0f)), { 0, 0, 3.0f, 0 }));
+                }
+                break;
+            case 25: // Recruit Gun: the ped you shoot joins your crew and follows you
+                if (hit && hitE.valid() && N::ENTITY::IS_ENTITY_A_PED(hitE) && hitE != player && !N::ENTITY::IS_ENTITY_DEAD(hitE)) {
+                    Ped rp{}; rp.lo = hitE.lo; rp.hi = hitE.hi;
+                    N::PED::SET_PED_AS_GROUP_MEMBER(rp, N::PED::GET_PED_GROUP_INDEX(player));
+                    N::PED::SET_PED_RELATIONSHIP_GROUP_HASH(rp, 0x6F0783F5u /*PLAYER*/);
+                    int mh = N::ENTITY::GET_ENTITY_MAX_HEALTH(rp);
+                    N::ENTITY::SET_ENTITY_HEALTH(rp, mh > 0 ? mh : 200);
+                    pushToast("Recruited - they follow you now");
+                }
+                break;
+            case 26: // Flip Gun: cars land on their roof, people do a backflip into the ground
+                if (hit && hitE.valid() && hitE != player && hitE != veh) {
+                    if (N::ENTITY::IS_ENTITY_A_VEHICLE(hitE)) {
+                        // hop + spin around its own length (same trick as the Barrel Roll stunt)
+                        N::ENTITY::SET_ENTITY_VELOCITY(hitE, { 0, 0, 7.5f, 0 });
+                        Vec3 vf = N::ENTITY::GET_ENTITY_FORWARD_VECTOR(hitE);
+                        N::ENTITY::SET_ENTITY_ANGULAR_VELOCITY(hitE, vScale(vf, 6.5f));
+                    } else {
+                        if (N::ENTITY::IS_ENTITY_A_PED(hitE)) N::PED::SET_PED_TO_RAGDOLL(hitE, 2500, 3500);
+                        N::ENTITY::SET_ENTITY_VELOCITY(hitE, { 0, 0, 14.0f, 0 });
+                    }
+                }
+                break;
+            case 27: // Cluster Bomb Gun: a ring of small blasts around the impact
+                for (int k = 0; k < 8; ++k) {
+                    float a = k * 0.785f;
+                    N::WORLD::ADD_OWNED_EXPLOSION(player, { hitP.x + std::cos(a) * 4.0f, hitP.y + std::sin(a) * 4.0f, hitP.z, 0 }, 0, 0.6f, true, false, 0.15f);
+                }
+                break;
+            case 28: // Money Gun: every person you hit pays you $250
+                if (hit && hitE.valid() && N::ENTITY::IS_ENTITY_A_PED(hitE) && hitE != player) {
+                    if (void* lp = shades::engine::rage::getLocalPlayerPed()) shades::engine::rage::invAddCash(lp, 250u);
+                    pushToast("+$250");
+                }
+                break;
             default: break;
         }
+    }
+    // Balloon Gun targets: gentle lift while their timer runs
+    for (size_t bi = 0; bi < g_balloonTargets.size();) {
+        auto& b = g_balloonTargets[bi];
+        b.timer -= ft;
+        if (b.timer <= 0.0f || !b.ent.valid() || !N::ENTITY::DOES_ENTITY_EXIST(b.ent)) { g_balloonTargets.erase(g_balloonTargets.begin() + bi); continue; }
+        Vec3 bv = N::ENTITY::GET_ENTITY_VELOCITY(b.ent);
+        N::ENTITY::SET_ENTITY_VELOCITY(b.ent, { bv.x * 0.9f, bv.y * 0.9f, 2.2f, 0 });
+        ++bi;
     }
 
     // Gravity Gun
@@ -3282,14 +3683,33 @@ void tickFeatures() {
     if (s.worldGravityIdx != g_prevWorldGravity) { N::WORLD::SET_GRAVITY_LEVEL(s.worldGravityIdx); g_prevWorldGravity = s.worldGravityIdx; }
     if (std::fabs(s.aiMeleeDamageScale - 1.0f) > 0.01f) N::PED::SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER(s.aiMeleeDamageScale);
     if (FG_SCOPE(s.cityBlackout); s.cityBlackout != g_prevCityBlackout) { N::WORLD::SET_FAR_ARTIFICIAL_LIGHTS_DISABLED(s.cityBlackout); g_prevCityBlackout = s.cityBlackout; }
-    if (FG_SCOPE(s.calmCity); s.calmCity) N::WORLD::SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME();
+    if (FG_SCOPE(s.calmCity); s.calmCity) {
+        N::WORLD::SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME();
+        N::PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS_FOR_AMBIENT_PEDS_THIS_FRAME(true);
+    }
     if (FG_SCOPE(s.allPedsFlee); s.allPedsFlee) N::PLAYER::SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME(player);
     if (FG_SCOPE(s.publicEnemyBullseye); s.publicEnemyBullseye || g_prevPublicEnemy) { N::ENTITY::SET_ENTITY_IS_TARGET_PRIORITY(player, s.publicEnemyBullseye); g_prevPublicEnemy = s.publicEnemyBullseye; }
 
     // Foliage Clearer & Navmesh Bubble & Dispatch Sanctuary
-    if (FG_SCOPE(s.foliageClearerAura); s.foliageClearerAura) {
-        if (g_vegSphereHandle == 0) g_vegSphereHandle = N::WORLD::ADD_VEG_MODIFIER_SPHERE(pPos, 18.0f, 1, -1, player);
-    } else if (g_vegSphereHandle != 0) { N::WORLD::REMOVE_VEG_MODIFIER_SPHERE(&g_vegSphereHandle); g_vegSphereHandle = 0; }
+    // Foliage clearer (2026-12-11): the old sphere was made ONCE where you stood (and in "flatten" mode), so it never
+    // followed you and barely showed. Now it is re-made around you every 4 m you move or when the settings change.
+    // Effect = the veg modifier type: 0 remove (cull), 1 flatten, 3 blow apart, 4 push aside.
+    {
+        static Vec3  s_vegAt{};
+        static int   s_vegMode = -1;
+        static float s_vegRadius = 0.0f;
+        if (FG_SCOPE(s.foliageClearerAura); s.foliageClearerAura) {
+            static constexpr int kVegType[4] = { 0, 1, 3, 4 };
+            const int mode = std::clamp(s.foliageEffectIdx, 0, 3);
+            const float rad = std::clamp(s.foliageRadius, 5.0f, 80.0f);
+            const bool moved = vDist(s_vegAt, pPos) > 4.0f;
+            if (g_vegSphereHandle == 0 || moved || mode != s_vegMode || std::fabs(rad - s_vegRadius) > 0.5f) {
+                if (g_vegSphereHandle != 0) { N::WORLD::REMOVE_VEG_MODIFIER_SPHERE(&g_vegSphereHandle); g_vegSphereHandle = 0; }
+                g_vegSphereHandle = N::WORLD::ADD_VEG_MODIFIER_SPHERE(pPos, rad, kVegType[mode], -1, Entity{});
+                s_vegAt = pPos; s_vegMode = mode; s_vegRadius = rad;
+            }
+        } else if (g_vegSphereHandle != 0) { N::WORLD::REMOVE_VEG_MODIFIER_SPHERE(&g_vegSphereHandle); g_vegSphereHandle = 0; s_vegMode = -1; }
+    }
 
     if (FG_SCOPE(s.navmeshCrowdBubble); s.navmeshCrowdBubble) {
         if (g_navBlockId == 0) g_navBlockId = N::WORLD::ADD_NAVMESH_BLOCKING_OBJECT(pPos, { 8.f, 8.f, 4.f, 0 }, 0.0f, 7);
@@ -3364,6 +3784,11 @@ void tickFeatures() {
         N::GRAPHICS::DISABLE_ENTITYMASK(); N::GRAPHICS::SET_ENTITY_MASK_ENABLED(false);
         g_prevChams = false;
     }
+
+    g_chaosOnceThisTick = 0;
+    if (s.trafficChaosIdx == 0 && !g_chaosOnce.empty()) g_chaosOnce.clear();
+    if (g_chaosOnce.size() > 4096) g_chaosOnce.clear();
+    tickCrowdControl(s, player, pPos, g_pedBuf, pedN);
 
     if (needPedAuraLoop) for (int i = 0; i < pedN; ++i) {
         Ped p(g_pedBuf[i]);
@@ -3473,6 +3898,9 @@ void tickFeatures() {
         float dist = vLen(diff);
 
         if (runDistantLodThisTick && dist > 25.0f) N::VEHICLE::SET_VEHICLE_LOD_MULTIPLIER(v, 0.35f);
+        const float chaosRange = std::clamp(s.trafficChaosRange, 30.0f, 400.0f);
+        if (dist > 75.0f && !(s.trafficChaosIdx > 0 && dist < chaosRange)) continue;
+        if (s.trafficChaosIdx > 0 && dist < chaosRange) tickTrafficChaos(s, v, vp, pPos, player, veh, inVeh, i, ft);
         if (dist > 75.0f) continue;
 
         if (FG_SCOPE(s.ghostThroughTraffic); s.ghostThroughTraffic && inVeh && dist < 20.0f) N::ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(veh, v, true);
@@ -3499,13 +3927,6 @@ void tickFeatures() {
             float a = g_simTime * 1.4f + (float)i * 0.9f;
             Vec3 tgt{ pPos.x + std::cos(a) * 11.0f, pPos.y + std::sin(a) * 11.0f, pPos.z + 5.0f, 0 };
             N::ENTITY::SET_ENTITY_VELOCITY(v, vScale(vSub(tgt, vp), 4.0f));
-        }
-        if (s.trafficChaosIdx > 0 && dist < 55.0f) {
-            if (s.trafficChaosIdx == 1) N::VEHICLE::SET_VEHICLE_FORWARD_SPEED(v, 45.0f);
-            else if (s.trafficChaosIdx == 2) N::VEHICLE::SET_VEHICLE_STEER_BIAS(v, std::sin(g_simTime * 3.0f + i) * 0.8f);
-            else if (s.trafficChaosIdx == 3) N::VEHICLE::SET_VEHICLE_OUT_OF_CONTROL(v, false, false);
-            else if (s.trafficChaosIdx == 4) N::VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE(v, 5.0f);
-            else if (s.trafficChaosIdx == 5) N::PED::TASK_EVERYONE_LEAVE_VEHICLE(v, false);
         }
         // Experimental: Time-Freeze Bubble
         if (FG_SCOPE(s.expTimeFreezeBubble); s.expTimeFreezeBubble) {
@@ -3678,40 +4099,6 @@ void tickFeatures() {
     // ---- Phase 6: Scene Creator Studio ----
     static bool s_sceneInitDone = false;
     if (!s_sceneInitDone) { scene_creator::initDefaults(); s_sceneInitDone = true; }
-    const int prevSelIdx = s.sceneSelectedIdx;
-    const bool prevStudioFrozen = s.sceneFrozen;
-    const float prevPlaceHead = s.scenePlaceHeading;
-    const float prevRetDist = s.sceneReticleDist;
-    const float prevEditOffX  = s.sceneEditOffX;
-    const float prevEditOffY  = s.sceneEditOffY;
-    const float prevEditOffZ  = s.sceneEditOffZ;
-    const float prevEditPitch = s.sceneEditPitch;
-    const float prevEditRoll  = s.sceneEditRoll;
-    const float prevEditYaw   = s.sceneEditYaw;
-    const bool prevEditFrz    = s.sceneEditFrozen;
-    const bool prevEditInv    = s.sceneEditInvincible;
-    const float prevEditSc    = s.sceneEditScale;
-    const float prevEditScXY  = s.sceneEditScaleXY;
-    const float prevEditScZ   = s.sceneEditScaleZ;
-    const bool  prevEditVis   = s.sceneEditVisible;
-    const bool  prevEditCol   = s.sceneEditCollision;
-    const bool  prevEditDyn   = s.sceneEditDynamic;
-    const bool  prevEditGrv   = s.sceneEditGravity;
-    const bool  prevEditKck   = s.sceneEditKickable;
-    const float prevEditAlp   = s.sceneEditAlpha;
-    const float prevEditTnt   = s.sceneEditTintIdx;
-    const float prevEditBrn   = s.sceneEditBurnLevel;
-    const float prevEditMfl   = s.sceneEditMatFill;
-    const float prevEditLod   = s.sceneEditLodDist;
-    const float prevEditBrkSc = s.sceneEditBreakScale;
-    const float prevEditVDirt = s.sceneEditVehDirt;
-    const float prevEditVLiv  = s.sceneEditVehLivery;
-    const bool  prevEditVNeon = s.sceneEditVehNeonOn;
-    const int   prevEditVSec  = s.sceneEditVehSecIdx;
-    const int   prevEditVNeoI = s.sceneEditVehNeonIdx;
-    const int   prevActScen   = s.sceneActorScenIdx;
-    const int   prevAttachBn  = s.sceneEditAttachBoneIdx;
-    const bool  prevAttachCol = s.sceneEditAttachCol;
     const bool  hadBpDrag     = s.sceneBpDragPending;
     const bool hadSceneVpClick = s.sceneViewportClickPending;
     const float prevDragDX    = s.sceneDragDeltaX;
@@ -3741,6 +4128,7 @@ void tickFeatures() {
     }
     shades::engine::crash_shield::runSlot(CS::SceneCreator, [&]() {
         scene_creator::tick(s, snap, player, veh, pPos, pHeadDeg);
+        terrain_sculpt::tick(s, pPos);
     });
     // Live Current-Vehicle Native Resizer (works anytime outside Scene Studio!)
     static float s_prevLiveVehScale = 1.0f;
@@ -3766,41 +4154,6 @@ void tickFeatures() {
             s_liveScaledVeh = wantScaled ? veh : Vehicle{};
         }
     }
-    const bool sceneMutated = (s.sceneSelectedIdx != prevSelIdx) ||
-                              (s.sceneFrozen != prevStudioFrozen) ||
-                              (std::fabs(s.scenePlaceHeading - prevPlaceHead) > 0.01f) ||
-                              (std::fabs(s.sceneReticleDist - prevRetDist) > 0.01f) ||
-                              (std::fabs(s.sceneEditOffX - prevEditOffX) > 0.0005f) ||
-                              (std::fabs(s.sceneEditOffY - prevEditOffY) > 0.0005f) ||
-                              (std::fabs(s.sceneEditOffZ - prevEditOffZ) > 0.0005f) ||
-                              (std::fabs(s.sceneEditPitch - prevEditPitch) > 0.005f) ||
-                              (std::fabs(s.sceneEditRoll - prevEditRoll) > 0.005f) ||
-                              (std::fabs(s.sceneEditYaw - prevEditYaw) > 0.005f) ||
-                              (std::fabs(s.sceneEditScale - prevEditSc) > 0.005f) ||
-                              (std::fabs(s.sceneEditScaleXY - prevEditScXY) > 0.005f) ||
-                              (std::fabs(s.sceneEditScaleZ - prevEditScZ) > 0.005f) ||
-                              (s.sceneEditFrozen != prevEditFrz) ||
-                              (s.sceneEditInvincible != prevEditInv) ||
-                              (s.sceneEditVisible != prevEditVis) ||
-                              (s.sceneEditCollision != prevEditCol) ||
-                              (s.sceneEditDynamic != prevEditDyn) ||
-                              (s.sceneEditGravity != prevEditGrv) ||
-                              (s.sceneEditKickable != prevEditKck) ||
-                              (std::fabs(s.sceneEditAlpha - prevEditAlp) > 0.5f) ||
-                              (std::fabs(s.sceneEditTintIdx - prevEditTnt) > 0.5f) ||
-                              (std::fabs(s.sceneEditBurnLevel - prevEditBrn) > 0.01f) ||
-                              (std::fabs(s.sceneEditMatFill - prevEditMfl) > 0.01f) ||
-                              (std::fabs(s.sceneEditLodDist - prevEditLod) > 1.0f) ||
-                              (std::fabs(s.sceneEditBreakScale - prevEditBrkSc) > 0.01f) ||
-                              (std::fabs(s.sceneEditVehDirt - prevEditVDirt) > 0.01f) ||
-                              (std::fabs(s.sceneEditVehLivery - prevEditVLiv) > 0.5f) ||
-                              (s.sceneEditVehNeonOn != prevEditVNeon) ||
-                              (s.sceneEditVehSecIdx != prevEditVSec) ||
-                              (s.sceneEditVehNeonIdx != prevEditVNeoI) ||
-                              (s.sceneActorScenIdx != prevActScen) ||
-                              (s.sceneEditAttachBoneIdx != prevAttachBn) ||
-                              (s.sceneEditAttachCol != prevAttachCol) ||
-                              hadBpDrag || hadSceneVpClick || hadSceneDrag;
 
     auto t1 = std::chrono::steady_clock::now();
     snap.scriptTickMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
@@ -3824,12 +4177,10 @@ void tickFeatures() {
                     applyBodyAndRelationshipNow(player, s, true, true);
                 } else {
                     int m  = N::PED::GET_ATTRIBUTE_RANK(player, 29);
-                    int w  = N::PED::GET_ATTRIBUTE_RANK(player, 14);
                     int st = N::PED::GET_ATTRIBUTE_RANK(player, 19);
                     int hp = N::PED::GET_ATTRIBUTE_RANK(player, 0);
                     int sm = N::PED::GET_ATTRIBUTE_RANK(player, 1);
                     if (m >= 0 && m <= 100) s.bodyMuscleSave = m;
-                    if (w >= 0 && w <= 100) s.bodyWeightSave = w;
                     if (st >= 0 && st <= 100) s.strengthStatSave = st;
                     if (hp >= 0 && hp <= 100) s.bodyHealthStatSave = hp;
                     if (sm >= 0 && sm <= 100) s.bodyStaminaStatSave = sm;
@@ -3876,7 +4227,6 @@ void tickFeatures() {
         if (FG_SCOPE(s.bodyAutoLockSave); s.bodyAutoLockSave && isProtagonistPed(player) && ++g_bodyRelLockTick >= 90) {
             g_bodyRelLockTick = 0;
             bool drifted = (N::PED::GET_ATTRIBUTE_RANK(player, 29) != std::clamp(s.bodyMuscleSave, 0, 100)) ||
-                           (N::PED::GET_ATTRIBUTE_RANK(player, 14) != std::clamp(s.bodyWeightSave, 0, 100)) ||
                            (N::PED::GET_ATTRIBUTE_RANK(player, 19) != std::clamp(s.strengthStatSave, 0, 100));
             if (drifted) {
                 applyBodyAndRelationshipNow(player, s, true, false, false);
@@ -3892,7 +4242,7 @@ void tickFeatures() {
             if (g_bodySaveDebounce <= 0.0f) {
                 g_bodySaveDebounce = -1.0f;
                 {
-                    std::lock_guard<std::mutex> lk(g_mutex);
+                    std::lock_guard<std::recursive_mutex> lk(g_mutex);
                     g_state.bodyMuscleSave = s.bodyMuscleSave;
                     g_state.bodyWeightSave = s.bodyWeightSave;
                     g_state.strengthStatSave = s.strengthStatSave;
@@ -3918,6 +4268,7 @@ void tickFeatures() {
     }
     shades::engine::crash_shield::runSlot(CS::InventoryArmory, [&]() {
         inventory_armory::tick(s, snap, player);
+        give_weapons::tick(s, snap, player);
     });
     shades::engine::crash_shield::runSlot(CS::MetaTuning, [&]() {
         meta_tuning::tick(s, snap, player, veh, inVeh, pPos, ft);
@@ -3925,15 +4276,74 @@ void tickFeatures() {
     shades::engine::crash_shield::runSlot(CS::WardrobeMorphs, [&]() {
         wardrobe_morphs::tick(s, snap, player);
     });
+    // after the Legacy Body Sculptor, so a value both edit ends the frame with the Body Shaper's write
+    shades::engine::crash_shield::runSlot(CS::BodyShaper, [&]() {
+        body_shaper::tick(s, snap, player);
+    });
+    // Body Shape Pro: the rig's body controls (a different store from the Body Shaper's), face / fit / bounce on the
+    // Bone Scaler's shared skeleton hook
+    shades::engine::crash_shield::runSlot(CS::BodyRig, [&]() {
+        body_rig::tick(s, snap, player);
+    });
+    shades::engine::crash_shield::runSlot(CS::BoneScaler, [&]() {
+        bone_scaler::tick(s, snap, player);
+    });
+    // Player+: Heat Clear (police records), the game's own first person, animal controls
+    shades::engine::crash_shield::runSlot(CS::HeatClear, [&]() {
+        player_plus::heatTick(s, snap);
+    });
+    shades::engine::crash_shield::runSlot(CS::FirstPersonGame, [&]() {
+        player_plus::firstPersonTick(s, snap, player);
+    });
+    shades::engine::crash_shield::runSlot(CS::Animals, [&]() {
+        player_plus::animalsTick(s, snap, player);
+    });
     shades::engine::crash_shield::runSlot(CS::WorldMissions, [&]() {
         world_missions::tick(s, snap, player, veh, inVeh, ft);
     });
     shades::engine::crash_shield::runSlot(CS::VehCustomsV2, [&]() {
         vehicle_customs_v2::tick(s, veh, inVeh, ft);
     });
+    shades::engine::crash_shield::runSlot(CS::WearLook, [&]() {
+        wear_look::tick(s, snap, player);
+    });
+    shades::engine::crash_shield::runSlot(CS::Wardrobe2, [&]() {
+        wardrobe2::tick(s, snap, player);
+    });
+    shades::engine::crash_shield::runSlot(CS::TpLanding, [&]() {
+        tp_landing::tick(s, snap);
+    });
+    shades::engine::crash_shield::runSlot(CS::VehPolice, [&]() {
+        police_vehicles::tick(s, snap, player, veh, inVeh);
+    });
+    shades::engine::crash_shield::runSlot(CS::Customizer, [&]() {
+        partguard::tick();   // crash guard for parts from other vehicles (Random Build 2.0)
+        savebackup::tick();  // rolling copies of the game's saves (one bad autosave must never cost the save)
+        customizer::tick(s, veh, inVeh, snap);
+    });
     // rage.tools extras (buffs, stealth, grooming, vehicle hardening, crowd mood, snow, Map Pins).
     // Runs after esp_hud rebuilt the snapshot so the pin beacons survive; each option is FG_SCOPE-guarded.
     rage_extras::tick(s, snap, player, veh, inVeh, pPos);
+    // World AI: vehicle AI/anchors, skin swap for any character, unhinged morphs (shares the CharSwap shield slot)
+    shades::engine::crash_shield::runSlot(CS::CharSwap, [&]() {
+        world_ai::tick(s, snap, player, veh, inVeh, pPos);
+    });
+    // Real water (experimental): placed engine water pools, rebuilt a few frames apart (WorldMissions shield slot)
+    shades::engine::crash_shield::runSlot(CS::WorldMissions, [&]() {
+        water_place::tick(s, snap, player, pPos);
+    });
+    // Lua scripts: each script's resume runs in its own crash_shield::runSlot(LuaScripts) inside tick()
+    lua_scripts::tick(s, snap);
+    // Hosted Kerosene-format addons (Heavy Weight): each addon call runs in its own crash_shield::runSlot(Addons)
+    addon_host::tick(s, snap);
+    // In-game phone: Phone Landscape (hooks ComputeAttachedWorldMatrix only once the option is switched on)
+    shades::engine::crash_shield::runSlot(CS::Phone, [&]() {
+        phone::tick(s, snap, player, pPos);
+    });
+    // Developer: Hash Check Override (hooks one BOOL NATIVE(Hash) handler only while the option is on)
+    shades::engine::crash_shield::runSlot(CS::HashOverride, [&]() {
+        hash_override::tick(s, snap);
+    });
 
     // ---- Zero-Lag Session Telemetry, 1 Hz Mission Script Watcher & F10 Bug-Mark ----
     shades::engine::crash_shield::runSlot(CS::Telemetry, [&]() {
@@ -3942,7 +4352,7 @@ void tickFeatures() {
     shades::engine::crash_shield::pumpLogsAndHud(snap);
 
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         std::swap(g_hud, snap);
         g_state.ptfxBodyAura = s.ptfxBodyAura;
         g_state.ptfxWheelTrails = s.ptfxWheelTrails;
@@ -3962,8 +4372,6 @@ void tickFeatures() {
             g_state.ptfxAutoPulseFreq = s.ptfxAutoPulseFreq;
             g_state.ptfxRainbowMode = s.ptfxRainbowMode;
             g_state.sceneStudioCam = s.sceneStudioCam;
-            g_state.sceneFrozen = s.sceneFrozen;
-            g_state.sceneSelectedIdx = s.sceneSelectedIdx;
         }
         if (hadSceneVpClick) {
             g_state.sceneViewportClickPending = false;
@@ -3983,64 +4391,7 @@ void tickFeatures() {
             if (std::fabs(g_state.sceneDragDeltaZ) < 0.0001f) g_state.sceneDragDeltaZ = 0.0f;
             if (std::fabs(g_state.sceneDragRotYaw) < 0.001f)  g_state.sceneDragRotYaw = 0.0f;
         }
-        if (hasActions || sceneMutated) {
-            g_state.sceneFrozen = s.sceneFrozen;
-            g_state.sceneSelectedIdx = s.sceneSelectedIdx;
-            g_state.scenePlaceHeading = s.scenePlaceHeading;
-            g_state.sceneReticleDist = s.sceneReticleDist;
-            g_state.sceneEditOffX = s.sceneEditOffX;
-            g_state.sceneEditOffY = s.sceneEditOffY;
-            g_state.sceneEditOffZ = s.sceneEditOffZ;
-            g_state.sceneEditPitch = s.sceneEditPitch;
-            g_state.sceneEditRoll = s.sceneEditRoll;
-            g_state.sceneEditYaw = s.sceneEditYaw;
-            g_state.sceneEditFrozen = s.sceneEditFrozen;
-            g_state.sceneEditInvincible = s.sceneEditInvincible;
-            g_state.sceneEditScale = s.sceneEditScale;
-            g_state.sceneEditScaleXY = s.sceneEditScaleXY;
-            g_state.sceneEditScaleZ = s.sceneEditScaleZ;
-            g_state.sceneEditVisible = s.sceneEditVisible;
-            g_state.sceneEditCollision = s.sceneEditCollision;
-            g_state.sceneEditDynamic = s.sceneEditDynamic;
-            g_state.sceneEditGravity = s.sceneEditGravity;
-            g_state.sceneEditKickable = s.sceneEditKickable;
-            g_state.sceneEditAlpha = s.sceneEditAlpha;
-            g_state.sceneEditTintIdx = s.sceneEditTintIdx;
-            g_state.sceneEditBurnLevel = s.sceneEditBurnLevel;
-            g_state.sceneEditMatFill = s.sceneEditMatFill;
-            g_state.sceneEditLodDist = s.sceneEditLodDist;
-            g_state.sceneEditBreakScale = s.sceneEditBreakScale;
-            g_state.sceneEditVehDirt = s.sceneEditVehDirt;
-            g_state.sceneEditVehLivery = s.sceneEditVehLivery;
-            g_state.sceneEditVehNeonOn = s.sceneEditVehNeonOn;
-            g_state.sceneEditVehPaintIdx = s.sceneEditVehPaintIdx;
-            g_state.sceneEditVehSecIdx = s.sceneEditVehSecIdx;
-            g_state.sceneEditVehNeonIdx = s.sceneEditVehNeonIdx;
-            g_state.sceneActorScenIdx = s.sceneActorScenIdx;
-            g_state.sceneEditFxPresetIdx = s.sceneEditFxPresetIdx;
-            g_state.sceneEditFxScale = s.sceneEditFxScale;
-            g_state.sceneEditFxPulse = s.sceneEditFxPulse;
-            g_state.sceneEditFxType = s.sceneEditFxType;
-            g_state.sceneEditFxR = s.sceneEditFxR;
-            g_state.sceneEditFxG = s.sceneEditFxG;
-            g_state.sceneEditFxB = s.sceneEditFxB;
-            g_state.sceneEditFxRange = s.sceneEditFxRange;
-            g_state.sceneEditFxIntensity = s.sceneEditFxIntensity;
-            g_state.sceneEditFxExtX = s.sceneEditFxExtX;
-            g_state.sceneEditFxExtY = s.sceneEditFxExtY;
-            g_state.sceneEditFxExtZ = s.sceneEditFxExtZ;
-            g_state.sceneEditFxFeather = s.sceneEditFxFeather;
-            g_state.sceneEditFxStrength = s.sceneEditFxStrength;
-            g_state.sceneEditFxTcIdx = s.sceneEditFxTcIdx;
-            g_state.sceneEditFxFogIdx = s.sceneEditFxFogIdx;
-            g_state.sceneActorKitIdx = s.sceneActorKitIdx;
-            g_state.sceneActorAnimIdx = s.sceneActorAnimIdx;
-            g_state.sceneActorFactionIdx = s.sceneActorFactionIdx;
-            g_state.sceneActorRoleIdx = s.sceneActorRoleIdx;
-            g_state.sceneActorSpeechIdx = s.sceneActorSpeechIdx;
-            g_state.sceneEditAttachBoneIdx = s.sceneEditAttachBoneIdx;
-            g_state.sceneEditAttachCol = s.sceneEditAttachCol;
-        }
+        writeBackSceneUi(g_state, s, sceneUiBase, scene_creator::uiResyncSerial() != sceneResyncAtStart);
         if (g_syncBodyToState) {
             g_syncBodyToState = false;
             g_state.bodyMuscleSave = s.bodyMuscleSave;
@@ -4139,25 +4490,46 @@ void tickFeatures() {
 
 void shutdownRestore() {
     pollPendingConfigSave();
+    // Each shutdown runs in its own guard: a fault in one must not skip the ones after it, because several of them
+    // take hooks and code patches out of the game that would otherwise point into this module after it unloads.
+#define SD(call) shades::engine::crash_shield::runSlot(shades::engine::crash_shield::Slot::CoreTick, []() { call; })
     // Always join background loader threads FIRST so FreeLibrary never unmaps live thread code!
-    catalog::shutdown();
-    sdata::shutdown();
-    shades::animlib::shutdown();
-    shades::ui::preview::shutdown();
-    shades::engine::crash_shield::runSlot(shades::engine::crash_shield::Slot::CoreTick, []() { shades::sequencer::shutdown(); });
-    zombie_chaos::shutdown();
-    telemetry::shutdown();
-    meta_tuning::shutdown();
-    vehicle_customs_v2::shutdown();
-    world_missions::shutdown();
-    wardrobe_morphs::shutdown();
-    inventory_armory::shutdown();
-    scene_creator::shutdown();
-    combat_veh_tweaks::shutdown();
-    charswap_econ::shutdown();
-    spawner::shutdown();
-    ptfx_spooner::shutdown();
-    rage_extras::shutdownRestore(N::PLAYER::PLAYER_PED_ID());
+    SD(catalog::shutdown());
+    SD(sdata::shutdown());
+    SD(shades::animlib::shutdown());
+    SD(shades::ui::preview::shutdown());
+    SD(shades::sequencer::shutdown());
+    SD(zombie_chaos::shutdown());
+    SD(telemetry::shutdown());
+    SD(meta_tuning::shutdown());
+    SD(vehicle_customs_v2::shutdown());
+    SD(world_missions::shutdown());
+    SD(wardrobe_morphs::shutdown());
+    SD(body_sculptor::shutdown());
+    SD(body_shaper::shutdown());
+    SD(body_rig::shutdown());      // before the Bone Scaler takes the shared skeleton hook out
+    SD(player_plus::shutdown());
+    SD(police_vehicles::shutdown());
+    SD(tp_landing::shutdown());
+    SD(wear_look::shutdown());
+    SD(wardrobe2::shutdown());
+    SD(bone_scaler::shutdown());
+    SD(inventory_armory::shutdown());
+    SD(give_weapons::shutdown());
+    SD(scene_creator::shutdown());
+    SD(combat_veh_tweaks::shutdown());
+    SD(charswap_econ::shutdown());
+    SD(spawner::shutdown());
+    SD(ptfx_spooner::shutdown());
+    SD(rage_extras::shutdownRestore(N::PLAYER::PLAYER_PED_ID()));
+    SD(world_ai::shutdownRestore());
+    SD(water_place::shutdownRestore());
+    SD(lua_scripts::shutdown());
+    SD(addon_host::shutdown());
+    SD(phone::shutdown());
+    SD(partguard::shutdown());
+    SD(hash_override::shutdown());
+#undef SD
     shviClearAllControlLocks();
     if (g_vegSphereHandle != 0) { N::WORLD::REMOVE_VEG_MODIFIER_SPHERE(&g_vegSphereHandle); g_vegSphereHandle = 0; }
     if (g_navBlockId != 0) { N::WORLD::REMOVE_NAVMESH_BLOCKING_OBJECT(&g_navBlockId); g_navBlockId = 0; }

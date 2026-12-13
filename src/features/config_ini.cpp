@@ -16,7 +16,7 @@
 
 namespace shades {
 
-std::mutex                g_mutex;
+std::recursive_mutex      g_mutex;
 ShadesState               g_state;
 HudSnapshot               g_hud;
 std::vector<ActionId>     g_pendingActions;
@@ -39,7 +39,7 @@ void pollPendingConfigSave() {
 }
 
 void resetStateDefaults() {
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::lock_guard<std::recursive_mutex> lk(g_mutex);
     g_state = ShadesState{};
 }
 
@@ -67,7 +67,7 @@ void saveConfigIni(bool showToast) {
     std::vector<std::string> bms;
     std::vector<KeybindEntry> kbs;
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         s = g_state;
         bms = g_bookmarks;
         kbs = g_keybinds;
@@ -111,6 +111,13 @@ void saveConfigIni(bool showToast) {
       << "relLevelSave=" << s.relLevelSave << "\n"
       << "relScoreSave=" << s.relScoreSave << "\n"
       << "bodyAutoLockSave=" << (s.bodyAutoLockSave ? 1 : 0) << "\n"
+      << "sculptExtreme=" << (s.sculptExtreme ? 1 : 0) << "\n"
+      << "sculptMuscleOffset=" << s.sculptMuscleOffset << "\n"
+      << "sculptFatOffset=" << s.sculptFatOffset << "\n"
+      << "sculptLinkBodyStats=" << (s.sculptLinkBodyStats ? 1 : 0) << "\n"
+      << "sculptProfileSlot=" << s.sculptProfileSlot << "\n"
+      << "sculptKeepOn=" << (s.sculptKeepOn ? 1 : 0) << "\n"
+      << "bodyRefreshMode=" << s.bodyRefreshMode << "\n"
       << "rxStayCleanDry=" << (s.rxStayCleanDry ? 1 : 0) << "\n"
       << "rxEngineShield=" << (s.rxEngineShield ? 1 : 0) << "\n"
       << "rxRigidWheels=" << (s.rxRigidWheels ? 1 : 0) << "\n"
@@ -146,7 +153,7 @@ void loadConfigIni() {
     std::string line;
     ShadesState s;
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         s = g_state;
     }
     std::vector<std::string> bms;
@@ -196,6 +203,13 @@ void loadConfigIni() {
         else if (k == "relLevelSave") { s.relLevelSave = std::clamp(asInt(), 1, 4); s.bodyStatsLoadedFromIni = true; }
         else if (k == "relScoreSave") { s.relScoreSave = std::clamp(asInt(), 0, 100); s.bodyStatsLoadedFromIni = true; }
         else if (k == "bodyAutoLockSave") s.bodyAutoLockSave = asBool();
+        else if (k == "sculptExtreme") s.sculptExtreme = asBool();
+        else if (k == "sculptMuscleOffset") s.sculptMuscleOffset = std::clamp(asFlt(), -2.0f, 2.0f);
+        else if (k == "sculptFatOffset") s.sculptFatOffset = std::clamp(asFlt(), -2.0f, 2.0f);
+        else if (k == "sculptLinkBodyStats") s.sculptLinkBodyStats = asBool();
+        else if (k == "sculptProfileSlot") s.sculptProfileSlot = std::clamp(asInt(), 0, 9);
+        else if (k == "sculptKeepOn") s.sculptKeepOn = asBool();
+        else if (k == "bodyRefreshMode") s.bodyRefreshMode = std::clamp(asInt(), 0, 1);
         else if (k == "rxStayCleanDry") s.rxStayCleanDry = asBool();
         else if (k == "rxEngineShield") s.rxEngineShield = asBool();
         else if (k == "rxRigidWheels") s.rxRigidWheels = asBool();
@@ -236,7 +250,7 @@ void loadConfigIni() {
         }
     }
     {
-        std::lock_guard<std::mutex> lk(g_mutex);
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
         g_state = s;
         g_bookmarks = std::move(bms);
         g_keybinds = std::move(kbs);

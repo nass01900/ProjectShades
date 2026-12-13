@@ -2,6 +2,9 @@
 
 // Lightweight dynamic XInput controller reader (zero extra link dependencies).
 // Works even when ScriptHookVI disables GTA VI game controls while the menu or FreeCam is open!
+// A PlayStation controller (DualSense / Edge / DualShock 4, USB or Bluetooth) is read natively over HID
+// (engine/dualsense) and takes priority: Cross = A, Circle = B, Square = X, Triangle = Y, L1/R1 = shoulders,
+// Options = Start, Create = Back, PS = kGuide, touchpad click = kTouchpad.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -13,6 +16,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+
+#include "engine/dualsense.h"
 
 namespace shades::engine::gamepad {
 
@@ -27,6 +32,8 @@ inline constexpr uint16_t kLeftThumb     = 0x0040u;
 inline constexpr uint16_t kRightThumb    = 0x0080u;
 inline constexpr uint16_t kLeftShoulder  = 0x0100u;
 inline constexpr uint16_t kRightShoulder = 0x0200u;
+inline constexpr uint16_t kGuide         = 0x0400u;   // PS button (PlayStation controllers only)
+inline constexpr uint16_t kTouchpad      = 0x0800u;   // touchpad click (PlayStation controllers only)
 inline constexpr uint16_t kBtnA          = 0x1000u;
 inline constexpr uint16_t kBtnB          = 0x2000u;
 inline constexpr uint16_t kBtnX          = 0x4000u;
@@ -97,7 +104,55 @@ inline float normTrig(uint8_t v, float dz = 0.10f) noexcept {
     return (f - dz) / (1.0f - dz);
 }
 
+// A PlayStation controller's report in the XInput layout every consumer already understands
+inline RawXInputState fromPlayStation(const dualsense::State& s) noexcept {
+    RawXInputState r{};
+    uint16_t b = 0;
+    switch (s.hat) {
+        case 0: b |= kDpadUp; break;
+        case 1: b |= kDpadUp | kDpadRight; break;
+        case 2: b |= kDpadRight; break;
+        case 3: b |= kDpadRight | kDpadDown; break;
+        case 4: b |= kDpadDown; break;
+        case 5: b |= kDpadDown | kDpadLeft; break;
+        case 6: b |= kDpadLeft; break;
+        case 7: b |= kDpadLeft | kDpadUp; break;
+        default: break;
+    }
+    if (s.cross) b |= kBtnA;
+    if (s.circle) b |= kBtnB;
+    if (s.square) b |= kBtnX;
+    if (s.triangle) b |= kBtnY;
+    if (s.l1) b |= kLeftShoulder;
+    if (s.r1) b |= kRightShoulder;
+    if (s.l3) b |= kLeftThumb;
+    if (s.r3) b |= kRightThumb;
+    if (s.options) b |= kStart;
+    if (s.create) b |= kBack;
+    if (s.ps) b |= kGuide;
+    if (s.touchClick) b |= kTouchpad;
+    auto axis = [](uint8_t v, bool invert) -> int16_t {
+        int x = static_cast<int>(v) - 128;
+        if (invert) x = -x;
+        x *= 258;
+        return static_cast<int16_t>(x < -32768 ? -32768 : (x > 32767 ? 32767 : x));
+    };
+    r.Gamepad.wButtons = b;
+    r.Gamepad.bLeftTrigger = s.l2;
+    r.Gamepad.bRightTrigger = s.r2;
+    r.Gamepad.sThumbLX = axis(s.lx, false);
+    r.Gamepad.sThumbLY = axis(s.ly, true);    // PlayStation Y grows downwards
+    r.Gamepad.sThumbRX = axis(s.rx, false);
+    r.Gamepad.sThumbRY = axis(s.ry, true);
+    return r;
+}
+
 inline bool readRaw(RawXInputState& out) noexcept {
+    // Native PlayStation controller first (also wins over a Steam Input XInput copy of the same pad)
+    {
+        dualsense::State ps;
+        if (dualsense::latest(ps)) { out = fromPlayStation(ps); return true; }
+    }
     // Shared, rate-limited XInput cache across all 5 PadTracker consumers (UI + Script modules).
     // Calling XInputGetState() on disconnected slots triggers Windows USB/HID PnP stalls (0.3-40ms!).
     // - Connected: poll active slot at most once every 4ms and share across all consumers.

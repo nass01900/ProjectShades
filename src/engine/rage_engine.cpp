@@ -1,10 +1,21 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include "engine/rage_engine.h"
 #include "engine/sig_scan.h"
 #include "engine/world_pools.h"
+#include "engine/scene_log.h"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 #include <excpt.h>
 
 namespace shades::engine::rage {
@@ -64,6 +75,16 @@ namespace rva {
     constexpr uintptr_t kPedSetScaleMetab        = 0x029688F0;
     constexpr uintptr_t kPedSetMetabolismFull    = 0x04BDFE50;
     constexpr uintptr_t kSetPedMovementStyle     = 0x04BE1420;
+    // Locomotion motion types (disassembled 2026-12-10, image pe-stamp 0x6AF783D4): set_ped_movement_style ->
+    // 0x31F88B0(locoCtrl = locoComp(ped+0x9C) + 0x1FD0, hash): archetype = [ctrl+0x158]; 0x424830([arch+0x50], hash)
+    // looks the hash up in a global swiss table (group count u32 at 0x800A268, groups of 0x90 bytes at [0x800A270]:
+    // 16 control bytes + 16 x {u32 hash, u16 typeIdx}), then reads the archetype's u16 table at [arch+0x50][typeIdx]:
+    // 0xFFFF = "this body has no such motion type" and the style call does nothing (why only one style worked).
+    // Otherwise the u16 indexes the global motion type array at [0x800A260].
+    constexpr uintptr_t kGetPedLocoComp          = 0x04D9F7C0;
+    constexpr uintptr_t kLocoFindMotionType      = 0x00424830;
+    constexpr uintptr_t kLocoTypeGroupCount      = 0x0800A268;
+    constexpr uintptr_t kLocoTypeGroups          = 0x0800A270;
     constexpr uintptr_t kResetPedMovementStyle   = 0x04BEE720;
     constexpr uintptr_t kGetPedSpeechEntDirect   = 0x04DD30B0;
     constexpr uintptr_t kGetComponentByHash      = 0x052CD000;
@@ -99,6 +120,7 @@ namespace rva {
     constexpr uintptr_t kWepCompListAdd          = 0x02551070;
     constexpr uintptr_t kWepCompListRemove       = 0x02551150;
     constexpr uintptr_t kWepCompApply            = 0x03B16CB0;
+    constexpr uintptr_t kResolveWeaponObjGuid    = 0x0133BBD0;   // GUID -> CObject (class 0x9CEC50B6)
 
     // MetaPed / Wardrobe / Tattoos / Morphs
     constexpr uintptr_t kGetMetapedType              = 0x02799490;
@@ -110,6 +132,13 @@ namespace rva {
     constexpr uintptr_t kRemoveShopItemByCat     = 0x03E99E20;
     constexpr uintptr_t kSetPedMetapedExpr       = 0x027AB8D0;
     constexpr uintptr_t kApplyPedMetapedExprs    = 0x027AB9E0;
+    // Read side of the same expression set (disassembled 2026-12-10 from the b99f876b image, pe-stamp 0x6AF783D4):
+    // the setter 0x27AB930 does slot = getPedExprSlot(ped+0x9C); byte idx = [0xABC3B18]; set = first of
+    // slot[idx*6+0x18..+0x1D] that is not 0x1E; obj = slot[set*8+0xA0]; map = obj+0xA8. 0x552E824 reads it with
+    // getter(map, (0x833288FB << 32) | hash, float* out).
+    constexpr uintptr_t kGetPedExprSlot          = 0x04D9FA40;
+    constexpr uintptr_t kExprSlotIdxGlobal       = 0x0ABC3B18;
+    constexpr uintptr_t kExprMapGetFloat         = 0x04EFD710;
 
     // Stats / Relationship / Temperament
     constexpr uintptr_t kStatIdIsValid           = 0x012D0610;
@@ -133,6 +162,25 @@ namespace rva {
     constexpr uintptr_t kResetMinimapFow         = 0x044F1420;
     constexpr uintptr_t kSetWaterHeightOffset    = 0x04AA1D90;
     constexpr uintptr_t kSetWaterSeaState        = 0x04AA5B40;
+    // Sea state hard override (2026-12-12): the game only has wave data for Beaufort 0..12 and caps it in three places.
+    constexpr uintptr_t kSeaSetterRange          = 0x04AA5B43;   // cmp eax, 0x0D   (setter: -1..12)
+    constexpr uintptr_t kSeaImplRange            = 0x02E799EB;   // cmp ecx, 0x0C   (0x2E799E0 stores float + flag)
+    constexpr uintptr_t kSeaReaderCap            = 0x009CB207;   // vminss xmm1,xmm1,xmm0: 0x9CB1A0 returns min(12, v)
+    constexpr uintptr_t kWaveLevelTable          = 0x07C82150;
+    // per-frame wave update 0x2E78890: the wave direction is atan2 of the wind vector, called through a pointer
+    constexpr uintptr_t kWaveAtan2Call           = 0x02E789A2;   // FF 15 disp32: call [0x6794620]
+    constexpr uintptr_t kWaveAtan2Ptr            = 0x06794620;   // import: atan2f
+    constexpr uintptr_t kSeaParamsAtan2Call      = 0x0084A0EE;   // same atan2(wind) in the sea params reader 0x84A0A0
+    constexpr uintptr_t kWavePrevAngle           = 0x07EC860C;   // last frame's smoothed direction (radians)
+    // fetch reader 0x9CB130: weather fetch (km), or the constant 100 while the sea state override flag is set
+    constexpr uintptr_t kFetchOverrideJne        = 0x009CB17C;   // 75 06: jne -> the override constant
+    constexpr uintptr_t kFetchOverrideLoad       = 0x009CB184;   // C5 FA 10 05 disp32: vmovss xmm0, [100.0]
+    constexpr uintptr_t kFetchConst100           = 0x06159C58;
+    // Global vehicle mod item table (every part of every vehicle): 0x3D1E490 (_ADD_MOD_ITEM_TO_VEHICLE's add) looks
+    // items up here: db = [kModItemDb], count u32 db+0x14, u32 offsets at [db+0x18], record = [kModItemRecBase] + off,
+    // record+0x20 item hash, record+0x19 == 1 enabled.
+    constexpr uintptr_t kModItemDb               = 0x0AB83EB8;
+    constexpr uintptr_t kModItemRecBase          = 0x0AB83EC0;   // per wave band {levels*, u16 count}, 16 bytes; 0x3C per level
     constexpr uintptr_t kOverrideLodScale        = 0x03E57BB0;
     constexpr uintptr_t kStrRequestSet           = 0x04FEFC40;
     constexpr uintptr_t kStreamHasObjectLoaded   = 0x04DA2360;
@@ -178,6 +226,16 @@ inline bool isValidPtr(const void* p) {
 inline uintptr_t fnAddr(uintptr_t off) {
     if (!g_rage.ready || off == 0 || off + 16 >= g_rage.size) return 0;
     return g_rage.base + off;
+}
+
+// First bytes of an engine function, compared before the first call (SEH-guarded read).
+static bool sehBytesMatch(uintptr_t addr, const uint8_t* want, size_t n) {
+    if (!addr) return false;
+    __try {
+        return std::memcmp(reinterpret_cast<const void*>(addr), want, n) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 static bool ensureInit() {
@@ -798,6 +856,34 @@ static bool sehWepAttachment(uintptr_t getHeldObjFn, uintptr_t getAttachFn, uint
     }
 }
 
+// Weapon OBJECT route (2026-12-11): exactly what the game's own natives do.
+// _ADD_WEAPON_OBJECT_COMPONENTS (handler 0x4A7E7C0 -> 0x4ABDAB0) and _REMOVE_WEAPON_OBJECT_COMPONENT
+// (0x4A8D440 -> 0x4AA4F10) resolve the weapon OBJECT's GUID with 0x133BBD0 (type-checked CObject), take its
+// attachment component 0x4F39FD0(obj+0x9C), push the hash into the change list and apply 0x3B16CB0.
+// Neither checks whether the gun "accepts" the part: that check (_CAN_WEAPON_GUID_ACCEPT_COMPONENT) only lives in
+// the scripts' shop menus. The old route passed the PED's GUID to 0x4A98E00, which never gave back the weapon
+// object, so every attach said "hold a compatible weapon".
+static int sehWepObjAttachment(uintptr_t resolveObjFn, uintptr_t getAttachFn, uintptr_t listOpFn, uintptr_t applyFn,
+                               ShviGuid objGuid, uint32_t compHash) {
+    if (!resolveObjFn || !getAttachFn || !listOpFn || !applyFn || !compHash) return -1;
+    __try {
+        alignas(16) ShviGuid g = objGuid;
+        void* wepObj = reinterpret_cast<void*(*)(const ShviGuid*)>(resolveObjFn)(&g);
+        if (!isValidPtr(wepObj)) return 1;
+        uint32_t wepEntId = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(wepObj) + 0x9C);
+        void* attachComp = reinterpret_cast<void*(*)(uint32_t)>(getAttachFn)(wepEntId);
+        if (!isValidPtr(attachComp)) return 2;
+        WepCompChangeList list{};
+        list.addCap = 0x28u;
+        list.remCap = 0x28u;
+        reinterpret_cast<void(*)(void*, uint32_t)>(listOpFn)(&list, compHash);
+        reinterpret_cast<void(*)(void*, void*)>(applyFn)(attachComp, &list);
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 3;
+    }
+}
+
 static bool sehIsPedProtag(uintptr_t fn, void* ped) {
     if (!fn || !isValidPtr(ped)) return false;
     __try {
@@ -855,6 +941,98 @@ static bool sehStreamAndApplyMetaped(uintptr_t buildItemFn, uintptr_t buildOutfi
         alignas(16) float   zeroVec4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         reinterpret_cast<void(*)(uint8_t*, void*, uint8_t, const uint8_t*, uint8_t, const float*)>(streamApplyFn)(
             outHandle12, ped, 1u, handle12, 2u, zeroVec4);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Finds the ped's MetaPed expression map exactly the way the game's setter does (see kGetPedExprSlot).
+static uintptr_t sehPedExprMap(uintptr_t slotFn, uintptr_t idxGlobal, void* ped) {
+    if (!slotFn || !idxGlobal || !isValidPtr(ped)) return 0;
+    __try {
+        const uint32_t pidx = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(ped) + 0x9C);
+        const uint8_t* slot = reinterpret_cast<const uint8_t*(*)(uint32_t)>(slotFn)(pidx);
+        if (!slot) return 0;
+        const uint32_t off = static_cast<uint32_t>(*reinterpret_cast<const uint8_t*>(idxGlobal)) * 6u;
+        for (uint32_t k = 0; k < 6; ++k) {
+            const uint8_t set = slot[off + 0x18 + k];
+            if (set == 0x1E) continue;
+            const uint8_t* obj = *reinterpret_cast<const uint8_t* const*>(slot + static_cast<size_t>(set) * 8 + 0xA0);
+            return obj ? reinterpret_cast<uintptr_t>(obj + 0xA8) : 0;
+        }
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static bool sehExprMapGet(uintptr_t getFn, uintptr_t map, uint64_t key, float& out) {
+    if (!getFn || !map) return false;
+    __try {
+        // The getter leaves the output alone when the key is missing: a NaN sentinel tells the two apart.
+        float v = std::numeric_limits<float>::quiet_NaN();
+        reinterpret_cast<void(*)(uintptr_t, uint64_t, float*)>(getFn)(map, key, &v);
+        if (v != v) return false;
+        out = v;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Read-only walk of the map's buckets (layout from the setter 0x4F82240: +0x28 bucket count, +0x30 16-byte
+// buckets {key, desc}, +0x48 value storage; desc & 0x3C00.. == 0x1400.. marks a float at storage + (desc & 0x3FFFFFF)).
+static int sehExprMapList(uintptr_t map, uint32_t nsPrefix, uint32_t* hashes, float* vals, int maxOut) {
+    if (!map || !hashes || !vals || maxOut <= 0) return 0;
+    int n = 0;
+    __try {
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(map + 0x28);
+        const uint8_t* buckets = *reinterpret_cast<const uint8_t* const*>(map + 0x30);
+        const uint8_t* store = *reinterpret_cast<const uint8_t* const*>(map + 0x48);
+        if (!buckets || !store || count == 0 || count > 0x10000) return 0;
+        for (uint32_t i = 0; i < count && n < maxOut; ++i) {
+            const uint64_t key  = *reinterpret_cast<const uint64_t*>(buckets + static_cast<size_t>(i) * 16);
+            const uint64_t desc = *reinterpret_cast<const uint64_t*>(buckets + static_cast<size_t>(i) * 16 + 8);
+            if (!key || static_cast<uint32_t>(key >> 32) != nsPrefix) continue;
+            if ((desc & 0x3C00000000000000ull) != 0x1400000000000000ull) continue;
+            hashes[n] = static_cast<uint32_t>(key);
+            vals[n]   = *reinterpret_cast<const float*>(store + (desc & 0x3FFFFFFull));
+            ++n;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return n;
+}
+
+// Every float key on every track (same walk as sehExprMapList, without the track filter).
+static int sehExprMapListAll(uintptr_t map, uint64_t* keys, float* vals, int maxOut) {
+    if (!map || !keys || !vals || maxOut <= 0) return 0;
+    int n = 0;
+    __try {
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(map + 0x28);
+        const uint8_t* buckets = *reinterpret_cast<const uint8_t* const*>(map + 0x30);
+        const uint8_t* store = *reinterpret_cast<const uint8_t* const*>(map + 0x48);
+        if (!buckets || !store || count == 0 || count > 0x10000) return 0;
+        for (uint32_t i = 0; i < count && n < maxOut; ++i) {
+            const uint64_t key  = *reinterpret_cast<const uint64_t*>(buckets + static_cast<size_t>(i) * 16);
+            const uint64_t desc = *reinterpret_cast<const uint64_t*>(buckets + static_cast<size_t>(i) * 16 + 8);
+            if (!key || (desc & 0x3C00000000000000ull) != 0x1400000000000000ull) continue;
+            const float v = *reinterpret_cast<const float*>(store + (desc & 0x3FFFFFFull));
+            if (v != v) continue;
+            keys[n] = key;
+            vals[n] = v;
+            ++n;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return n;
+}
+
+static bool sehSetExprKey(uintptr_t setExprFn, void* ped, uint64_t key, float value) {
+    if (!setExprFn || !isValidPtr(ped) || !key) return false;
+    __try {
+        reinterpret_cast<void(*)(void*, uint64_t, float)>(setExprFn)(ped, key, value);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1076,6 +1254,33 @@ static uint32_t sehStartScript(uintptr_t fn, uint32_t scriptHash) {
         return reinterpret_cast<uint32_t(*)(uint32_t, const void*)>(fn)(scriptHash, launchParams);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0u;
+    }
+}
+
+// Launch diagnostics (2026-12-11): replicates the program lookup of 0x29DE990 (script name map -> script store slot)
+// without starting anything. 0 = name not in the map, 1 = known but its program is not loaded, 2 = loaded, -1 = fault.
+static int sehScriptProgramState(uintptr_t base, uintptr_t slotFn, uint32_t hash) {
+    __try {
+        const uintptr_t buckets = *reinterpret_cast<const uintptr_t*>(base + 0x9DD7C58);
+        const uint32_t  nBucket = *reinterpret_cast<const uint32_t*>(base + 0x9DD7C60);
+        const uintptr_t entries = *reinterpret_cast<const uintptr_t*>(base + 0x9DD7C48);
+        if (!buckets || !entries || nBucket == 0u) return 0;
+        uint32_t e = reinterpret_cast<const uint32_t*>(buckets)[hash % nBucket];
+        for (int guard = 0; e != 0xFFFFFFFFu && guard < 4096; ++guard) {
+            const uint32_t* ent = reinterpret_cast<const uint32_t*>(entries + static_cast<uintptr_t>(e) * 12u);
+            if (ent[0] == hash) {
+                uint32_t idx = ent[1];
+                if (idx == 0xFFFFFFFFu || (idx & 0x3FFFFFu) == 0x3FFFFFu) return 0;
+                const uint32_t gen = *reinterpret_cast<const uint32_t*>(base + 0x9DD7BD4);
+                const uint32_t handle = ((gen & 0x3Fu) << 22) | (idx & 0x3FFFFFu);
+                void** slot = reinterpret_cast<void**(*)(void*, uint32_t)>(slotFn)(reinterpret_cast<void*>(base + 0x9DD7BC8), handle);
+                return (slot && *slot) ? 2 : 1;
+            }
+            e = ent[2];
+        }
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
     }
 }
 
@@ -1328,6 +1533,109 @@ bool resetPedMovementStyle(void* ped) {
     return sehCallVoidPtr(fnAddr(rva::kResetPedMovementStyle), ped);
 }
 
+// ---- Locomotion motion types (see kGetPedLocoComp) -------------------------------------------------------------
+static bool locoReady() {
+    static int8_t s_ok = -1;
+    if (s_ok < 0) {
+        // The find function's own rip-relative loads prove the two table globals for this build.
+        static const uint8_t kFind[]  = { 0x56, 0x57, 0x44, 0x8B, 0x15, 0x2F, 0x5A, 0xBE, 0x07 };
+        static const uint8_t kFind2[] = { 0x4C, 0x8B, 0x05, 0x25, 0x5A, 0xBE, 0x07 };
+        static const uint8_t kComp[]  = { 0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00 };
+        static const uint8_t kStyle[] = { 0x56, 0x48, 0x83, 0xEC, 0x30, 0x89, 0x54, 0x24, 0x2C, 0x48, 0x8B, 0x81, 0x58, 0x01, 0x00, 0x00 };
+        s_ok = (ensureInit() &&
+                sehBytesMatch(fnAddr(rva::kLocoFindMotionType), kFind, sizeof(kFind)) &&
+                sehBytesMatch(fnAddr(rva::kLocoFindMotionType + 0x14), kFind2, sizeof(kFind2)) &&
+                sehBytesMatch(fnAddr(rva::kGetPedLocoComp), kComp, sizeof(kComp)) &&
+                sehBytesMatch(fnAddr(0x031F88B0), kStyle, sizeof(kStyle))) ? 1 : 0;
+    }
+    return s_ok == 1;
+}
+
+static int sehListLocoTypes(uintptr_t countAddr, uintptr_t groupsAddr, LocoMotionType* out, int maxOut) {
+    int n = 0;
+    __try {
+        const uint32_t groups = *reinterpret_cast<const uint32_t*>(countAddr);
+        const uint8_t* tab = *reinterpret_cast<const uint8_t* const*>(groupsAddr);
+        if (!tab || groups == 0 || groups > 4096) return 0;
+        for (uint32_t g = 0; g < groups && n < maxOut; ++g) {
+            const uint8_t* grp = tab + static_cast<size_t>(g) * 0x90;
+            for (int k = 0; k < 16 && n < maxOut; ++k) {
+                if (grp[k] & 0x80) continue;   // empty / deleted slot
+                const uint32_t h = *reinterpret_cast<const uint32_t*>(grp + 0x10 + k * 8);
+                if (!h || (h & 0x7F) != grp[k]) continue;
+                out[n].hash = h;
+                out[n].typeIdx = *reinterpret_cast<const uint16_t*>(grp + 0x14 + k * 8);
+                ++n;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return n;
+}
+
+// The ped's archetype table: u16 per global motion type.
+static uint16_t* sehPedLocoTable(uintptr_t compFn, void* ped) {
+    if (!compFn || !isValidPtr(ped)) return nullptr;
+    __try {
+        const uint32_t pidx = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(ped) + 0x9C);
+        const uint8_t* comp = reinterpret_cast<const uint8_t*(*)(uint32_t)>(compFn)(pidx);
+        if (!comp) return nullptr;
+        const uint8_t* arch = *reinterpret_cast<const uint8_t* const*>(comp + 0x1FD0 + 0x158);
+        if (!arch) return nullptr;
+        return *reinterpret_cast<uint16_t* const*>(arch + 0x50);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+static bool sehReadU16(const uint16_t* p, uint16_t& out) {
+    __try { out = *p; return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool sehWriteU16Checked(uint16_t* p, uint16_t expect, uint16_t val) {
+    // Only heap data (archetype tables), never the game image; no protection change: a read-only page makes the
+    // SEH-guarded write fail instead of being unprotected.
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    if (a < 0x10000ULL || a > 0x7FFFFFFEFFFFULL || (a & 1ULL) || (a >= g_rage.base && a < g_rage.base + g_rage.size)) return false;
+    uint16_t cur = 0;
+    if (!safeReadBytes(a, &cur, sizeof(cur)) || cur != expect) return false;
+    return safeWriteBytes(a, &val, sizeof(val));
+}
+
+int listLocoMotionTypes(LocoMotionType* out, int maxOut) {
+    if (!out || maxOut <= 0 || !locoReady()) return -1;
+    return sehListLocoTypes(fnAddr(rva::kLocoTypeGroupCount), fnAddr(rva::kLocoTypeGroups), out, maxOut);
+}
+
+int pedLocoSupport(void* ped, uint16_t typeIdx, uint16_t* objIdx) {
+    if (!locoReady() || typeIdx == 0xFFFF) return -1;
+    uint16_t* tbl = sehPedLocoTable(fnAddr(rva::kGetPedLocoComp), ped);
+    uint16_t v = 0xFFFF;
+    if (!tbl || !sehReadU16(tbl + typeIdx, v)) return -1;
+    if (objIdx) *objIdx = v;
+    return v != 0xFFFF ? 1 : 0;
+}
+
+bool borrowLocoMotionType(void* ped, void* donor, uint16_t typeIdx, uintptr_t& patchedAt, uint16_t& oldVal) {
+    patchedAt = 0;
+    if (!locoReady() || typeIdx == 0xFFFF) return false;
+    uint16_t* mine = sehPedLocoTable(fnAddr(rva::kGetPedLocoComp), ped);
+    uint16_t* theirs = sehPedLocoTable(fnAddr(rva::kGetPedLocoComp), donor);
+    if (!mine || !theirs || mine == theirs) return false;
+    uint16_t cur = 0, give = 0xFFFF;
+    if (!sehReadU16(mine + typeIdx, cur) || !sehReadU16(theirs + typeIdx, give)) return false;
+    if (cur != 0xFFFF || give == 0xFFFF) return false;
+    if (!sehWriteU16Checked(mine + typeIdx, 0xFFFF, give)) return false;
+    patchedAt = reinterpret_cast<uintptr_t>(mine + typeIdx);
+    oldVal = 0xFFFF;
+    return true;
+}
+
+bool restoreLocoPatch(uintptr_t patchedAt, uint16_t oldVal, uint16_t writtenVal) {
+    if (!patchedAt) return false;
+    return sehWriteU16Checked(reinterpret_cast<uint16_t*>(patchedAt), writtenVal, oldVal);
+}
+
 bool playAnimalVocalization(void* ped, uint32_t vocalHash, uint32_t ctxHash) {
     if (!ensureInit()) return false;
     return sehPlayAnimalVocal(
@@ -1453,6 +1761,16 @@ bool invAddItem(void* ped, uint32_t itemHash, uint32_t qty, uint32_t slotHash, u
         getEntityId(ped), itemHash, qty, reason);
 }
 
+bool invEquipItem(void* ped, uint32_t itemHash) {
+    if (!ensureInit() || !isValidPtr(ped) || !itemHash) return false;
+    return sehInvEquipBag(
+        fnAddr(rva::kGetPedInvAlt),
+        fnAddr(rva::kInvAddEquipItem),
+        g_rage.base + rva::kInvAddEquipReqVtable,
+        g_rage.base + rva::kInvInvalidTxId,
+        getEntityId(ped), itemHash);
+}
+
 bool invEquipCarryBag(void* ped, uint32_t bagItemHash) {
     if (!ensureInit() || !isValidPtr(ped) || !bagItemHash) return false;
     // 1) Add carry bag item to inventory (if not already owned)
@@ -1548,6 +1866,19 @@ bool wepRemoveAttachment(void* ped, ShviGuid pedGuid, uint32_t compHash) {
         pedGuid, compHash);
 }
 
+int wepObjAttachment(ShviGuid weaponObjGuid, uint32_t compHash, bool add) {
+    if (!ensureInit()) return -1;
+    static int s_ok = -1;
+    if (s_ok < 0) s_ok = matchPatternAt(fnAddr(rva::kResolveWeaponObjGuid), "56 48 83 EC 20 E8") ? 1 : 0;
+    if (s_ok != 1) return -2;
+    return sehWepObjAttachment(
+        fnAddr(rva::kResolveWeaponObjGuid),
+        fnAddr(rva::kWepGetAttachComp),
+        fnAddr(add ? rva::kWepCompListAdd : rva::kWepCompListRemove),
+        fnAddr(rva::kWepCompApply),
+        weaponObjGuid, compHash);
+}
+
 // ---- MetaPed Wardrobe, Tattoos, Outfits & Morphs ----
 
 uint32_t getMetapedType(uint64_t pedModelHash64) {
@@ -1589,6 +1920,53 @@ bool setPedBodyMorph(void* ped, uint32_t exprHash, float value) {
 bool applyPedBodyMorphs(void* ped) {
     if (!ensureInit()) return false;
     return sehCallVoidPtr(fnAddr(rva::kApplyPedMetapedExprs), ped);
+}
+
+// The read helpers call two engine functions the rest of the module never used: check their first bytes
+// against the image they were read from before the first call (a different game build gets "unavailable").
+static bool morphReadReady() {
+    static int8_t s_ok = -1;
+    if (s_ok < 0) {
+        static const uint8_t kSlot[] = { 0x48, 0x83, 0xEC, 0x28, 0xE8 };
+        static const uint8_t kGet[]  = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53 };
+        s_ok = (sehBytesMatch(fnAddr(rva::kGetPedExprSlot), kSlot, sizeof(kSlot)) &&
+                sehBytesMatch(fnAddr(rva::kExprMapGetFloat), kGet, sizeof(kGet))) ? 1 : 0;
+    }
+    return s_ok == 1;
+}
+
+bool getPedBodyMorph(void* ped, uint32_t exprHash, float& out) {
+    if (!ensureInit() || !exprHash || !morphReadReady()) return false;
+    const uintptr_t map = sehPedExprMap(fnAddr(rva::kGetPedExprSlot), fnAddr(rva::kExprSlotIdxGlobal), ped);
+    if (!map) return false;
+    const uint64_t key = (static_cast<uint64_t>(hashes::kMetapedExprNsPrefix) << 32) | static_cast<uint64_t>(exprHash);
+    return sehExprMapGet(fnAddr(rva::kExprMapGetFloat), map, key, out);
+}
+
+int listPedBodyMorphs(void* ped, uint32_t* hashesOut, float* valsOut, int maxOut) {
+    if (!ensureInit() || !morphReadReady()) return -1;
+    const uintptr_t map = sehPedExprMap(fnAddr(rva::kGetPedExprSlot), fnAddr(rva::kExprSlotIdxGlobal), ped);
+    if (!map) return -1;
+    return sehExprMapList(map, hashes::kMetapedExprNsPrefix, hashesOut, valsOut, maxOut);
+}
+
+int listPedExpressionKeys(void* ped, uint64_t* keysOut, float* valsOut, int maxOut) {
+    if (!ensureInit() || !morphReadReady()) return -1;
+    const uintptr_t map = sehPedExprMap(fnAddr(rva::kGetPedExprSlot), fnAddr(rva::kExprSlotIdxGlobal), ped);
+    if (!map) return -1;
+    return sehExprMapListAll(map, keysOut, valsOut, maxOut);
+}
+
+bool getPedExpressionKey(void* ped, uint64_t key, float& out) {
+    if (!ensureInit() || !key || !morphReadReady()) return false;
+    const uintptr_t map = sehPedExprMap(fnAddr(rva::kGetPedExprSlot), fnAddr(rva::kExprSlotIdxGlobal), ped);
+    if (!map) return false;
+    return sehExprMapGet(fnAddr(rva::kExprMapGetFloat), map, key, out);
+}
+
+bool setPedExpressionKey(void* ped, uint64_t key, float value) {
+    if (!ensureInit()) return false;
+    return sehSetExprKey(fnAddr(rva::kSetPedMetapedExpr), ped, key, value);
 }
 
 // ---- Stats, Relationship & Temperament ----
@@ -1765,6 +2143,10 @@ bool setWaterHeightOffset(float offsetMeters) {
     return sehCallFloat(fnAddr(rva::kSetWaterHeightOffset), offsetMeters);
 }
 
+uintptr_t gameImageBase() {
+    return ensureInit() ? g_rage.base : 0;
+}
+
 float getWaterHeightOffset() {
     if (!ensureInit()) return 0.0f;
     float v = 0.0f;
@@ -1772,11 +2154,512 @@ float getWaterHeightOffset() {
     return v;
 }
 
+// ---- Sea state hard override ----
+// The per-frame wave update (0x2E78890, called from 0x26226D1) reads the sea state through 0x9CB1A0, which caps it at
+// 12.0, then 0xC17A20 interpolates each of the 3 ocean wave bands from a level table (0xC17D40 bounds-checks against
+// the table's count, 13 levels). Above 12 we: give each band a 59-level table (levels 0..12 copied, 13..58 continued
+// along the 11 -> 12 trend for every value that grows with the storm, the rest held at level 12), and lift the three
+// caps. The bigger tables are VirtualAlloc'd and never freed, so they stay valid even after the menu unloads; the code
+// patches are put back at shutdown. Every patch checks the original bytes first and is skipped if they differ.
+namespace {
+constexpr int kSeaMax = 58;
+constexpr size_t kWaveLevelSize = 0x3C;
+bool g_seaPatched = false, g_seaPatchFailed = false;
+
+// Each wave band's level holds 15 floats. From the code that reads them (0xC17A20 copies, 0x2E78890 uses):
+//   [0] band 0 only -> output +4;  [1] per band -> output +0x24.. (wave height);  [2] per band -> output +0xC..,
+//   divided into a constant by 0x2E78890 (wave length);  [3..14] band 0 only -> output +0x48.. (shared shape values).
+// Our tables live in VirtualAlloc'd blocks: a header with the game's own levels (so a menu reload can find them
+// again), then the 59 levels the game reads. Every level is rebuilt from the game's levels and the wave shape below.
+constexpr size_t kWaveNf = kWaveLevelSize / 4;
+constexpr size_t kWaveOrigMax = 32;
+constexpr size_t kWaveHdr = 64 + kWaveOrigMax * kWaveLevelSize;   // header + room for the game's own levels
+constexpr uint32_t kWaveMagic = 0x56574853u;                       // 'SHWV'
+uint8_t* g_waveBlock[3] = {};        // block base (header); the game's pointer is g_waveBlock + kWaveHdr
+int      g_waveOrigCnt[3] = {};
+uintptr_t g_waveGamePtr[3] = {};     // the table the game had before ours (kept in the header at +8 too)
+int      g_waveRank[3] = { 0, 1, 2 }; // band -> 0 big swell, 1 medium, 2 small (by its level-12 length)
+float    g_waveHeightMul[3] = { 1.0f, 1.0f, 1.0f }, g_waveLengthMul[3] = { 1.0f, 1.0f, 1.0f };   // by rank
+bool     g_waveKeepSharp = true, g_waveDumped = false;
+float    g_waveSteep = 1.0f;                 // height x sqrt(s), length / sqrt(s): steepness = height / length
+float    g_waveShared[kWaveLevelSize / 4] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };   // band 0 shared values (not 1, 2)
+
+const float* waveOrig(int b) { return reinterpret_cast<const float*>(g_waveBlock[b] + 64); }
+float* waveLevels(int b) { return reinterpret_cast<float*>(g_waveBlock[b] + kWaveHdr); }
+
+void fillWaveBand(int b) {
+    const int cnt = g_waveOrigCnt[b];
+    if (!g_waveBlock[b] || cnt < 2) return;
+    const float* src = waveOrig(b);
+    float* dst = waveLevels(b);
+    const float* last = src + (size_t)(cnt - 1) * kWaveNf;
+    const float* prev = src + (size_t)(cnt - 2) * kWaveNf;
+    const int rank = g_waveRank[b];
+    for (int L = 0; L <= kSeaMax; ++L)
+        for (size_t f = 0; f < kWaveNf; ++f) {
+            float v;
+            if (L < cnt) v = src[(size_t)L * kWaveNf + f];
+            else {
+                const float slope = last[f] - prev[f];
+                const bool grow = slope > 0.0f && last[f] == last[f] && !(f == 2 && rank > 0 && g_waveKeepSharp);
+                v = grow ? last[f] + slope * (float)(L - (cnt - 1)) : last[f];
+            }
+            if (f == 1) v *= g_waveHeightMul[rank] * std::sqrt(g_waveSteep);
+            else if (f == 2) v *= g_waveLengthMul[rank] / std::sqrt(g_waveSteep);
+            else if (b == 0) v *= g_waveShared[f];   // only band 0's copy of the shared values is read
+            dst[(size_t)L * kWaveNf + f] = v;
+        }
+}
+
+void dumpWaveTables() {
+    if (g_waveDumped) return;
+    g_waveDumped = true;
+    static const char* kRank[3] = { "big swell", "medium", "small" };
+    for (int b = 0; b < 3; ++b) {
+        if (!g_waveBlock[b]) continue;
+        shades::engine::scene_log::event("WAVES", "band %d = %s waves, %d game levels (value 1 = height, 2 = length)", b, kRank[g_waveRank[b]], g_waveOrigCnt[b]);
+        for (int L = 0; L < g_waveOrigCnt[b]; ++L) {
+            const float* e = waveOrig(b) + (size_t)L * kWaveNf;
+            char line[320];
+            int n = std::snprintf(line, sizeof(line), "  b%d L%02d:", b, L);
+            for (size_t f = 0; f < kWaveNf && n < (int)sizeof(line) - 12; ++f) n += std::snprintf(line + n, sizeof(line) - (size_t)n, " %.3g", e[f]);
+            shades::engine::scene_log::event("WAVES", "%s", line);
+        }
+    }
+}
+
+// Puts our tables in for all 3 ocean bands (or re-adopts ours after a menu reload). True when all 3 are ours.
+bool installWaveTables() {
+    int ok = 0;
+    bool fresh = false;
+    for (int b = 0; b < 3; ++b) {
+        const uintptr_t ent = g_rage.base + rva::kWaveLevelTable + (uintptr_t)b * 16;
+        uintptr_t ptr = 0; uint16_t cnt = 0;
+        if (!safeRead<uintptr_t>(ent, ptr) || !safeRead<uint16_t>(ent + 8, cnt) || !ptr) continue;
+        if (g_waveBlock[b] && ptr == reinterpret_cast<uintptr_t>(g_waveBlock[b]) + kWaveHdr) { ++ok; continue; }
+        if (cnt >= kSeaMax + 1) {
+            // a block from before a menu reload: adopt it if the header is ours
+            uint32_t magic = 0, oc = 0;
+            const uintptr_t blk = ptr - kWaveHdr;
+            if (safeRead<uint32_t>(blk, magic) && magic == kWaveMagic && safeRead<uint32_t>(blk + 4, oc) && oc >= 2 && oc <= kWaveOrigMax) {
+                g_waveBlock[b] = reinterpret_cast<uint8_t*>(blk);
+                g_waveOrigCnt[b] = (int)oc;
+                safeRead<uintptr_t>(blk + 8, g_waveGamePtr[b]);
+                fresh = true;
+                ++ok;
+                continue;
+            }
+            // the first override version's table (no header): its levels 0..12 are the game's own, copied as they were
+            cnt = 13;
+        }
+        if (cnt < 2 || cnt > kWaveOrigMax) continue;
+        if (!g_waveBlock[b]) {
+            g_waveBlock[b] = static_cast<uint8_t*>(VirtualAlloc(nullptr, kWaveHdr + (kSeaMax + 1) * kWaveLevelSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (!g_waveBlock[b]) continue;
+        }
+        if (!safeReadBytes(ptr, g_waveBlock[b] + 64, (size_t)cnt * kWaveLevelSize)) continue;   // the game's levels (fresh copy)
+        const uint32_t hdr[2] = { kWaveMagic, (uint32_t)cnt };
+        std::memcpy(g_waveBlock[b], hdr, sizeof(hdr));
+        std::memcpy(g_waveBlock[b] + 8, &ptr, sizeof(ptr));
+        g_waveGamePtr[b] = ptr;
+        g_waveOrigCnt[b] = cnt;
+        fresh = true;
+        ++ok;
+    }
+    if (fresh) {
+        // rank the bands by their length at the game's top level: longest = big swell
+        float len[3] = {};
+        for (int b = 0; b < 3; ++b) if (g_waveBlock[b] && g_waveOrigCnt[b] >= 1) len[b] = waveOrig(b)[(size_t)(g_waveOrigCnt[b] - 1) * kWaveNf + 2];
+        for (int b = 0; b < 3; ++b) { int r = 0; for (int c = 0; c < 3; ++c) if (len[c] > len[b] || (len[c] == len[b] && c < b)) ++r; g_waveRank[b] = r; }
+        dumpWaveTables();
+    }
+    for (int b = 0; b < 3; ++b) {
+        if (!g_waveBlock[b] || !g_waveOrigCnt[b]) continue;
+        fillWaveBand(b);
+        const uintptr_t ent = g_rage.base + rva::kWaveLevelTable + (uintptr_t)b * 16;
+        uintptr_t ptr = 0;
+        const uintptr_t mine = reinterpret_cast<uintptr_t>(g_waveBlock[b]) + kWaveHdr;
+        if (safeRead<uintptr_t>(ent, ptr) && ptr != mine) {
+            // pointer first, then the count: the reader loads the count before the pointer
+            if (safeWrite<uintptr_t>(ent, mine)) safeWrite<uint16_t>(ent + 8, (uint16_t)(kSeaMax + 1));
+        }
+    }
+    return ok == 3;
+}
+
+struct CodePatch { uintptr_t rva; uint8_t orig[4]; uint8_t mine[4]; size_t len; };
+CodePatch g_seaPatches[] = {
+    { rva::kSeaSetterRange, { 0x83, 0xF8, 0x0D }, { 0x83, 0xF8, (uint8_t)(kSeaMax + 1) }, 3 },
+    { rva::kSeaImplRange,   { 0x83, 0xF9, 0x0C }, { 0x83, 0xF9, (uint8_t)kSeaMax }, 3 },
+    { rva::kSeaReaderCap,   { 0xC5, 0xF2, 0x5D, 0xC8 }, { 0xC5, 0xF8, 0x28, 0xC8 }, 4 },   // vmovaps xmm1, xmm0
+};
+
+bool patchSeaLimits() {
+    if (g_seaPatched) return true;
+    if (g_seaPatchFailed) return false;
+    for (const CodePatch& c : g_seaPatches) {
+        uint8_t cur[4] = {};
+        if (!safeReadBytes(g_rage.base + c.rva, cur, c.len) ||
+            (std::memcmp(cur, c.orig, c.len) != 0 && std::memcmp(cur, c.mine, c.len) != 0)) {
+            g_seaPatchFailed = true;
+            shades::engine::scene_log::event("WATER", "sea state override: code at GAME+0x%llX is not what this build expects - limit stays 12",
+                                             (unsigned long long)c.rva);
+            return false;
+        }
+    }
+    for (const CodePatch& c : g_seaPatches) patchBytes(g_rage.base + c.rva, c.mine, c.len);
+    g_seaPatched = true;
+    shades::engine::scene_log::event("WATER", "sea state override on: limit 12 -> %d (3 code caps lifted)", kSeaMax);
+    return true;
+}
+} // namespace
+
 bool setWaterSeaState(int seaState) {
     if (!ensureInit()) return false;
     if (seaState < -1) seaState = -1;
-    if (seaState > 12) seaState = 12;
+    if (seaState > kSeaMax) seaState = kSeaMax;
+    if (seaState > 12) {
+        static bool loggedBands = false;
+        const bool bands = installWaveTables();
+        if (!bands || !patchSeaLimits()) seaState = 12;
+        else if (!loggedBands) { loggedBands = true; shades::engine::scene_log::event("WATER", "wave level tables extended to %d levels (3 ocean bands)", kSeaMax + 1); }
+    }
     return sehCallU32(fnAddr(rva::kSetWaterSeaState), static_cast<uint32_t>(seaState));
+}
+
+int readAllVehicleModItems(std::vector<uint32_t>& hashes, std::vector<uint8_t>& records, size_t recBytes) {
+    hashes.clear(); records.clear();
+    if (!ensureInit() || recBytes < 0x24) return -1;
+    uintptr_t db = 0, recBase = 0, offs = 0;
+    uint32_t count = 0;
+    if (!safeRead<uintptr_t>(g_rage.base + rva::kModItemDb, db) || !db) return -1;
+    if (!safeRead<uintptr_t>(g_rage.base + rva::kModItemRecBase, recBase) || !recBase) return -1;
+    if (!safeRead<uint32_t>(db + 0x14, count) || !safeRead<uintptr_t>(db + 0x18, offs) || !offs || !count || count > 400000) return -1;
+    std::vector<uint32_t> o(count);
+    if (!safeReadBytes(offs, o.data(), (size_t)count * 4)) return -1;
+    std::vector<uint8_t> buf(recBytes);
+    records.reserve((size_t)count * recBytes);
+    for (uint32_t off : o) {
+        if (!off || !safeReadBytes(recBase + off, buf.data(), recBytes)) continue;
+        uint32_t h = 0;
+        std::memcpy(&h, buf.data() + 0x20, 4);
+        if (!h || buf[0x19] != 1) continue;
+        hashes.push_back(h);
+        records.insert(records.end(), buf.begin(), buf.end());
+    }
+    return (int)hashes.size();
+}
+
+bool setOceanWaveShape(const float heightMul[3], const float lengthMul[3], bool keepSmallSharp) {
+    if (!ensureInit()) return false;
+    bool changed = keepSmallSharp != g_waveKeepSharp;
+    for (int r = 0; r < 3; ++r) {
+        const float h = std::isfinite(heightMul[r]) ? std::clamp(heightMul[r], 0.0f, 20.0f) : 1.0f;
+        const float l = std::isfinite(lengthMul[r]) ? std::clamp(lengthMul[r], 0.1f, 10.0f) : 1.0f;
+        changed |= h != g_waveHeightMul[r] || l != g_waveLengthMul[r];
+        g_waveHeightMul[r] = h; g_waveLengthMul[r] = l;
+    }
+    g_waveKeepSharp = keepSmallSharp;
+    const bool ok = installWaveTables();
+    if (changed)
+        shades::engine::scene_log::event("WAVES", "wave shape: height big %.2f / medium %.2f / small %.2f, length %.2f / %.2f / %.2f, small kept sharp %d -> %s",
+                                         g_waveHeightMul[0], g_waveHeightMul[1], g_waveHeightMul[2], g_waveLengthMul[0], g_waveLengthMul[1],
+                                         g_waveLengthMul[2], keepSmallSharp ? 1 : 0, ok ? "written to the game's wave tables" : "wave tables not reachable");
+    return ok;
+}
+
+namespace {
+// ---- near block: data the game's own instructions read after we point them at it (RIP-relative, +-2 GB) ----
+uint8_t* g_nearBlock = nullptr;
+uint8_t* nearBlock() {
+    if (g_nearBlock || !g_rage.base) return g_nearBlock;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
+    uintptr_t a = (g_rage.base & ~(gran - 1)) - gran;
+    for (int i = 0; i < 20000 && a > gran && g_rage.base - a < 0x60000000ull; ++i, a -= gran) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi))) continue;
+        if (mbi.State != MEM_FREE) { a = (reinterpret_cast<uintptr_t>(mbi.AllocationBase) & ~(gran - 1)); continue; }
+        void* p = VirtualAlloc(reinterpret_cast<void*>(a), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (p) { g_nearBlock = static_cast<uint8_t*>(p); break; }
+    }
+    shades::engine::scene_log::event("WAVES", "near data block %s (%p)", g_nearBlock ? "ready" : "NOT FOUND", g_nearBlock);
+    return g_nearBlock;
+}
+// Swaps one aligned dword of game code in a single write, so a game thread never runs half an edit.
+bool patchCodeDword(uintptr_t addr, uint32_t value) {
+    if ((addr & 3) != 0) return false;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(addr), 4, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(addr), static_cast<LONG>(value));
+    DWORD dummy = 0;
+    VirtualProtect(reinterpret_cast<void*>(addr), 4, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<const void*>(addr), 4);
+    return true;
+}
+constexpr size_t kNearAtan2Slot = 0x00, kNearFetch = 0x10;
+
+// ---- wave direction: the game's atan2(wind) call goes through our slot to this ----
+volatile int   g_dirMode = 0;            // 0 game, 1 fixed, 2 wind + offset, 3 spin
+volatile float g_dirAngle = 0.0f, g_dirSpin = 0.0f, g_dirLast = 0.0f;
+volatile bool  g_dirInstant = true;
+ULONGLONG      g_dirSpinStart = 0;
+bool           g_dirHooked = false, g_dirFailed = false;
+uintptr_t      g_dirOrigPtr = 0;
+constexpr float kPi = 3.14159265358979f, kTwoPi = 6.28318530717959f;
+float wrapPi(float a) { a = std::fmod(a + kPi, kTwoPi); if (a < 0) a += kTwoPi; return a - kPi; }
+
+float waveAtan2Hook(float y, float x) {
+    const float game = std::atan2(y, x);
+    const int mode = g_dirMode;
+    if (mode <= 0) return game;
+    float a = g_dirAngle;
+    if (mode == 2) a = game + g_dirAngle;
+    else if (mode == 3) a = g_dirAngle + g_dirSpin * (float)(GetTickCount64() - g_dirSpinStart) * 0.001f;
+    a = wrapPi(a);
+    g_dirLast = a;
+    return a;
+}
+
+// both readers of the wind angle for the sea: the wave update and the sea params reader (0x84A0A0)
+const uintptr_t kDirSites[2] = { rva::kWaveAtan2Call, rva::kSeaParamsAtan2Call };
+int32_t g_dirOrigDisps[2] = {};
+bool    g_dirSiteOn[2] = {};
+
+bool installDirHook() {
+    if (g_dirHooked) return true;
+    if (g_dirFailed || !g_rage.base) return false;
+    bool valid[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        const uintptr_t site = g_rage.base + kDirSites[i];
+        uint8_t cur[6] = {};
+        if (!safeReadBytes(site, cur, 6) || cur[0] != 0xFF || cur[1] != 0x15) continue;
+        std::memcpy(&g_dirOrigDisps[i], cur + 2, 4);
+        valid[i] = site + 6 + (intptr_t)g_dirOrigDisps[i] == g_rage.base + rva::kWaveAtan2Ptr;
+    }
+    uint8_t* nb = valid[0] ? nearBlock() : nullptr;
+    if (!nb) {
+        g_dirFailed = true;
+        shades::engine::scene_log::event("WAVES", "wave direction: code at GAME+0x%llX is not what this build expects - no direction override",
+                                         (unsigned long long)rva::kWaveAtan2Call);
+        return false;
+    }
+    safeRead<uintptr_t>(g_rage.base + rva::kWaveAtan2Ptr, g_dirOrigPtr);
+    *reinterpret_cast<void**>(nb + kNearAtan2Slot) = reinterpret_cast<void*>(&waveAtan2Hook);
+    int on = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (!valid[i]) continue;
+        const uintptr_t site = g_rage.base + kDirSites[i];
+        const intptr_t nd = reinterpret_cast<intptr_t>(nb + kNearAtan2Slot) - (intptr_t)(site + 6);
+        if (nd == (int32_t)nd && patchCodeDword(site + 2, (uint32_t)(int32_t)nd)) { g_dirSiteOn[i] = true; ++on; }
+    }
+    if (!g_dirSiteOn[0]) {
+        g_dirFailed = true;
+        shades::engine::scene_log::event("WAVES", "wave direction: could not point the call at the menu");
+        return false;
+    }
+    g_dirHooked = true;
+    shades::engine::scene_log::event("WAVES", "wave direction hook on: %d of 2 wind angle calls now ask the menu", on);
+    return true;
+}
+void removeDirHook() {
+    if (!g_dirHooked) return;
+    g_dirMode = 0;
+    // the slot goes back to the real atan2 first, so a call already on its way never lands in an unloaded menu
+    if (g_nearBlock && g_dirOrigPtr) *reinterpret_cast<uintptr_t*>(g_nearBlock + kNearAtan2Slot) = g_dirOrigPtr;
+    for (int i = 0; i < 2; ++i)
+        if (g_dirSiteOn[i]) { patchCodeDword(g_rage.base + kDirSites[i] + 2, (uint32_t)g_dirOrigDisps[i]); g_dirSiteOn[i] = false; }
+    g_dirHooked = false;
+}
+
+// ---- turbulence: the fetch (km of open water the wind has blown over) the wave spectrum is built from ----
+bool g_fetchOn = false, g_fetchFailed = false;
+int32_t g_fetchOrigDisp = 0;
+bool setFetch(float km) {
+    if (!g_rage.base) return false;
+    if (km <= 0.0f) {
+        if (!g_fetchOn) return true;
+        const uint8_t jne = 0x75;
+        patchBytes(g_rage.base + rva::kFetchOverrideJne, &jne, 1);
+        patchCodeDword(g_rage.base + rva::kFetchOverrideLoad + 4, (uint32_t)g_fetchOrigDisp);
+        g_fetchOn = false;
+        shades::engine::scene_log::event("WAVES", "turbulence back to the game's own fetch");
+        return true;
+    }
+    if (g_fetchFailed) return false;
+    uint8_t* nb = nearBlock();
+    if (!nb) return false;
+    *reinterpret_cast<volatile float*>(nb + kNearFetch) = km;
+    if (g_fetchOn) return true;
+    uint8_t j[2] = {}, ld[8] = {};
+    const uintptr_t jAt = g_rage.base + rva::kFetchOverrideJne, ldAt = g_rage.base + rva::kFetchOverrideLoad;
+    int32_t disp = 0;
+    bool ok = safeReadBytes(jAt, j, 2) && safeReadBytes(ldAt, ld, 8) && j[0] == 0x75 && j[1] == 0x06 &&
+              ld[0] == 0xC5 && ld[1] == 0xFA && ld[2] == 0x10 && ld[3] == 0x05;
+    if (ok) { std::memcpy(&disp, ld + 4, 4); ok = ldAt + 8 + (intptr_t)disp == g_rage.base + rva::kFetchConst100; }
+    const intptr_t nd = reinterpret_cast<intptr_t>(nb + kNearFetch) - (intptr_t)(ldAt + 8);
+    if (!ok || nd != (int32_t)nd) {
+        g_fetchFailed = true;
+        shades::engine::scene_log::event("WAVES", "turbulence: fetch code at GAME+0x%llX is not what this build expects", (unsigned long long)rva::kFetchOverrideJne);
+        return false;
+    }
+    g_fetchOrigDisp = disp;
+    // the load first (it only runs on the override path), then the branch that makes every read take it
+    if (!patchCodeDword(ldAt + 4, (uint32_t)(int32_t)nd)) { g_fetchFailed = true; return false; }
+    const uint8_t jmp = 0xEB;
+    patchBytes(jAt, &jmp, 1);
+    g_fetchOn = true;
+    shades::engine::scene_log::event("WAVES", "turbulence on: wave fetch forced to %.1f km", km);
+    return true;
+}
+} // namespace
+
+namespace {
+// Every wave multiplier back to 1. With the 12 cap in place the game gets its own tables back (count first, then the
+// pointer: a reader that sees the new count with our pointer still has all 59 levels). Past 12 ours stay, refilled.
+int resetWaveTables() {
+    for (int r = 0; r < 3; ++r) { g_waveHeightMul[r] = 1.0f; g_waveLengthMul[r] = 1.0f; }
+    for (float& m : g_waveShared) m = 1.0f;
+    g_waveSteep = 1.0f;
+    g_waveKeepSharp = true;
+    int back = 0;
+    for (int b = 0; b < 3; ++b) {
+        if (!g_waveBlock[b] || !g_waveOrigCnt[b]) continue;
+        fillWaveBand(b);
+        if (g_seaPatched || !g_waveGamePtr[b]) continue;
+        const uintptr_t ent = g_rage.base + rva::kWaveLevelTable + (uintptr_t)b * 16;
+        uintptr_t ptr = 0;
+        if (!safeRead<uintptr_t>(ent, ptr) || ptr != reinterpret_cast<uintptr_t>(g_waveBlock[b]) + kWaveHdr) continue;
+        // only if the game's old table still holds the levels we copied from it
+        std::vector<uint8_t> chk((size_t)g_waveOrigCnt[b] * kWaveLevelSize);
+        if (!safeReadBytes(g_waveGamePtr[b], chk.data(), chk.size()) || std::memcmp(chk.data(), g_waveBlock[b] + 64, chk.size()) != 0) continue;
+        safeWrite<uint16_t>(ent + 8, (uint16_t)g_waveOrigCnt[b]);
+        safeWrite<uintptr_t>(ent, g_waveGamePtr[b]);
+        ++back;
+    }
+    return back;
+}
+} // namespace
+
+void resetOceanWaveTuning() {
+    if (!g_rage.base) return;
+    resetWaveTables();
+}
+
+bool resetOceanToGame() {
+    if (!ensureInit()) return false;
+    sehCallU32(fnAddr(rva::kSetWaterSeaState), static_cast<uint32_t>(-1));   // the game's own sea state
+    restoreSeaStateLimits();                                                // the 12 cap back
+    removeDirHook();
+    setFetch(0.0f);
+    const int back = resetWaveTables();
+    shades::engine::scene_log::event("WAVES", "hard reset: sea state default, 12 cap back, direction + turbulence code back, %d of 3 game wave tables back", back);
+    return true;
+}
+
+bool setOceanWaveExtras(float steepness, float speed, const float shared[15]) {
+    if (!ensureInit()) return false;
+    const float st = std::isfinite(steepness) ? std::clamp(steepness, 0.1f, 8.0f) : 1.0f;
+    bool changed = st != g_waveSteep;
+    g_waveSteep = st;
+    for (int f = 0; f < 15; ++f) {
+        float m = (f == 1 || f == 2) ? 1.0f : (shared && std::isfinite(shared[f]) ? std::clamp(shared[f], 0.0f, 20.0f) : 1.0f);
+        if (f == 3) m *= std::isfinite(speed) ? std::clamp(speed, 0.0f, 20.0f) : 1.0f;
+        changed |= m != g_waveShared[f];
+        g_waveShared[f] = m;
+    }
+    const bool ok = installWaveTables();
+    if (changed)
+        shades::engine::scene_log::event("WAVES", "wave extras: steepness %.2f, value 3 (speed test) x%.2f, value 0 (wind) x%.2f -> %s", st,
+                                         g_waveShared[3], g_waveShared[0], ok ? "written" : "wave tables not reachable");
+    return ok;
+}
+
+bool setOceanWaveDirection(int mode, float degrees, float spinDegPerSec, bool instant) {
+    if (!ensureInit()) return false;
+    if (mode <= 0) { g_dirMode = 0; return true; }
+    if (!installDirHook()) return false;
+    const int oldMode = g_dirMode;
+    g_dirAngle = degrees * (kPi / 180.0f);
+    g_dirSpin = spinDegPerSec * (kPi / 180.0f);
+    g_dirInstant = instant;
+    if (mode == 3 && oldMode != 3) g_dirSpinStart = GetTickCount64();
+    g_dirMode = std::clamp(mode, 1, 3);
+    return true;
+}
+
+void tickOceanWaves() {
+    if (!g_rage.base || !g_dirHooked || g_dirMode <= 0 || !g_dirInstant) return;
+    // the game eases its direction towards the target over ~10 s; "instant" sets last frame's angle to the target
+    const float last = g_dirLast;
+    safeWrite<float>(g_rage.base + rva::kWavePrevAngle, last);
+}
+
+bool setOceanTurbulence(float fetchKm) {
+    if (!ensureInit()) return false;
+    return setFetch(fetchKm);
+}
+
+void restoreOceanWaveHooks() {
+    if (!g_rage.base) return;
+    removeDirHook();
+    setFetch(0.0f);
+}
+
+// ---- skeleton (Bone Scaler) ----
+// GET_WORLD_POSITION_OF_ENTITY_BONE (0x5DAAD60 -> 0x4FB4F10): entity vtable +0xA8 = its skeleton; skel+0x1D4 bone
+// count, skel+0x1D8 stored transforms (N), skel+0 pose block, skel+8 parent (world) matrix. Pose block:
+// +0x30 first array [N] x 0x30, then a second array [N] x 0x30 (the one the native reads), then u16 bone -> slot.
+// A transform is 0x30 bytes: rotation quaternion, position, third vector (scale, to be confirmed in game).
+namespace {
+uintptr_t sehVirtual0(void* obj, size_t off) {
+    __try {
+        const uintptr_t vt = *reinterpret_cast<uintptr_t*>(obj);
+        if (vt < g_rage.base || vt >= g_rage.base + g_rage.size) return 0;
+        const uintptr_t fn = *reinterpret_cast<uintptr_t*>(vt + off);
+        if (fn < g_rage.base || fn >= g_rage.base + g_rage.size) return 0;
+        return reinterpret_cast<uintptr_t (*)(void*)>(fn)(obj);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+} // namespace
+
+bool getPedSkeleton(void* ped, PedSkeleton& out) {
+    out = PedSkeleton{};
+    if (!ensureInit() || !isValidPtr(ped)) return false;
+    const uintptr_t skel = sehVirtual0(ped, 0xA8);
+    if (!skel) return false;
+    uintptr_t block = 0, parent = 0;
+    int bones = 0, slots = 0;
+    if (!safeRead<uintptr_t>(skel, block) || !safeRead<uintptr_t>(skel + 8, parent) || !safeRead<int>(skel + 0x1D4, bones) ||
+        !safeRead<int>(skel + 0x1D8, slots) || !block || bones <= 0 || bones > 4096 || slots <= 0 || slots > 4096)
+        return false;
+    out.skel = skel; out.block = block; out.parent = parent; out.bones = bones; out.slots = slots;
+    return true;
+}
+
+int pedBoneSlot(const PedSkeleton& sk, int bone) {
+    if (!sk.block || bone < 0 || bone >= sk.bones) return -1;
+    int16_t slot = -1;
+    if (!safeRead<int16_t>(sk.block + 0x30 + (uintptr_t)sk.slots * 0x60 + (uintptr_t)bone * 2, slot)) return -1;
+    return (slot >= 0 && slot < sk.slots) ? slot : -1;
+}
+
+uintptr_t pedBoneEntry(const PedSkeleton& sk, int slot, bool second) {
+    if (!sk.block || slot < 0 || slot >= sk.slots) return 0;
+    // local pose [N] at +0, one root entry, object pose [N] after it (BuildBonePose GAME+0x4DA5740)
+    return sk.block + (second ? 0x30 + (uintptr_t)sk.slots * 0x30 : 0) + (uintptr_t)slot * 0x30;
+}
+
+uintptr_t gameBase() { return g_rage.base; }
+size_t gameSize() { return g_rage.size; }
+
+void restoreSeaStateLimits() {
+    if (!g_seaPatched || !g_rage.base) return;
+    for (const CodePatch& c : g_seaPatches) patchBytes(g_rage.base + c.rva, c.orig, c.len);
+    g_seaPatched = false;
 }
 
 bool setPedDensityMult(float mult) {
@@ -1863,6 +2746,14 @@ uint32_t startScriptByHash(uint32_t scriptHash) {
 bool terminateScriptThread(uint32_t threadId) {
     if (!ensureInit() || !threadId) return false;
     return sehCallU32(fnAddr(rva::kTerminateScriptThread), threadId);
+}
+
+int scriptProgramState(uint32_t scriptHash) {
+    if (!ensureInit() || !scriptHash) return -1;
+    // the lookup above is copied from 0x29DE990: only trust it on the build it was read from
+    static const uint8_t kSig[] = { 0x56, 0x48, 0x83, 0xEC, 0x20, 0x4C, 0x8B, 0x05 };
+    if (std::memcmp(reinterpret_cast<const void*>(g_rage.base + rva::kStartScriptByHash), kSig, sizeof(kSig)) != 0) return -2;
+    return sehScriptProgramState(g_rage.base, fnAddr(0x04DA24A0), scriptHash);
 }
 
 uint32_t getActiveMissionHash() {

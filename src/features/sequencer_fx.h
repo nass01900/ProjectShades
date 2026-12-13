@@ -124,6 +124,8 @@ struct Transport {
     CamMode camMode = CamMode::ScriptCam;
     int     selTrackId = 0;
     bool    showSecs = false;        // ruler / readouts in seconds instead of frames (saved with the project)
+    float   playRate = 1.0f;         // playback speed multiplier (0.1 .. 4)
+    bool    showPath = true;         // draw the selected camera / transform track's motion path in the viewport
     // ---- written by the script tick (read-only for the UI) ----
     bool    camLive = false;         // a sequencer camera is driving the view this frame
     bool    camScript = false;       // ... through a real script camera (false = studio-cam fallback)
@@ -133,6 +135,23 @@ struct Transport {
     bool    pilotActive = false;
     uint32_t camFaults = 0;
     char    status[96]{};
+};
+
+// ---- Motion path of the selected Camera / Transform track (sampled + projected by the script tick) ----
+constexpr int kPathMax = 240;
+constexpr int kPathKeysMax = 64;
+struct PathView {
+    int     trackId = 0;             // 0 = nothing to draw
+    bool    camera = false;
+    int     n = 0;
+    float   x[kPathMax]{}, y[kPathMax]{};          // normalized 0..1 screen coordinates
+    uint8_t ok[kPathMax]{};                         // point is in front of the camera / on screen
+    int     nk = 0;
+    float   kx[kPathKeysMax]{}, ky[kPathKeysMax]{};
+    uint8_t kok[kPathKeysMax]{}, ksel[kPathKeysMax]{};
+    int     kframe[kPathKeysMax]{};
+    bool    headOk = false;
+    float   hx = 0.0f, hy = 0.0f;                   // the playhead's position on the path
 };
 
 // ---- Locking ----
@@ -145,11 +164,13 @@ public:
     explicit operator bool() const noexcept { return m_ok; }
 private:
     bool m_ok = false;
+    bool m_nested = false;
 };
 
 // Valid only while a Guard is held.
 Sequence&  seq();
 Transport& transport();
+const PathView& pathView();
 void       markDirty();              // bump revision (autosave / caches)
 uint32_t   revision();               // lock-free
 
@@ -163,6 +184,7 @@ enum class CmdType : uint8_t {
     PilotCamera,             // trackId: release to the free camera at this camera's pose
     StopAndRestore,          // stop + restore actor animations
     AddTracksForItem,        // uid, param = kAddXform | kAddVis | kAddAnim: tracks for an Outliner item (+ first keys)
+    DropUnkeyed,             // uid (0 = all): forget an unkeyed manual move, the item goes back to its keyed pose
 };
 constexpr int kAddXform = 1, kAddVis = 2, kAddAnim = 4;
 struct Cmd {
@@ -182,6 +204,7 @@ struct ItemRef {
     bool    attached = false;
     bool    pending = false;
     bool    visible = true;
+    bool    unkeyed = false;         // moved by hand (gizmo / Details) since the Sequencer last placed it, not keyed yet
     float   scale[2]{ 1.0f, 1.0f };
     char    label[40]{};
 };

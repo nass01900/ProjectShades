@@ -17,6 +17,7 @@ struct ItemInfo {
     float    pos[3]{};
     float    rot[3]{};           // degrees
     float    scale[2]{ 1.0f, 1.0f };   // width/depth (XY), height (Z)
+    uint32_t userEdits = 0;      // changes on every hand edit (gizmo / Details / snap / zero / undo)
     char     label[48]{};
 };
 
