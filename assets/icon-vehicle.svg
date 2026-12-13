@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="72" height="72" role="presentation">
+<defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="64" y2="64"><stop offset="0" stop-color="#19c3b3"/><stop offset="1" stop-color="#ff3d9a"/></linearGradient>
+<filter id="bl" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="3.2"/></filter></defs>
+<g fill="none" stroke="url(#g)" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<g filter="url(#bl)" opacity=".7"><path d="M7 41l5-14c1-3 3-5 7-5h26c4 0 6 2 7 5l5 14v8H7z"/><path d="M13 36h38"/><circle cx="19" cy="49" r="5.5"/><circle cx="45" cy="49" r="5.5"/><animate attributeName="opacity" values=".15;.85;.15" dur="3.6s" repeatCount="indefinite"/></g>
+<path d="M7 41l5-14c1-3 3-5 7-5h26c4 0 6 2 7 5l5 14v8H7z"/><path d="M13 36h38"/><circle cx="19" cy="49" r="5.5"/><circle cx="45" cy="49" r="5.5"/></g></svg>
