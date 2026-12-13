@@ -24,8 +24,7 @@
 > [!WARNING]
 > **This is an early build.** The menu has a huge number of options and not all of them have been tested. Some may do nothing, and some may crash your game. **Back up your saves before you try anything marked "Experimental".** Use it in story mode only.
 
-> [!TIP]
-> **Found a bug?** Report it at **[vice-city.fun/report](https://vice-city.fun/report)**. It takes a minute and needs no account: pick the kind of problem, say what happened and what you pressed just before, and send.
+<a href="https://vice-city.fun/report"><img src="assets/report.svg" width="100%" alt="Found a bug? Report it at vice-city.fun/report. It takes a minute and needs no account."></a>
 
 <img src="assets/divider.svg" width="100%" alt="">
 
