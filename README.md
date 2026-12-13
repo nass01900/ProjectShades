@@ -1,116 +1,156 @@
-# SHADES MENU v2.6
+# Shades Menu
 
-**An all-in-one GTA VI mod menu, live engine tuner, and UE5-style Scene Creator Studio — powered by ScriptHookVI & DirectRAGE.**
+**A free mod menu for GTA VI.** Spawn anything, change your character, tune cars, control the weather, and build and film your own scenes, all from one menu inside the game.
+
+**[Download the latest version](../../releases/latest)** · [What's new](CHANGELOG.md) · Current version: **2.6.0**
 
 > [!WARNING]
-> **Early Build Disclaimer:** ShadesMenu is currently in a **very early build**. With the sheer number of options packed into the menu, some features may not work as intended or may behave unexpectedly. A lot of systems are actively being worked on for upcoming hotfixes as we speak—especially upgrading and polishing the **Scene Creator Studio** to make it even better. That said, there are already **way more than enough working features** here to completely break the game, mess around, and have a blast!
-
-> **New in v2.6.0:** Body Shape Pro and the Body Shaper Engine, Vehicle Customizer v2, Lua scripts, hosted addons (Heavy Weight), Sequencer v2 with full controller support in the Scene Studio, placeable real water, Terrain Sculpt, a Buildings catalog, automatic save backups and a rebuilt Give Weapons. Many of the new features are marked Experimental. See [CHANGELOG.md](CHANGELOG.md).
-
-> **Licence:** free for noncommercial use. You can fork and modify ShadesMenu, but you cannot sell it or remove the copyright notice. See [LICENSE](LICENSE).
-
-> **One-click download, extract & play.** Every release ships as a single all-in-one `.zip` bundled with ScriptHookVI, the compiled `ShadesMenu.asi`, external catalogs, 26k+ object/MLO data packs, and sample macros.
+> **This is an early build.** The menu has a huge number of options and not all of them have been tested. Some may do nothing, and some may crash your game. **Back up your saves before you try anything marked "Experimental".** Use it in story mode only.
 
 ---
 
-## Quick Install (Players)
+## Install
 
-1. Download **`ShadesMenu-v2.x.x.zip`** from [**Releases**](../../releases).
-2. Extract the entire `.zip` into your game folder (or your ScriptHookVI launcher folder).
-3. Launch the game (or run `ScriptHookVI_Injector.exe`).
-4. Open the menu with **`F4`** or **`Insert`** — or **`RB + D-Pad Left`** on controller.
+1. **Download** `ShadesMenu-v2.6.0.zip` from the [Releases page](../../releases/latest).
+2. **Extract everything** from the zip into your game folder. Keep the `scripts` folder as it is.
+3. **Start the game.** If the menu does not appear, run `ScriptHookVI_Injector.exe` from the same folder.
+4. **Press `F4` or `Insert`** to open the menu. On a controller, hold `RB` and press `D-Pad Left`.
 
-### Controls
-| Action | Keyboard / Mouse | Controller (Xbox / DualSense) |
+Everything you need is in the zip. There is nothing else to download.
+
+**Updating from an older version?** Extract the new zip over the old files and let it replace them. Your settings and saved scenes are kept.
+
+## Controls
+
+| What you want to do | Keyboard and mouse | Controller |
 |---|---|---|
-| **Open / Close Menu** | `F4` or `Insert` | `RB + D-Pad Left` |
-| **Navigate** | Arrow Keys / Mouse / Scroll | `D-Pad` |
-| **Switch Tabs** | `Q` / `E` or Click | `LB` / `RB` |
-| **Select / Toggle** | `Enter` or Click | `A` / `Cross` |
-| **Back / Close** | `Backspace` / `Esc` | `B` / `Circle` |
-| **Global Search** | `/` or `Ctrl+F` | — |
-| **Bookmark / Keybind** | `F2` (Star) / `F3` (Bind Key) | — |
-| **Bug Telemetry Snapshot** | `F10` | — |
+| Open or close the menu | `F4` or `Insert` | `RB` + `D-Pad Left` |
+| Move around | Arrow keys, mouse or scroll wheel | `D-Pad` |
+| Switch tabs | `Q` / `E`, or click a tab | `LB` / `RB` |
+| Select or switch on | `Enter` or click | `A` / `Cross` |
+| Go back | `Backspace` or `Esc` | `B` / `Circle` |
+| Search every option | `/` or `Ctrl+F` | |
+| Favourite an option | `F2` | |
+| Give an option its own hotkey | `F3` | |
+
+**New to mod menus?** The menu starts in **Simple mode**, which hides the expert sliders and explains each option in plain English. You can switch to Advanced in Settings.
 
 ---
 
-## What's Inside ShadesMenu
+## What you can do
 
-### Scene Creator Studio (Director Workspace)
-A dedicated **4-zone UE5-style director UI** built right into the DX12 overlay:
-- **3D Transform Gizmos** & precision snapping (position, rotation, scale, native resizer).
-- **Studio FreeCam** (KB + full controller support), camera bookmarks (`C1–C6`), and a **Catmull-Rom spline Camera Sequencer** for smooth cinematics.
-- **Outliner & Hierarchy:** Spawn, adopt crosshair entities, parent/attach objects, freeze/invincible toggles, undo/redo history, and full **`.scene` & `.shades.json`** project save/load.
-- **Live Asset & Actor Controls:** Equip weapon kits, factions, roles, walk styles, facial expressions, 113+ animations, world scenarios, vehicle paint/mods, animal breed swapping, and 13 animal vocalizations.
+### Your character
+- Play as any character or animal in the game, and switch back whenever you like.
+- Change your body: fat, muscle, height, face shape and the size of individual body parts.
+- Wear nearly 10,000 clothing items and about 1,500 tattoos, save outfits, or copy another character's whole look.
+- God mode, super speed, no-clip flying, first-person view, clear your wanted level.
+- Edit your money, stats and relationships.
 
-### Spawner, PTFX Spooner & 26,531 World Objects
-- Live DirectRAGE pool scanning for **327+ vehicles**, **2,714+ NPCs**, **261+ animals**, and **26,531+ browsable world objects** with automatic bounding-box ground snapping.
-- **Bodyguard Spawner** with customizable weapon kits and invincibility.
-- **PTFX Spooner & Effects:** **3,487** particle effects with Body Aura, Wheel Trails, Ghost Rider mode, Bullet Impact VFX, Rainbow Cycling, and bone attachment.
+### Vehicles
+- Spawn any of the 327 vehicles.
+- **Mod shop:** fit any part the game has for your car, change paint, or roll a random build.
+- **Handling:** change grip, top speed and gravity, or pick a preset such as Street Drift, 400 MPH Hypercar, Moon Buggy or Heavy Tank.
+- Put a police siren on any car, add nitrous, drive in the air.
 
-### Live Meta Tuning (`CHandlingData` & Ballistics)
-- Real-time vehicle physics RAM tuning (grip, top speed, transmission, flat max velocity, gravity, downforce, drift slip) with instant presets: **Street Drift, F1 Aero, Hypercar 400 MPH, Moon Buggy, Zero-G Hover, and Heavy Tank** — plus JSON save/load slots.
-- Live weapon ballistics tuning (**Laser Beam, Explosive Minigun, Railgun Sniper, Kinetic Knockback Cannon**), **142 weapons**, **1,353 attachments**, and Special Guns (**Airstrike RPG Rain, Black Hole Gun, Car Slingshot, Triggerbot, One-Hit Kill**).
+### Weapons
+- Get any weapon, a whole category, or all of them, with attachments and ammo.
+- Retune how guns behave: laser beam, explosive minigun, railgun sniper, knockback cannon.
+- Special guns: black hole gun, airstrike, car slingshot, one-hit kill.
 
-### Character Swap, Wardrobe, Morphs & Economy
-- **Character Swap:** Morph into live NPCs or animals with **116-line live voice scanning**, Clone Self, and safe emergency restore.
-- **Wardrobe & Body Studio:** **9,987** wardrobe items, **1,458** tattoos, full body morphs, character scaling, 3D carry bags, outfit randomizer, and 10 custom outfit save slots.
-- **Persistent Body & Economy:** Save-persistent muscle/weight/strength/stamina stats, relationship editor, and direct wallet/bank cash tools.
+### The world
+- Teleport to over 1,400 named places and 1,357 building interiors, or save your own spots.
+- 168 kinds of weather, time of day, 143 radio stations, and thousands of colour and lighting looks.
+- Flood the map, make big waves, or place your own swimmable water.
+- Zombie outbreak, chaos mode, tornado, zero gravity.
+- Spawn any of 2,700 people and 260 animals, hire bodyguards, and place any of 26,000 objects.
+- Start missions and side activities from a list.
 
-### World, Teleports, Chaos & Macros
-- **1,357 positioned MLO interiors**, curated Leonida locations & secret warps, plus 5 saved teleport slots.
-- **Atmosphere & Audio:** **168 weathers**, **4,564 timecycle modifiers**, **143 radio stations** (including hidden stations), Flood World (live sea-level & wave control), and Freeze Nearby World.
-- **Sandbox & Fun Modes:** **Arthur Morgan & Horse Mode** (rideable/morphable horse, whistle summon, Dead Eye slow-mo, greet/antagonize, custom `.wav` voice pack support), **Zombie Apocalypse & Horde**, **Chaos Mode**, Tornado Vortex, World Zero-G, and Drive-in-Air.
-- **`.ms` Macro Engine:** Automate multi-step sequences with built-in sample macros (`tactical_starter.ms`, `vice_city_flood.ms`) + **145 mission launchers**.
-- **Lua Scripts (World → Lua Scripts):** Drop `.lua` files in `scripts\ShadesScripts\lua\` and run, stop or reload them from the menu. Each script gets its own Lua 5.4 state with a trimmed standard library (no file, OS or package access) with `wait(ms)`, `toast()`, `log()`/`print()`, `player_ped()`, `player_pos()`, `now()`, `joaat()` and `native(hash, ...)` (plus `native_float/bool/entity/vec3`). Natives the game build doesn't have are refused, a crashing native call is blocked, and a script that loops without `wait()` (about 5M instructions or 100 ms in one go) is stopped instead of freezing the game. Scripts can call any game native through `native()`, so they are as trusted as an `.asi`: only run scripts you trust. Sample: `samples\lua\hello.lua`.
+### Scene Creator Studio
+A full editor inside the game for building scenes and filming them.
 
-### DX12 UI & Dual-Layer CrashShield
-- **CrashShield:** Per-subsystem SEH isolation (`/EHa` stack-unwinding safe) + pattern-verified engine VEH guards with automatic per-module quarantine so faults don't crash your session.
-- **Customizable Overlay:** 6 themes (Vice Sunset Palms + more), 3 layouts (Executive Rail, Top Bar, Classic Trainer), Tactical Radar, Mini-HUD, Top Compass, ESP, Aim Inspector, live conflict resolver, and 1-click **Panic Reset**.
+- Place vehicles, people, animals, props, lights, fog and effects, then move, rotate and resize them with the mouse.
+- Give your actors weapons, animations, outfits, expressions and things to do.
+- Fly a free camera and save camera positions.
+- **Sequencer:** a video-editor style timeline. Set keyframes for the camera and for anything in your scene, then play it back as a cutscene.
+- Save your scene to a file and load it again later.
+- Works with mouse and keyboard or with a controller.
+
+### Scripts and addons
+- **Lua scripts:** drop `.lua` files into `scripts\ShadesScripts\lua\` and run them from **World > Lua Scripts**. A sample script is included.
+- **Addons:** other people's addons can plug into the menu. One is included: **Heavy Weight**, which adds extra body-weight stages for Jason and Lucia.
+- **Macros:** simple text files that run several menu actions in a row.
+
+> Only run scripts and addons from people you trust. They can do anything the menu can.
 
 ---
 
-## Building From Source (Developers)
+## If something goes wrong
 
-Requires **Visual Studio 2022 Build Tools** (x64 MSVC) and the **ScriptHookVI SDK** (`scripthook_vi.h`, `natives.h`, `native_caller.h`, `nod_renderer.h`, `ScriptHookVI.lib`).
+- **An option crashed the game.** The menu remembers which option it was and switches it off the next time you play, so the rest keeps working.
+- **Everything is acting strange.** Go to **Settings > Panic Reset All Mods**. It switches every active mod off at once.
+- **Your save is broken.** The menu copies your saves automatically while you play. Look in the `save_backups` folder next to your game's saves.
+- **You want to report a bug.** Press `F10` in the game when it happens, then [open an issue](../../issues) and attach `ShadesScene.log` from your game folder. Say what you were doing just before.
+
+## What's new in 2.6
+
+- Real body shaping for Jason and Lucia, a second wardrobe, and "wear their look".
+- A proper mod shop for vehicles.
+- Lua scripts and addons.
+- A rebuilt Sequencer, and controller support in the Scene Creator Studio.
+- Placeable water, terrain sculpting and a building catalog.
+- A rebuilt weapon giver that also gives food, meds and tools.
+- Automatic save backups.
+
+Many of these are marked **Experimental** in the menu. The full list, including known problems, is in the [changelog](CHANGELOG.md).
+
+---
+
+## Can I use the code?
+
+Yes, with two rules. Shades Menu is **free to use, copy and change, but not to sell.**
+
+- **You can** read the code, make your own version, and share it for free.
+- **You must** keep the copyright notice and the licence file with it, so people can see where it came from.
+- **You cannot** sell it, put it behind a paywall, or include it in anything paid.
+
+The exact terms are in [LICENSE](LICENSE) (PolyForm Noncommercial 1.0.0). A few parts were made by other people and keep their own licences: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+<details>
+<summary><b>For developers: building from source</b></summary>
+
+You need **Visual Studio 2022 Build Tools** (x64 C++) and the **ScriptHookVI SDK**.
 
 ```powershell
-# Compile & link ShadesMenu.asi (uses sibling ..\ScriptHookVI_v1.0_Public_Release\sdk by default)
+# Build ShadesMenu.asi (looks for the SDK in ..\ScriptHookVI_v1.0_Public_Release\sdk)
 .\build.ps1
 
-# Or pass custom SDK / output paths (or set SHVI_SDK_DIR / SHVI_SCRIPTS_DIR)
+# Or point it at your own SDK and output folders
 .\build.ps1 -SdkDir "C:\path\to\ScriptHookVI\sdk" -OutDir "C:\path\to\scripts"
 
 # Debug build
 .\build.ps1 -DebugBuild
-```
 
-### Packaging a Consumer Release `.zip`
-Builds a single ready-to-launch `release\ShadesMenu-<version>.zip` containing ScriptHookVI, `ShadesMenu.asi`, `ShadesCatalog.json`, `ShadesData\*.spack`, `ShadesScripts\*.ms`, and `INSTALL.txt`:
-
-```powershell
+# Make the release zip
 .\package_release.ps1 -Version v2.6.0
 ```
 
-### Optional Data & Audio Tools
-- `tools/build_shades_data.py`: Compiles `vi-data` JSON datasets into `.spack` packs (`python tools/build_shades_data.py <vi-data-dir> [out-dir]` or set `VI_DATA_DIR`).
-- `extract_arthur_audio.ps1`: Optional local helper for custom audio packs (`-Rdr2Dir`, `-ToolsDir`).
+- A full build takes several minutes.
+- `addons\build_addons.ps1` builds the Heavy Weight addon into its own DLL. `build.ps1` runs it for you.
+- `tools\build_shades_data.py` builds the data packs from the `vi-data` datasets.
+- Lua 5.4 is included in `third_party\lua` and is compiled as part of the build.
 
----
+**Writing Lua scripts.** Each script runs on its own and has these functions: `wait(ms)`, `toast(text)`, `log(text)`, `player_ped()`, `player_pos()`, `now()`, `joaat(name)` and `native(hash, ...)`, plus `native_float`, `native_bool`, `native_entity` and `native_vec3` for natives that return those types. A script that loops without calling `wait()` is stopped so it cannot freeze the game. See `samples\lua\hello.lua`.
+
+</details>
 
 ## Credits
-- **ScriptHookVI & Nod Renderer SDK:** Travers (MIT License)
-- **Lua 5.4:** Lua.org, PUC-Rio (MIT License), vendored in `third_party/lua`
-- **Lua script runner design** (one state per script, coroutine `wait`, per-resume instruction budget, trimmed standard library) inspired by [SixM](https://github.com/CodingRule/SixM) (MIT License); no SixM code is included
-- **Kerosene** by ACDevkit and the Kerosene contributors (MIT License): Body Shape Pro, Player+, Police & Service Vehicles, Teleport Landing, Wear Their Look and Wardrobe 2 are ports of Kerosene 0.11 features, and the addon host runs addons written for Kerosene's addon API
-- **Heavy Weight** by sweetbellly (GPL-3.0): shipped as a separate addon in `addons/heavy-weight`, ported to ScriptHookVI for ShadesMenu
-- **VISE** (letilav0), **ViceHook** (0x000NULL), **Pocket-iOS for GTA VI** (FaZeBuns), **rage.tools**, **GTA VI NativeDB** (modpapi) and **gtadb.org** for research, headers and data
-- Full list and licence texts: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
-## Licence
-ShadesMenu is **source-available**, under the [PolyForm Noncommercial License 1.0.0](LICENSE). In short:
-- You may use it, read the code, fork it, change it and share your version, for any noncommercial purpose.
-- You must keep the `Required Notice` copyright line and the licence with every copy, changed or not.
-- You may not sell it, paywall it, or ship it inside a paid product or service.
+- **ScriptHookVI** by Travers, which the menu runs on.
+- **Kerosene** by ACDevkit and contributors: several body, wardrobe, police vehicle and teleport features are ported from it, and addons use its addon format.
+- **Heavy Weight** by sweetbellly, included as an addon.
+- **Lua** by Lua.org, PUC-Rio.
+- **SixM**, **VISE**, **ViceHook**, **Pocket-iOS for GTA VI**, **rage.tools**, **GTA VI NativeDB** and **gtadb.org** for research, ideas and data.
 
-The vendored Lua sources, the Kerosene SDK headers and the Heavy Weight addon keep their own licences (MIT, MIT and GPL-3.0).
+Full details and licence texts are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+*Shades Menu is a fan project. It is not affiliated with Rockstar Games or Take-Two, and it contains no game files.*
