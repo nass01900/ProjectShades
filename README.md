@@ -4,14 +4,14 @@
 
 <br>
 
-<a href="https://github.com/nass01900/ShadesMenu/releases/latest"><img src="https://img.shields.io/github/v/release/nass01900/ShadesMenu?style=for-the-badge&label=version&labelColor=1a0b2e&color=ff2e88" alt="Latest version"></a>
-<a href="https://github.com/nass01900/ShadesMenu/releases"><img src="https://img.shields.io/github/downloads/nass01900/ShadesMenu/total?style=for-the-badge&label=downloads&labelColor=1a0b2e&color=19c3b3" alt="Total downloads"></a>
-<a href="LICENSE"><img src="https://img.shields.io/badge/free-not%20for%20sale-ff9a56?style=for-the-badge&labelColor=1a0b2e" alt="Free, not for sale"></a>
-<a href="https://github.com/nass01900/ShadesMenu/stargazers"><img src="https://img.shields.io/github/stars/nass01900/ShadesMenu?style=for-the-badge&labelColor=1a0b2e&color=ffe66d" alt="Stars"></a>
+<a href="https://github.com/nass01900/ShadesMenu/releases/latest"><img src="https://img.shields.io/github/v/release/nass01900/ShadesMenu?style=for-the-badge&label=version&labelColor=5b1aa8&color=ff3d9a" alt="Latest version"></a>
+<a href="https://github.com/nass01900/ShadesMenu/releases"><img src="https://img.shields.io/github/downloads/nass01900/ShadesMenu/total?style=for-the-badge&label=downloads&labelColor=5b1aa8&color=f0469f" alt="Total downloads"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/free-not%20for%20sale-ffa25c?style=for-the-badge&labelColor=5b1aa8" alt="Free, not for sale"></a>
+<a href="https://github.com/nass01900/ShadesMenu/stargazers"><img src="https://img.shields.io/github/stars/nass01900/ShadesMenu?style=for-the-badge&labelColor=5b1aa8&color=ff8a7a" alt="Stars"></a>
 
 <br><br>
 
-<a href="https://github.com/nass01900/ShadesMenu/releases/latest"><img src="assets/download.svg" width="380" alt="Download the latest version"></a>
+<a href="https://github.com/nass01900/ShadesMenu/releases/latest"><img src="assets/download.svg" width="400" alt="Download the latest version"></a>
 
 <br>
 
