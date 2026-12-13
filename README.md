@@ -17,12 +17,15 @@
 
 **A free mod menu for GTA VI.** Spawn anything, change your character, tune cars, control the weather,<br>and build and film your own scenes, all from one menu inside the game.
 
-[Install](#install) &nbsp;·&nbsp; [Controls](#controls) &nbsp;·&nbsp; [What you can do](#what-you-can-do) &nbsp;·&nbsp; [What's new](#whats-new-in-26) &nbsp;·&nbsp; [Help](#if-something-goes-wrong) &nbsp;·&nbsp; [Licence](#can-i-use-the-code)
+[Install](#install) &nbsp;·&nbsp; [Controls](#controls) &nbsp;·&nbsp; [What you can do](#what-you-can-do) &nbsp;·&nbsp; [What's new](#whats-new-in-26) &nbsp;·&nbsp; [Help](#if-something-goes-wrong) &nbsp;·&nbsp; [Report a bug](https://vice-city.fun/report) &nbsp;·&nbsp; [Licence](#can-i-use-the-code)
 
 </div>
 
 > [!WARNING]
 > **This is an early build.** The menu has a huge number of options and not all of them have been tested. Some may do nothing, and some may crash your game. **Back up your saves before you try anything marked "Experimental".** Use it in story mode only.
+
+> [!TIP]
+> **Found a bug?** Report it at **[vice-city.fun/report](https://vice-city.fun/report)**. It takes a minute and needs no account: pick the kind of problem, say what happened and what you pressed just before, and send.
 
 <img src="assets/divider.svg" width="100%" alt="">
 
@@ -75,7 +78,7 @@ Everything you need is in the zip. There is nothing else to download.
 - **An option crashed the game.** The menu remembers which option it was and switches it off the next time you play, so the rest keeps working.
 - **Everything is acting strange.** Go to **Settings > Panic Reset All Mods**. It switches every active mod off at once.
 - **Your save is broken.** The menu copies your saves automatically while you play. Look in the `save_backups` folder next to your game's saves.
-- **You want to report a bug.** Press `F10` in the game when it happens, then [open an issue](https://github.com/nass01900/ShadesMenu/issues) and attach `ShadesScene.log` from your game folder. Say what you were doing just before.
+- **You want to report a bug.** Press `F10` in the game when it happens, then fill in the form at [vice-city.fun/report](https://vice-city.fun/report) and say what you were doing just before. If you can share the `ShadesScene.log` file from your game folder, [open a GitHub issue](https://github.com/nass01900/ShadesMenu/issues) instead and attach it there.
 
 ## What's new in 2.6
 
