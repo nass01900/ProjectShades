@@ -11,7 +11,7 @@
 
 <br><br>
 
-<a href="https://github.com/nass01900/ShadesMenu/releases/latest"><img src="assets/download.svg" width="340" alt="Download the latest version"></a>
+<a href="https://github.com/nass01900/ShadesMenu/releases/latest"><img src="assets/download.svg" width="380" alt="Download the latest version"></a>
 
 <br>
 
@@ -56,38 +56,17 @@ Everything you need is in the zip. There is nothing else to download.
 
 ## What you can do
 
-<table>
-<tr>
-<td width="50%" valign="top">
-<h3><img src="assets/icon-character.svg" width="40" align="absmiddle" alt="">&nbsp;&nbsp;Your character</h3>
-<ul><li>Play as any character or animal, and switch back whenever you like.</li><li>Change your body: fat, muscle, height, face shape and the size of single body parts.</li><li>Nearly 10,000 clothing items and about 1,500 tattoos. Save outfits, or copy another character's whole look.</li><li>God mode, super speed, no-clip flying, first-person view, clear your wanted level.</li><li>Edit your money, stats and relationships.</li></ul>
-</td>
-<td width="50%" valign="top">
-<h3><img src="assets/icon-vehicle.svg" width="40" align="absmiddle" alt="">&nbsp;&nbsp;Vehicles</h3>
-<ul><li>Spawn any of the 327 vehicles.</li><li><b>Mod shop:</b> fit any part the game has for your car, change paint, or roll a random build.</li><li><b>Handling:</b> change grip, top speed and gravity, or pick a preset such as Street Drift, 400 MPH Hypercar, Moon Buggy or Heavy Tank.</li><li>Put a police siren on any car, add nitrous, drive in the air.</li></ul>
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<h3><img src="assets/icon-weapons.svg" width="40" align="absmiddle" alt="">&nbsp;&nbsp;Weapons</h3>
-<ul><li>Get any weapon, a whole category, or all of them, with attachments and ammo.</li><li>Retune how guns behave: laser beam, explosive minigun, railgun sniper, knockback cannon.</li><li>Special guns: black hole gun, airstrike, car slingshot, one-hit kill.</li></ul>
-</td>
-<td width="50%" valign="top">
-<h3><img src="assets/icon-world.svg" width="40" align="absmiddle" alt="">&nbsp;&nbsp;The world</h3>
-<ul><li>Teleport to over 1,400 named places and 1,357 building interiors, or save your own spots.</li><li>168 kinds of weather, time of day, 143 radio stations, and thousands of colour and lighting looks.</li><li>Flood the map, make big waves, or place your own swimmable water.</li><li>Zombie outbreak, chaos mode, tornado, zero gravity.</li><li>Spawn any of 2,700 people and 260 animals, hire bodyguards, and place any of 26,000 objects.</li><li>Start missions and side activities from a list.</li></ul>
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<h3><img src="assets/icon-studio.svg" width="40" align="absmiddle" alt="">&nbsp;&nbsp;Scene Creator Studio</h3>
-<ul><li>A full editor inside the game for building scenes and filming them.</li><li>Place vehicles, people, animals, props, lights, fog and effects, then move, rotate and resize them with the mouse.</li><li>Give your actors weapons, animations, outfits, expressions and things to do.</li><li><b>Sequencer:</b> a video-editor style timeline. Set keyframes for the camera and anything in your scene, then play it back as a cutscene.</li><li>Fly a free camera, save your scenes to a file, and use mouse and keyboard or a controller.</li></ul>
-</td>
-<td width="50%" valign="top">
-<h3><img src="assets/icon-scripts.svg" width="40" align="absmiddle" alt="">&nbsp;&nbsp;Scripts and addons</h3>
-<ul><li><b>Lua scripts:</b> drop <code>.lua</code> files into <code>scripts\ShadesScripts\lua\</code> and run them from <b>World &gt; Lua Scripts</b>. A sample is included.</li><li><b>Addons:</b> other people's addons can plug into the menu. One is included: <b>Heavy Weight</b>, which adds extra body-weight stages for Jason and Lucia.</li><li><b>Macros:</b> simple text files that run several menu actions in a row.</li><li>Only run scripts and addons from people you trust. They can do anything the menu can.</li></ul>
-</td>
-</tr>
-</table>
+<p align="center">
+<img src="assets/stats.svg" width="100%" alt="327 vehicles to spawn, 2,900+ people and animals, 26,000+ objects to place, 10,000 clothing items">
+</p>
+
+<p align="center">
+<img src="assets/card-character.svg" width="49.5%" alt="Your character: play as any character or animal, reshape your body and face, 10,000 clothing items and 1,500 tattoos, save outfits or copy a look, god mode, super speed, no-clip, first person, edit money, stats and relationships"> <img src="assets/card-vehicle.svg" width="49.5%" alt="Vehicles: spawn any of the 327 vehicles, mod shop with every part the game has for your car, paint, wheels and random builds, handling presets, police siren and nitrous on any car, drive in the air">
+<img src="assets/card-weapons.svg" width="49.5%" alt="Weapons: any weapon, a whole category or all of them, attachments, ammo, food, meds and tools, laser beam, explosive minigun, railgun sniper, black hole gun, airstrike, car slingshot, one-hit kill"> <img src="assets/card-world.svg" width="49.5%" alt="The world: teleport to 1,400 places and 1,357 interiors, 168 weathers, time of day, 143 radio stations, flood the map or place water, zombies, chaos mode, tornado, zero gravity, bodyguards, crowds, animals, missions">
+<img src="assets/card-studio.svg" width="49.5%" alt="Scene Creator Studio: a full scene editor inside the game, place and move anything with the mouse, direct actors, Sequencer keyframe timeline for cutscenes, free camera, scene files, mouse and keyboard or controller"> <img src="assets/card-scripts.svg" width="49.5%" alt="Scripts and addons: run your own Lua scripts, load addons made by other people, Heavy Weight addon included, macros, only run scripts from people you trust">
+</p>
+
+> Lua scripts go in `scripts\ShadesScripts\lua\` and run from **World > Lua Scripts**. Only run scripts and addons from people you trust: they can do anything the menu can.
 
 <img src="assets/divider.svg" width="100%" alt="">
 

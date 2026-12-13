@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="72" height="72" role="presentation">
-<defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="64" y2="64"><stop offset="0" stop-color="#19c3b3"/><stop offset="1" stop-color="#ff3d9a"/></linearGradient>
-<filter id="bl" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="3.2"/></filter></defs>
-<g fill="none" stroke="url(#g)" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
-<g filter="url(#bl)" opacity=".7"><path d="M23 19L8 32l15 13M41 19l15 13-15 13M37 12L27 52"/><animate attributeName="opacity" values=".15;.85;.15" dur="3.6s" repeatCount="indefinite"/></g>
-<path d="M23 19L8 32l15 13M41 19l15 13-15 13M37 12L27 52"/></g></svg>
