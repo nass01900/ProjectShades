@@ -1,17 +1,17 @@
 <div align="center">
 
-<a href="https://github.com/nass01900/ShadesMenu/releases"><img src="assets/banner.svg" width="100%" alt="Project Shades: GTA VI modding. Launcher, Mod Hub, multiplayer, mod menu and Scene Studio."></a>
+<a href="https://github.com/nass01900/ProjectShades/releases"><img src="assets/banner.svg" width="100%" alt="Project Shades: GTA VI modding. Launcher, Mod Hub, multiplayer, mod menu and Scene Studio."></a>
 
 <br>
 
-<a href="https://github.com/nass01900/ShadesMenu/releases"><img src="https://img.shields.io/github/v/release/nass01900/ShadesMenu?include_prereleases&style=for-the-badge&label=newest&labelColor=5b1aa8&color=ff3d9a" alt="Newest version"></a>
-<a href="https://github.com/nass01900/ShadesMenu/releases"><img src="https://img.shields.io/github/downloads/nass01900/ShadesMenu/total?style=for-the-badge&label=downloads&labelColor=5b1aa8&color=f0469f" alt="Total downloads"></a>
+<a href="https://github.com/nass01900/ProjectShades/releases"><img src="https://img.shields.io/github/v/release/nass01900/ProjectShades?include_prereleases&style=for-the-badge&label=newest&labelColor=5b1aa8&color=ff3d9a" alt="Newest version"></a>
+<a href="https://github.com/nass01900/ProjectShades/releases"><img src="https://img.shields.io/github/downloads/nass01900/ProjectShades/total?style=for-the-badge&label=downloads&labelColor=5b1aa8&color=f0469f" alt="Total downloads"></a>
 <a href="#licences"><img src="https://img.shields.io/badge/free-not%20for%20sale-ffa25c?style=for-the-badge&labelColor=5b1aa8" alt="Free, not for sale"></a>
-<a href="https://github.com/nass01900/ShadesMenu/stargazers"><img src="https://img.shields.io/github/stars/nass01900/ShadesMenu?style=for-the-badge&labelColor=5b1aa8&color=ff8a7a" alt="Stars"></a>
+<a href="https://github.com/nass01900/ProjectShades/stargazers"><img src="https://img.shields.io/github/stars/nass01900/ProjectShades?style=for-the-badge&labelColor=5b1aa8&color=ff8a7a" alt="Stars"></a>
 
 <br><br>
 
-<a href="https://github.com/nass01900/ShadesMenu/releases"><img src="assets/download.svg" width="400" alt="Download"></a>
+<a href="https://github.com/nass01900/ProjectShades/releases/tag/v2.7.0"><img src="assets/download-launcher.svg" width="49%" alt="Download Shades Launcher: everything included, updates itself"></a> <a href="https://github.com/nass01900/ProjectShades/releases/latest"><img src="assets/download-menu.svg" width="49%" alt="Download Shades Menu only, with ScriptHookVI"></a>
 
 <br>
 
@@ -40,7 +40,7 @@
 | **Download** | `Shades-v2.7.0.zip` | `ShadesMenu-v2.6.5.zip` (with ScriptHookVI) |
 | **Best for** | **Almost everyone.** It's the easiest way to play modded. | People who already have their own setup and only want the menu |
 
-Both are on the [Releases page](https://github.com/nass01900/ShadesMenu/releases).
+Both are on the [Releases page](https://github.com/nass01900/ProjectShades/releases).
 
 <img src="assets/divider.svg" width="100%" alt="">
 
@@ -108,7 +108,7 @@ Some mods need a library to run. Shades sorts that out for you.
 - **Self-updating:** Shades checks for new versions of itself and Shades Menu when it starts, and updates in one click. Your settings, mods, profiles and saves stay.
 
 ### Install the launcher
-1. Download **`Shades-v2.7.0.zip`** from the [Releases page](https://github.com/nass01900/ShadesMenu/releases) (it's marked *Pre-release*).
+1. Download **`Shades-v2.7.0.zip`** from the [Releases page](https://github.com/nass01900/ProjectShades/releases) (it's marked *Pre-release*).
 2. Extract it into **a folder of its own**, for example `C:\Games\Shades`. Not into the game folder.
 3. Start **`Shades.exe`**, and point it at your game folder once.
 4. Press **Play**.
@@ -145,7 +145,7 @@ Everything Shades writes goes into the `ShadesData` folder beside it, so you can
 Many of these are marked **Experimental** in the menu. The full list, with known problems, is in the [changelog](CHANGELOG.md).
 
 ### Install the menu on its own
-1. Download **`ShadesMenu-v2.6.5.zip`** from the [Releases page](https://github.com/nass01900/ShadesMenu/releases/latest).
+1. Download **`ShadesMenu-v2.6.5.zip`** from the [Releases page](https://github.com/nass01900/ProjectShades/releases/latest).
 2. **Extract everything** into your game folder. Keep the `scripts` folder as it is.
 3. **Start the game.** If the menu does not appear, run `ScriptHookVI_Injector.exe` from the same folder.
 4. **Press `F4` or `Insert`** to open the menu. On a controller, hold `RB` and press `D-Pad Left`.
@@ -187,7 +187,7 @@ Many of these are marked **Experimental** in the menu. The full list, with known
 - **Everything is acting strange.** In the game, go to **Settings > Panic Reset All Mods**. In the launcher, switch to the **Vanilla** profile to play with nothing loaded.
 - **Your save is broken.** Open the launcher's **Saves** page and restore a preserved copy or a backup. Without the launcher, look in the `save_backups` folder next to your game's saves.
 - **The game won't start from the launcher.** Read what the Home page says, then open **Logs**. The play log usually names the problem.
-- **You want to report a bug.** Press `F10` in the game when it happens, then fill in the form at [vice-city.fun/report](https://vice-city.fun/report) and say what you were doing just before. If you can share your logs, [open a GitHub issue](https://github.com/nass01900/ShadesMenu/issues) and attach them there.
+- **You want to report a bug.** Press `F10` in the game when it happens, then fill in the form at [vice-city.fun/report](https://vice-city.fun/report) and say what you were doing just before. If you can share your logs, [open a GitHub issue](https://github.com/nass01900/ProjectShades/issues) and attach them there.
 
 <img src="assets/divider.svg" width="100%" alt="">
 
