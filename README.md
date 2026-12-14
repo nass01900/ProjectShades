@@ -11,7 +11,7 @@
 
 <br><br>
 
-<a href="https://github.com/nass01900/ProjectShades/releases/tag/v2.7.0"><img src="assets/download-launcher.svg" width="49%" alt="Download Shades Launcher: everything included, updates itself"></a> <a href="https://github.com/nass01900/ProjectShades/releases/latest"><img src="assets/download-menu.svg" width="49%" alt="Download Shades Menu only, with ScriptHookVI"></a>
+<a href="https://github.com/nass01900/ProjectShades/releases/latest"><img src="assets/download-launcher.svg" width="49%" alt="Download Shades Launcher: everything included, updates itself"></a> <a href="https://github.com/nass01900/ProjectShades/releases/tag/v2.6.5"><img src="assets/download-menu.svg" width="49%" alt="Download Shades Menu only, with ScriptHookVI"></a>
 
 <br>
 
@@ -32,12 +32,12 @@
 
 ## Which one do I want?
 
-| | **Shades Launcher** &nbsp;`2.7.0` pre-release | **Shades Menu** &nbsp;`2.6.5` |
+| | **Shades Launcher** &nbsp;`2.7.1` | **Shades Menu** &nbsp;`2.6.5` |
 |---|---|---|
 | **What it is** | A desktop app that starts GTA VI for you and manages everything around it | A mod menu you open inside the game |
 | **What you get** | Runtimes, Mod Hub, mods and profiles, SixM multiplayer, saves, updates. **Shades Menu is included.** | Your character, vehicles, weapons, the world, the Scene Studio, Lua scripts and addons |
 | **Updates** | Every update, as soon as it's ready, in one click | Bigger drops, every now and then |
-| **Download** | `Shades-v2.7.0.zip` | `ShadesMenu-v2.6.5.zip` (with ScriptHookVI) |
+| **Download** | `Shades-v2.7.1.zip` | `ShadesMenu-v2.6.5.zip` (with ScriptHookVI) |
 | **Best for** | **Almost everyone.** It's the easiest way to play modded. | People who already have their own setup and only want the menu |
 
 Both are on the [Releases page](https://github.com/nass01900/ProjectShades/releases).
@@ -108,7 +108,7 @@ Some mods need a library to run. Shades sorts that out for you.
 - **Self-updating:** Shades checks for new versions of itself and Shades Menu when it starts, and updates in one click. Your settings, mods, profiles and saves stay.
 
 ### Install the launcher
-1. Download **`Shades-v2.7.0.zip`** from the [Releases page](https://github.com/nass01900/ProjectShades/releases) (it's marked *Pre-release*).
+1. Download **`Shades-v2.7.1.zip`** from the [latest release](https://github.com/nass01900/ProjectShades/releases/latest).
 2. Extract it into **a folder of its own**, for example `C:\Games\Shades`. Not into the game folder.
 3. Start **`Shades.exe`**, and point it at your game folder once.
 4. Press **Play**.
@@ -145,7 +145,7 @@ Everything Shades writes goes into the `ShadesData` folder beside it, so you can
 Many of these are marked **Experimental** in the menu. The full list, with known problems, is in the [changelog](CHANGELOG.md).
 
 ### Install the menu on its own
-1. Download **`ShadesMenu-v2.6.5.zip`** from the [Releases page](https://github.com/nass01900/ProjectShades/releases/latest).
+1. Download **`ShadesMenu-v2.6.5.zip`** from the [Shades Menu 2.6.5 release](https://github.com/nass01900/ProjectShades/releases/tag/v2.6.5).
 2. **Extract everything** into your game folder. Keep the `scripts` folder as it is.
 3. **Start the game.** If the menu does not appear, run `ScriptHookVI_Injector.exe` from the same folder.
 4. **Press `F4` or `Insert`** to open the menu. On a controller, hold `RB` and press `D-Pad Left`.
