@@ -74,6 +74,8 @@ void stopSurvey(const char* why);
 bool surveyActive();
 // While true the survey owns SET_FOCUS_POS_AND_VEL; the studio camera must not set focus.
 bool surveyOwnsFocus();
+// Where a running survey has the streaming focus right now (false when no survey runs; `out` is then untouched).
+bool surveyFocus(shvi::Vec3& out);
 
 void requestScan();
 int  buildingCount();

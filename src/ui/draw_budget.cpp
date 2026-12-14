@@ -29,7 +29,9 @@ struct State {
     uint32_t used = 0;            // ours this frame (counted)
     uint32_t before = 0;          // already in the host buffer when this frame began (other plugins)
     bool     exact = false;       // host buffer readable: decisions use the real count
+    bool     unlimited = false;   // own renderer: no 32768 cap (limits below are its own, much larger)
     uint32_t limit = 0;
+    uint32_t hold = 0;            // base layer: vertices kept free for panels that are drawn later this frame
     uint32_t dropped = 0;
     uint32_t droppedTop = 0;
     uint32_t culled = 0;
@@ -128,7 +130,8 @@ inline bool take(uint32_t quads) {
         const long h = hostVerts();
         if (h >= 0) now = static_cast<uint32_t>(h);
     }
-    if (now + v > g.limit) {
+    const uint32_t lim = (g.top || g.hold >= g.limit) ? (g.top ? g.limit : 0u) : g.limit - g.hold;
+    if (now + v > lim) {
         if (g.top) g.droppedTop += quads; else g.dropped += quads;
         return false;
     }
@@ -295,22 +298,25 @@ double nowSec() {
 
 } // namespace
 
-const NodDrawApi* begin(const NodDrawApi* host, float screenW, float screenH) {
+const NodDrawApi* begin(const NodDrawApi* host, float screenW, float screenH, bool unlimited) {
     if (!host) return host;
     g.host = host;
     g.sw = (std::isfinite(screenW) && screenW > 16.0f) ? screenW : 1920.0f;
     g.sh = (std::isfinite(screenH) && screenH > 16.0f) ? screenH : 1080.0f;
+    g.unlimited = unlimited;
     if (!g_hostProbed) probeHost();
     g.depth = 0;
     g.used = 0;
-    const long h = hostVerts();
+    const long h = unlimited ? -1 : hostVerts();
     g.exact = h >= 0;
     g.before = g.exact ? static_cast<uint32_t>(std::min<long>(h, kHostVerts)) : 0;
     g.dropped = 0;
     g.droppedTop = 0;
     g.culled = 0;
     g.top = false;
+    g.hold = 0;
     g.limit = g.exact ? kHostVerts - kTailMargin - kTopReserve : kHostVerts - kHostMargin - kTopReserve;
+    if (unlimited) g.limit = kOwnVerts - kOwnTopReserve;
     g.panelCount = 0;
     static bool s_logged = false;
     if (!s_logged) {
@@ -333,7 +339,28 @@ const NodDrawApi* begin(const NodDrawApi* host, float screenW, float screenH) {
 
 void enterTopLayer() {
     g.top = true;
+    g.hold = 0;
     g.limit = g.exact ? kHostVerts - kTailMargin : kHostVerts - kHostMargin;
+    if (g.unlimited) g.limit = kOwnVerts;
+}
+
+void setHold(uint32_t verts) { g.hold = verts; }
+
+uint32_t room() {
+    uint32_t now = g.before + g.used;
+    if (g.exact) {
+        const long h = hostVerts();
+        if (h >= 0) now = static_cast<uint32_t>(h);
+    }
+    const uint32_t lim = g.top ? g.limit : (g.hold >= g.limit ? 0u : g.limit - g.hold);
+    return now >= lim ? 0u : lim - now;
+}
+
+uint32_t lastPanelVerts(const char* name) {
+    if (!name) return 0;
+    for (int i = 0; i < g.lastPanelCount; ++i)
+        if (g.lastPanels[i].name && std::strcmp(g.lastPanels[i].name, name) == 0) return g.lastPanels[i].verts;
+    return 0;
 }
 
 uint32_t used() {

@@ -1,4 +1,4 @@
-#include "engine/inline_hook.h"
+﻿#include "engine/inline_hook.h"
 #include "engine/sig_scan.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -99,10 +99,11 @@ void moveThreadsBack(const Hook& h) {
         if (!h.jccDest) {
             if (c.Rip >= t && c.Rip < t + h.len + kJmpLen) to = h.target + (c.Rip - t);
         } else {
-            const size_t nearJcc = h.len - 2;
-            if (c.Rip >= t && c.Rip <= t + nearJcc) to = h.target + (c.Rip - t);   // the near Jcc maps to the short one
-            else if (c.Rip >= t + h.len + 4 && c.Rip < t + h.len + 4 + kJmpLen) to = h.target + h.len;
-            else if (c.Rip >= t + h.len + 4 + kJmpLen && c.Rip < t + h.len + 4 + 2 * kJmpLen) to = h.jccDest;
+            const size_t nearJcc = h.len - (h.jccLen ? h.jccLen : 2);   // offset of the Jcc in both copies
+            const size_t back = nearJcc + 6;                             // the copy's jump back to target + len
+            if (c.Rip >= t && c.Rip <= t + nearJcc) to = h.target + (c.Rip - t);   // the copy's Jcc maps to the original one
+            else if (c.Rip >= t + back && c.Rip < t + back + kJmpLen) to = h.target + h.len;
+            else if (c.Rip >= t + back + kJmpLen && c.Rip < t + back + 2 * kJmpLen) to = h.jccDest;
         }
         if (to) {
             c.Rip = to;
@@ -131,13 +132,15 @@ void buildPatch(uint8_t* patch, uintptr_t detour, size_t len) {
 namespace {
 
 bool installImpl(Hook& h, const char* name, uintptr_t target, const uint8_t* expect, size_t len,
-                 void* detour, void* volatile* origOut, const char** err, bool jccTail) {
+                 void* detour, void* volatile* origOut, const char** err, int jccTail) {   // 0 none, 2 short Jcc, 6 near Jcc
     auto fail = [&](const char* e) { if (err) *err = e; return false; };
     if (h.installed) return true;
     if (!target || !expect || !detour || !origOut || len < kJmpLen || len > sizeof(h.original))
         return fail("bad hook arguments");
-    if (jccTail && (expect[len - 2] < 0x70 || expect[len - 2] > 0x7F))
+    if (jccTail == 2 && (expect[len - 2] < 0x70 || expect[len - 2] > 0x7F))
         return fail("the prologue does not end with a short conditional jump");
+    if (jccTail == 6 && (len > 30 || expect[len - 6] != 0x0F || expect[len - 5] < 0x80 || expect[len - 5] > 0x8F))
+        return fail("the prologue does not end with a near conditional jump");
 
     uint8_t cur[sizeof(h.original)]{};
     if (!safeReadBytes(target, cur, len)) return fail("the game function is not readable");
@@ -155,16 +158,23 @@ bool installImpl(Hook& h, const char* name, uintptr_t target, const uint8_t* exp
         FlushInstructionCache(GetCurrentProcess(), h.tramp, len + kJmpLen);
     } else {
         // [len-2 copied bytes][0F 8x rel32 -> +14][jmp target+len][jmp jccDest]  (len + 32 <= 64 bytes)
-        jccDest = target + len + static_cast<uintptr_t>(static_cast<intptr_t>(static_cast<int8_t>(cur[len - 1])));
-        const size_t n = len - 2;
+        // near form: [len-6 copied bytes][0F 8x rel32 -> +14][jmp target+len][jmp jccDest]  (len + 28 <= 64 bytes)
+        const size_t n = len - static_cast<size_t>(jccTail);
+        if (jccTail == 2) {
+            jccDest = target + len + static_cast<uintptr_t>(static_cast<intptr_t>(static_cast<int8_t>(cur[len - 1])));
+        } else {
+            int32_t rel32 = 0;
+            std::memcpy(&rel32, cur + len - 4, sizeof(rel32));
+            jccDest = target + len + static_cast<uintptr_t>(static_cast<intptr_t>(rel32));
+        }
         std::memcpy(h.tramp, cur, n);
         h.tramp[n]     = 0x0F;
-        h.tramp[n + 1] = static_cast<uint8_t>(0x80 + (cur[n] - 0x70));
+        h.tramp[n + 1] = jccTail == 2 ? static_cast<uint8_t>(0x80 + (cur[n] - 0x70)) : cur[n + 1];
         const int32_t rel = static_cast<int32_t>(kJmpLen);   // skip the jump back
         std::memcpy(h.tramp + n + 2, &rel, sizeof(rel));
-        writeJmp(h.tramp + len + 4, target + len);
-        writeJmp(h.tramp + len + 4 + kJmpLen, jccDest);
-        FlushInstructionCache(GetCurrentProcess(), h.tramp, len + 4 + 2 * kJmpLen);
+        writeJmp(h.tramp + n + 6, target + len);
+        writeJmp(h.tramp + n + 6 + kJmpLen, jccDest);
+        FlushInstructionCache(GetCurrentProcess(), h.tramp, n + 6 + 2 * kJmpLen);
     }
     *origOut = h.tramp;
     MemoryBarrier();
@@ -185,6 +195,7 @@ bool installImpl(Hook& h, const char* name, uintptr_t target, const uint8_t* exp
     h.detour = reinterpret_cast<uintptr_t>(detour);
     h.len = len;
     h.jccDest = jccDest;
+    h.jccLen = static_cast<size_t>(jccTail);
     h.installed = true;
     return true;
 }
@@ -193,12 +204,17 @@ bool installImpl(Hook& h, const char* name, uintptr_t target, const uint8_t* exp
 
 bool install(Hook& h, const char* name, uintptr_t target, const uint8_t* expect, size_t len,
              void* detour, void* volatile* origOut, const char** err) {
-    return installImpl(h, name, target, expect, len, detour, origOut, err, false);
+    return installImpl(h, name, target, expect, len, detour, origOut, err, 0);
 }
 
 bool installJccTail(Hook& h, const char* name, uintptr_t target, const uint8_t* expect, size_t len,
                     void* detour, void* volatile* origOut, const char** err) {
-    return installImpl(h, name, target, expect, len, detour, origOut, err, true);
+    return installImpl(h, name, target, expect, len, detour, origOut, err, 2);
+}
+
+bool installJccNearTail(Hook& h, const char* name, uintptr_t target, const uint8_t* expect, size_t len,
+                        void* detour, void* volatile* origOut, const char** err) {
+    return installImpl(h, name, target, expect, len, detour, origOut, err, 6);
 }
 
 bool remove(Hook& h) {

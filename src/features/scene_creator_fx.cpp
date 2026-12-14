@@ -25,6 +25,9 @@
 #include "data/extra_natives.h"
 #include "data/gta6_tables.h"
 #include "data/leonida_extracted.h"
+#include "data/dlc_packs.h"
+#include "data/sound_catalog.h"
+#include "data/audio_natives.h"
 #include "data/nod_presets_extra.h"
 #include "data/scenario_rules.h"
 
@@ -177,14 +180,29 @@ static const FogPreset kFogPresets[] = {   // vi-data ptfx.json (asset / effect 
     { "Garden Hose Spray",     0x8D760D66u, 0x455ECD6Eu },   // anm_liquid / anm_liquid_spray_hose
     { "Shore Wave Crest",      0x48F634ADu, 0xBFC9352Du },   // ent_core / ent_wtr_shorewave_crest
     { "Shore Wave Wash",       0x48F634ADu, 0x6B2D58E5u },   // ent_core / ent_wtr_shorewave_wash
+    // ---- Hell fire (Content Browser > DLC > Satanic Mission Stuff): the Circles of Hell drug trip's looped
+    //      fires (vi-data ptfx.json, all num_loops = -1). Same order as the LoopFx values in data/dlc_packs.h.
+    //      New families go at the END: saved scenes store the preset index.
+    { "Pentagram Fire",        0xF47D1448u, 0xF9D809F0u },   // anm_fire / anm_fire_dtg_pentagram
+    { "Ritual Bonfire",        0xF47D1448u, 0x2A01FA66u },   // anm_fire_dtg_bonfire
+    { "Fire Line",             0xF47D1448u, 0x53DFEE60u },   // anm_fire_dtg_linear
+    { "Burning Tree",          0xF47D1448u, 0xB3661C80u },   // anm_fire_dtg_tree
+    { "Hand Flame",            0xF47D1448u, 0xE1D59A19u },   // anm_fire_dtg_hand
+    { "Burning Body Fire",     0x91086F10u, 0xF2B6C0D3u },   // scr_discoverables / scr_dis_dtg_ped_fire
+    { "Burning Limb Fire",     0x91086F10u, 0x85BCAE81u },   // scr_dis_dtg_ped_fire_limb
+    { "Ember Smoke",           0x91086F10u, 0x9569F756u },   // scr_dis_dtg_ped_ember_smoke
+    { "Mission Bonfire",       0x416E9243u, 0x8ECD4D79u },   // scr_story0_coh_dt / scr_story0_coh_dt_bonfire (ritual site, Mission Capture)
 };
 constexpr int kFogPresetCount    = 12;   // fog-only entries (Fog tiles / Fog Preset dropdown)
-constexpr int kLoopFxPresetCount = (int)(sizeof(kFogPresets) / sizeof(kFogPresets[0]));   // fog + water
+constexpr int kHellFxCount       = 9;    // hell fire entries at the end of the table
+constexpr int kLoopFxPresetCount = (int)(sizeof(kFogPresets) / sizeof(kFogPresets[0]));   // fog + water + hell fire
 constexpr int kWaterFxFirst      = kFogPresetCount;
-constexpr int kWaterFxCount      = kLoopFxPresetCount - kFogPresetCount;
+constexpr int kWaterFxCount      = kLoopFxPresetCount - kFogPresetCount - kHellFxCount;
+constexpr int kHellFxFirst       = kWaterFxFirst + kWaterFxCount;
 static_assert(kWaterFxCount > 0, "water emitters follow the fog presets");
-static bool isWaterFxPreset(int preset) { return preset >= kWaterFxFirst && preset < kLoopFxPresetCount; }
-static const char* loopFxPrefix(int preset) { return isWaterFxPreset(preset) ? "Water: " : "Fog: "; }
+static bool isWaterFxPreset(int preset) { return preset >= kWaterFxFirst && preset < kHellFxFirst; }
+static bool isHellFxPreset(int preset)  { return preset >= kHellFxFirst && preset < kLoopFxPresetCount; }
+static const char* loopFxPrefix(int preset) { return isWaterFxPreset(preset) ? "Water: " : (isHellFxPreset(preset) ? "Fire: " : "Fog: "); }
 
 // Water FX kit props (vi-data objects.json, all in levels.rpf). Spawned like any 26k prop.
 struct WaterProp { const char* label; const char* model; const char* sub; };
@@ -227,6 +245,8 @@ const char* waterKitSubLabel(int idx) {
 }
 int waterEmitterCount() { return kWaterFxCount; }
 const char* waterEmitterLabel(int e) { return kFogPresets[kWaterFxFirst + std::clamp(e, 0, kWaterFxCount - 1)].label; }
+int fireEmitterCount() { return kHellFxCount; }
+const char* fireEmitterLabel(int e) { return kFogPresets[kHellFxFirst + std::clamp(e, 0, kHellFxCount - 1)].label; }
 
 struct LightPreset { const char* label; float r, g, b; float range; float intensity; };
 static const LightPreset kLightPresets[] = {
@@ -250,6 +270,7 @@ constexpr int kMaxDrawnLights  = 16;   // drawn per frame (nearest first)
 constexpr int kMaxSceneFog     = 24;   // looped volumes placed (fog + water emitters)
 constexpr int kMaxLiveFog      = 10;   // looped effects alive at once (nearest first)
 constexpr int kMaxScenePpZones = 8;
+constexpr int kMaxSceneSounds  = 16;   // sound zones placed (one game sound slot per different sound)
 
 int fxPresetCount(int fxType) {
     return fxType == 1 ? kLightPresetCount : (fxType == 2 ? kFogPresetCount : 0);
@@ -375,6 +396,7 @@ struct SceneItem {
     bool        frozen = true;
     bool        invincible = false;
     int         settleTicks = 0;       // wait 4 ticks for ground-snap & CPedIntelligence init before freezing/AI setup!
+    bool        holdBlocked = false;   // static hold: this ped's reactions to the world are switched off (see holdStaticActors)
     bool        actorSetupPending = false;
 
     // Actor Director properties (NPCs / Animals)
@@ -1465,7 +1487,8 @@ static void syncSelectedToUiState(ShadesState& s) {
             s.sceneEditFxExtX = sel->fxExtent.x; s.sceneEditFxExtY = sel->fxExtent.y; s.sceneEditFxExtZ = sel->fxExtent.z;
             s.sceneEditFxFeather   = sel->fxFeather;
             s.sceneEditFxStrength  = sel->fxStrength;
-            s.sceneEditFxFogIdx    = (sel->fxType == 2) ? std::clamp(sel->fxPresetIdx, 0, kLoopFxPresetCount - 1) : 0;
+            s.sceneEditFxFogIdx    = (sel->fxType == 2) ? std::clamp(sel->fxPresetIdx, 0, kLoopFxPresetCount - 1)
+                                   : (sel->fxType == 5) ? std::clamp(sel->fxPresetIdx, 0, data::soundPresetTotal() - 1) : 0;
             s.sceneEditFxTcIdx     = 0;
             if (sel->fxType == 3 && sel->fxTcHash != 0u && shades::sdata::isWorldReady()) {
                 const auto& tcs = shades::sdata::timecycles();
@@ -1573,6 +1596,44 @@ static void configureFactionRelationships(Ped playerPed) {
     // Hostile hates player
     N::PED::SET_RELATIONSHIP_BETWEEN_GROUPS(5, gHos, pGrp);
     N::PED::SET_RELATIONSHIP_BETWEEN_GROUPS(5, pGrp, gHos);
+}
+
+// Static NPCs / animals used to be frozen once, at spawn. The game's AI kept running: a shot, a car horn or the
+// player walking by made them flee, fight or ragdoll, and any of that can drop the freeze, so "static" actors walked
+// off. About once a second every static actor now gets its reactions to the world switched off, its freeze put back,
+// and is returned to its mark if it moved. A Movable actor gets its reactions back. Actors that are being animated
+// (emote, scenario scan, Sequencer playback, ACTION!) are left alone.
+static void holdStaticActors() {
+    constexpr uint64_t kSetBlockingOfNonTemporaryEvents = 0x9268240B607556B2ULL;   // (ped, BOOL)
+    if (!shviIsNativeAvailable(kSetBlockingOfNonTemporaryEvents)) return;
+    E::ScriptCtxGuard ctx;
+    if (!ctx.active()) return;
+    for (auto& it : g_items) {
+        if ((it.kind != 1 && it.kind != 2) || it.spawnPending || it.settleTicks > 0 || !it.ent.valid()) continue;
+        if (!N::ENTITY::DOES_ENTITY_EXIST(it.ent)) continue;
+        const bool hold = it.frozen && it.parentUid == 0 && !g_actionLive && !g_seqPlaying;
+        if (!hold) {
+            if (it.holdBlocked) {
+                it.holdBlocked = false;
+                shvi::invoke<void>(kSetBlockingOfNonTemporaryEvents, it.ent, false);
+            }
+            continue;
+        }
+        if (!it.holdBlocked) {
+            it.holdBlocked = true;
+            shvi::invoke<void>(kSetBlockingOfNonTemporaryEvents, it.ent, true);
+        }
+        if (it.animPending) continue;
+        const Vec3 cur = N::ENTITY::GET_ENTITY_COORDS(it.ent, true);
+        // Sideways distance only: a ped's reported height differs from its mark by where the game measures it
+        const float ddx = cur.x - it.stagedPos.x, ddy = cur.y - it.stagedPos.y;
+        if (isFiniteVec3(cur) && isFiniteVec3(it.stagedPos) && ddx * ddx + ddy * ddy > 0.75f * 0.75f) {
+            SL::event("HOLD", "static '%s' (uid=%d) had moved %.1f m off its mark: put back", it.label.c_str(), it.uid,
+                      std::sqrt(ddx * ddx + ddy * ddy));
+            applyEntityTransform(it, true, true);
+        }
+        N::ENTITY::FREEZE_ENTITY_POSITION(it.ent, true);
+    }
 }
 
 static void applyActorSetup(SceneItem& it, Ped playerPed, bool executeLiveRole) {
@@ -1741,6 +1802,107 @@ static void onSceneSpawnComplete(int uid, Entity ent, bool ok, uint32_t hash32, 
     rebuildOutlinerLocked();
 }
 
+// ============================================================================
+// Home fetch (BETA): props whose definition the game has not loaded here.
+// About half of the browser's props (and most prefab parts) are only known to the game while the map area that
+// uses them is loaded; anywhere else the spawner has nothing to ask for. Measured 2026-12-14: 12,685 of 26,531.
+//  - modelspots: every few seconds the registered object models are read, and each one seen for the first time
+//    is noted with where the streaming focus was (scripts\ShadesData\model_spots.bin). Buildings > Survey Map
+//    sweeps the focus over the whole map, so one survey learns them all.
+//  - homefetch: a refused prop with a known spot is fetched: the focus goes to that spot until the game has
+//    the model, the prop is spawned at the place asked for, and the focus comes back.
+// Unverified in game: whether the prop keeps its model once its home area unloads again.
+// ============================================================================
+namespace modelspots {
+
+static std::unordered_map<uint32_t, Vec3> g_spots;
+static bool  g_loaded = false, g_dirty = false;
+static int   g_newSinceSave = 0;
+static DWORD g_lastScan = 0, g_lastSave = 0;
+
+static std::string filePath() {
+    HMODULE hm = nullptr;
+    char path[MAX_PATH]{};
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&g_loaded), &hm) && hm && GetModuleFileNameA(hm, path, MAX_PATH) > 0) {
+        std::string dir(path);
+        const size_t sl = dir.find_last_of("\\/");
+        if (sl != std::string::npos) dir.resize(sl + 1);
+        return dir + "ShadesData\\model_spots.bin";
+    }
+    return "scripts\\ShadesData\\model_spots.bin";
+}
+
+static void load() {
+    g_loaded = true;
+    FILE* f = nullptr;
+    if (fopen_s(&f, filePath().c_str(), "rb") != 0 || !f) return;
+    uint32_t hdr[2]{};
+    if (std::fread(hdr, sizeof(uint32_t), 2, f) == 2 && hdr[0] == 0x5450534Du /* 'MSPT' */ && hdr[1] <= 400000u) {
+        g_spots.reserve(hdr[1] + 4096u);
+        for (uint32_t i = 0; i < hdr[1]; ++i) {
+            struct { uint32_t h; float x, y, z; } rec{};
+            if (std::fread(&rec, sizeof(rec), 1, f) != 1) break;
+            const Vec3 p{ rec.x, rec.y, rec.z };
+            if (rec.h != 0u && isFiniteVec3(p)) g_spots.emplace(rec.h, p);
+        }
+    }
+    std::fclose(f);
+    SL::event("SPOTS", "home areas known for %zu prop models", g_spots.size());
+}
+
+static void save() {
+    g_dirty = false;
+    g_newSinceSave = 0;
+    g_lastSave = GetTickCount();
+    FILE* f = nullptr;
+    if (fopen_s(&f, filePath().c_str(), "wb") != 0 || !f) return;
+    const uint32_t hdr[2] = { 0x5450534Du, static_cast<uint32_t>(g_spots.size()) };
+    std::fwrite(hdr, sizeof(uint32_t), 2, f);
+    for (const auto& kv : g_spots) {
+        const struct { uint32_t h; float x, y, z; } rec{ kv.first, kv.second.x, kv.second.y, kv.second.z };
+        std::fwrite(&rec, sizeof(rec), 1, f);
+    }
+    std::fclose(f);
+}
+
+static void flush() { if (g_dirty) save(); }
+
+static bool find(uint32_t hash32, Vec3& out) {
+    if (!g_loaded) load();
+    const auto it = g_spots.find(hash32);
+    if (it == g_spots.end()) return false;
+    out = it->second;
+    return true;
+}
+
+static void scan(Vec3 focus) {
+    if (!isFiniteVec3(focus)) return;
+    if (!g_loaded) load();
+    static std::vector<uint32_t> reg;
+    if (spawner::collectRegisteredProps(reg) <= 0) return;
+    int added = 0;
+    for (const uint32_t h : reg) {
+        if (g_spots.find(h) == g_spots.end()) { g_spots.emplace(h, focus); ++added; }
+    }
+    if (added > 0) {
+        g_dirty = true;
+        g_newSinceSave += added;
+        SL::event("SPOTS", "%d prop models seen for the first time near (%.0f, %.0f, %.0f): %zu known", added, focus.x, focus.y, focus.z, g_spots.size());
+    }
+    if (g_dirty && (g_newSinceSave >= 400 || GetTickCount() - g_lastSave > 60000u)) save();
+}
+
+} // namespace modelspots
+
+static int  g_fetchPhase = 0;   // homefetch: 0 idle, 1 waiting for the model at its home area, 2 waiting for the spawn, 3 handing the view back
+static bool focusBusy() { return buildings::surveyOwnsFocus() || g_fetchPhase != 0; }   // someone else owns the streaming focus
+
+namespace homefetch {
+static bool g_inSpawn = false;   // the fetch's own spawn must not start another fetch
+static bool request(uint32_t hash32, const std::string& label, Vec3 pos, Vec3 rotDeg, bool frozen, bool invinc);
+}
+
 static int queueSceneItem(int kind, uint32_t hash32, const std::string& label,
                           Vec3 pos, Vec3 rotDeg, bool frozen, bool invinc,
                           int kitIdx = -1, int animIdx = -1, int factionIdx = 0, int roleIdx = 0, int speechIdx = 0,
@@ -1808,6 +1970,16 @@ static int queueSceneItem(int kind, uint32_t hash32, const std::string& label,
         for (size_t i = 0; i < g_items.size(); ++i) {
             if (g_items[i].uid == uid) { g_items.erase(g_items.begin() + i); break; }
         }
+        // A prop whose definition is not loaded here: fetch it from its home area when the Studio knows where that is
+        if (kind == 3 && !bldKey && !homefetch::g_inSpawn && !spawner::isPropRegistered(hash32)) {
+            if (homefetch::request(hash32, label, pos, rotDeg, frozen, invinc)) {
+                spawner::setSceneSpawnRefusal("it is being fetched from its home area and shows up in a few seconds");
+                SL::event("QUEUE", "uid=%d not loaded here: home fetch queued", uid);
+                rebuildOutlinerLocked();
+                return 0;
+            }
+            spawner::setSceneSpawnRefusal("the game has not loaded it here, and its home area is not known yet (Buildings > Survey Map learns them)");
+        }
         SL::event("QUEUE", "uid=%d enqueue refused by spawner", uid);
         rebuildOutlinerLocked();
         return 0;
@@ -1815,6 +1987,98 @@ static int queueSceneItem(int kind, uint32_t hash32, const std::string& label,
     rebuildOutlinerLocked();
     return uid;
 }
+
+namespace homefetch {
+
+struct Req { uint32_t hash = 0; std::string label; Vec3 pos{}, rot{}, spot{}; bool frozen = true, invinc = false; };
+static std::vector<Req> g_wait;
+static Req   g_cur;
+static DWORD g_t0 = 0, g_hold = 0;
+static int   g_uid = 0, g_div = 0;
+static bool  g_froze = false;
+static Ped   g_frozenPed{};
+
+static bool request(uint32_t hash32, const std::string& label, Vec3 pos, Vec3 rotDeg, bool frozen, bool invinc) {
+    if (g_inSpawn || buildings::surveyActive() || g_wait.size() >= 24) return false;
+    Vec3 spot{};
+    if (!modelspots::find(hash32, spot)) return false;
+    for (const auto& r : g_wait) if (r.hash == hash32 && vLenSq(vSub(r.pos, pos)) < 0.01f) return true;   // double click
+    Req r;
+    r.hash = hash32; r.label = label; r.pos = pos; r.rot = rotDeg; r.spot = spot; r.frozen = frozen; r.invinc = invinc;
+    g_wait.push_back(std::move(r));
+    SL::event("FETCH", "'%s' 0x%08X queued: its home area is near (%.0f, %.0f, %.0f)", label.c_str(), hash32, spot.x, spot.y, spot.z);
+    return true;
+}
+
+static void finish(const char* why, bool ok, bool toast = true) {
+    N::STREAMING::CLEAR_FOCUS();   // the Studio camera takes the focus back on its next tick when it is on
+    if (g_froze && g_frozenPed.valid() && N::ENTITY::DOES_ENTITY_EXIST(g_frozenPed)) N::ENTITY::FREEZE_ENTITY_POSITION(g_frozenPed, false);
+    g_froze = false;
+    SL::event("FETCH", "'%s' 0x%08X %s after %.1f s", g_cur.label.c_str(), g_cur.hash, why, static_cast<float>(GetTickCount() - g_t0) / 1000.0f);
+    if (toast) pushToast(ok ? "Placed '" + g_cur.label + "' (fetched from its home area)" : "Couldn't fetch '" + g_cur.label + "': " + why);
+    g_fetchPhase = 0;
+}
+
+static void abort() {
+    g_wait.clear();
+    if (g_fetchPhase != 0) finish("stopped", false, false);
+}
+
+static void tick(ShadesState& s, Ped playerPed) {
+    if (g_fetchPhase == 0) {
+        if (g_wait.empty()) return;
+        g_cur = std::move(g_wait.front());
+        g_wait.erase(g_wait.begin());
+        g_t0 = GetTickCount();
+        g_div = 0;
+        g_uid = 0;
+        g_froze = false;
+        // On foot the ground under you may unload while the view is away: hold the player still meanwhile
+        if (!s.sceneStudioCam && playerPed.valid() && N::ENTITY::DOES_ENTITY_EXIST(playerPed)) {
+            N::ENTITY::FREEZE_ENTITY_POSITION(playerPed, true);
+            g_froze = true;
+            g_frozenPed = playerPed;
+        }
+        g_fetchPhase = 1;
+        pushToast("Fetching '" + g_cur.label + "' from its home area. The view may look empty for a few seconds");
+        SL::event("FETCH", "'%s' 0x%08X started: focus to (%.0f, %.0f, %.0f)", g_cur.label.c_str(), g_cur.hash, g_cur.spot.x, g_cur.spot.y, g_cur.spot.z);
+    }
+    const DWORD el = GetTickCount() - g_t0;
+    if (g_fetchPhase == 1) {
+        N::STREAMING::SET_FOCUS_POS_AND_VEL(g_cur.spot, Vec3{ 0.0f, 0.0f, 0.0f });
+        if (++g_div < 12) return;
+        g_div = 0;
+        if (spawner::isPropRegistered(g_cur.hash)) {
+            std::lock_guard<std::recursive_mutex> lk(g_mutex);
+            g_inSpawn = true;
+            g_uid = queueSceneItem(3, g_cur.hash, g_cur.label, g_cur.pos, g_cur.rot, g_cur.frozen, g_cur.invinc);
+            g_inSpawn = false;
+            if (g_uid <= 0) { finish("the game loaded it but the spawner refused it", false); return; }
+            SL::event("FETCH", "'%s' 0x%08X registered after %.1f s, spawn queued uid=%d", g_cur.label.c_str(), g_cur.hash, static_cast<float>(el) / 1000.0f, g_uid);
+            g_fetchPhase = 2;
+        } else if (el > 12000u) finish("its home area did not load it", false);
+        return;
+    }
+    if (g_fetchPhase == 2) {
+        N::STREAMING::SET_FOCUS_POS_AND_VEL(g_cur.spot, Vec3{ 0.0f, 0.0f, 0.0f });
+        bool gone = false, done = false;
+        {
+            std::lock_guard<std::recursive_mutex> lk(g_mutex);
+            const SceneItem* it = findItemByUid(g_uid);
+            gone = (it == nullptr);
+            done = it && !it->spawnPending;
+        }
+        if (gone) { finish("the spawn failed", false); return; }
+        if (done) { g_fetchPhase = 3; g_hold = GetTickCount(); return; }
+        if (el > 30000u) finish("the spawn did not complete", false);
+        return;
+    }
+    // 3: a moment more with the focus there (the prop's model finishes loading), then the view comes back
+    N::STREAMING::SET_FOCUS_POS_AND_VEL(g_cur.spot, Vec3{ 0.0f, 0.0f, 0.0f });
+    if (GetTickCount() - g_hold > 800u) finish("placed", true);
+}
+
+} // namespace homefetch
 
 // Safe ground resolver: NEVER traps spawns 15-35m in mid-air when flying in Studio FreeCam,
 // while still guarding against ocean/void drops (gz <= 0.15m)!
@@ -2326,10 +2590,17 @@ static bool loadJsonProject(const std::string& path, ShadesState& s, Ped playerP
                 it->fxScale    = extractJsonFieldF(line, "fxScale", 1.5f);
                 it->fxPulseSec = extractJsonFieldF(line, "fxPulse", 0.65f);
                 if (kind == 4) {   // BETA FX volumes (older files have no "fxt" -> Pyro)
-                    it->fxType = std::clamp(static_cast<int>(extractJsonFieldF(line, "fxt", 0.0f)), 0, 3);
+                    it->fxType = std::clamp(static_cast<int>(extractJsonFieldF(line, "fxt", 0.0f)), 0, 5);
+                    if (it->fxType == 4) it->fxType = 0;   // 4 is only a marker colour in the UI, never a saved type
                     if (it->fxType != 0) {
-                        const int maxP = (it->fxType == 1) ? kLightPresetCount - 1 : (it->fxType == 2 ? kLoopFxPresetCount - 1 : 0);
+                        const int maxP = (it->fxType == 1) ? kLightPresetCount - 1
+                                       : (it->fxType == 2) ? kLoopFxPresetCount - 1
+                                       : (it->fxType == 5) ? data::soundPresetTotal() - 1 : 0;
                         it->fxPresetIdx = std::clamp(static_cast<int>(extractJsonFieldF(line, "fxp", 0.0f)), 0, std::max(0, maxP));
+                        if (it->fxType == 5) {   // a game-bank sound is found again by the hashes in its label
+                            const int byLabel = data::soundPresetByLabel(it->label.c_str());
+                            if (byLabel >= 0) it->fxPresetIdx = byLabel;
+                        }
                         it->fxScale     = std::clamp(it->fxScale, 0.1f, 10.0f);
                     }
                     it->fxColor[0]  = std::clamp(extractJsonFieldF(line, "fxr", 1.0f), 0.0f, 1.0f);
@@ -2629,6 +2900,293 @@ void tick() {
 }
 
 } // namespace fxvol
+
+// ============================================================================
+// Sound zones (BETA): an FX item with fxType 5. fxPresetIdx picks a row of data::kSoundPresets, fxRange is
+// the radius. The sound is switched on while the view is inside any zone of that sound and off when it
+// leaves; one-shots and music cues fire once per visit. One run per sound (not per zone), because the game
+// keeps one slot per sound hash. Everything goes through the checked wrappers in data/audio_natives.h and
+// runs under the sceneSoundZones option, so a fault switches the option off instead of the menu.
+// ============================================================================
+namespace sndzone {
+
+struct Run {
+    bool wanted = false;     // at least one zone of this sound exists
+    bool inside = false;     // the view is inside one of them
+    int  asset = -1, item = -1, bank = -1, sound = -1;
+    int  set = -1, setSound = -1;   // sound-set object and its sound (SetLoop)
+    int  phase = 0;          // 0 nothing loaded, 1 waiting for the set / bank, 2 waiting for the item / sound, 3 ready
+    int  wait = 0;
+    bool on = false;         // loop switched on
+    bool fired = false;      // one-shot / music cue already played this visit
+    bool failed = false;     // gave up until every zone of this sound is removed
+    Vec3 pos{};              // nearest zone the view is inside (where the sound should come from)
+    Vec3 onPos{};            // where the loop was switched on
+    bool onAt = false;       // loop was switched on at a position (not everywhere)
+    // this tick's look at the placed zones
+    bool  wantNow = false, inNow = false;
+    float nearD2 = 1e30f;
+    Vec3  nearPos{};
+};
+static std::vector<Run> g_runs;   // one per sound preset: the built-in ones, then the game's bank catalog
+static Ped  g_player{};
+static bool g_any = false;
+static bool g_warnedMissing = false;
+constexpr int kLoadTimeoutTicks = 600;   // ~10 s
+
+static bool g_spatial = true;   // this tick: play from the zone's spot
+
+// "Play" in the Details panel (UI thread writes the preset): that preset counts as "the view is inside" for a
+// few seconds and plays again even when it already played this visit.
+static std::atomic<int> g_audition{ -1 };
+static int   g_auditionCur = -1;
+static DWORD g_auditionAt = 0;
+static bool  g_auditionFresh = false;
+void audition(int preset) { g_audition.store(preset); }
+
+static bool idle(const Run& r) {
+    return !r.wanted && !r.failed && !r.on && !r.fired && r.phase == 0 && r.asset < 0 && r.item < 0 && r.bank < 0 &&
+           r.sound < 0 && r.set < 0 && r.setSound < 0;
+}
+
+static void loopOff(Run& r, const data::SoundPreset& sp) {
+    if (sp.mode == data::SoundMode::LoopOnPlayer) xaud::itemDeactivateEntity(r.item, g_player);
+    else if (r.onAt) xaud::itemDeactivateAt(r.item, r.onPos);
+    else xaud::itemDeactivateFrontend(r.item);
+    r.onAt = false;
+}
+
+static void release(int p, const char* why) {
+    if (p < 0 || p >= static_cast<int>(g_runs.size())) return;
+    Run& r = g_runs[p];
+    const data::SoundPreset sp = data::soundPresetAt(p);
+    const bool had = r.asset >= 0 || r.item >= 0 || r.bank >= 0 || r.sound >= 0 || r.set >= 0 || r.setSound >= 0;
+    if (r.on && r.item >= 0) loopOff(r, sp);
+    if (r.sound >= 0) {
+        if (xaud::soundIsPlaying(r.sound)) xaud::soundStop(r.sound);
+        xaud::soundCleanup(r.sound);
+    }
+    if (r.setSound >= 0 && r.on) xaud::setSoundStop(r.setSound);
+    if (r.set >= 0)      xaud::setCleanup(r.set);            // same order as the mission: set, then its sound
+    if (r.setSound >= 0) xaud::setSoundCleanup(r.setSound);
+    if (sp.mode == data::SoundMode::MusicCue && r.fired) { xaud::cancelMusicEvent(sp.sound); SL::event("SOUND", "'%s' music event cancelled (%s)", sp.label, why); }
+    if (r.item >= 0)  xaud::itemCleanup(r.item);
+    if (r.asset >= 0) xaud::assetCleanup(r.asset);
+    if (r.bank >= 0)  xaud::bankCleanup(r.bank);
+    if (had) SL::event("SOUND", "'%s' released (%s)", sp.label, why);
+    r = Run{};
+}
+
+static void fail(int p, const char* why) {
+    const data::SoundPreset sp = data::soundPresetAt(p);
+    SL::event("SOUND", "'%s' failed: %s (owner 0x%08X, sound 0x%08X)", sp.label, why, sp.owner, sp.sound);
+    const Run keep = g_runs[p];
+    release(p, "failed");
+    Run& r = g_runs[p];
+    r.wanted = keep.wanted;
+    r.inside = keep.inside;
+    r.pos = keep.pos;
+    r.wantNow = keep.wantNow;
+    r.inNow = keep.inNow;
+    r.nearD2 = keep.nearD2;
+    r.nearPos = keep.nearPos;
+    r.failed = true;
+    pushToast(std::string("Sound '") + sp.label + "' isn't available right now (" + why + "). It may only exist while its mission is loaded");
+}
+
+bool anyActive() { return g_any; }
+
+void stopAll() {
+    for (int p = 0; p < static_cast<int>(g_runs.size()); ++p) if (!idle(g_runs[p])) release(p, "stop all");
+    g_any = false;
+    g_auditionCur = -1;
+}
+
+static void tickLoop(int p) {
+    Run& r = g_runs[p];
+    const data::SoundPreset sp = data::soundPresetAt(p);
+    if (!r.inside) {
+        if (r.on && r.item >= 0) {
+            loopOff(r, sp);
+            SL::event("SOUND", "'%s' off (left the zone)", sp.label);
+        }
+        r.on = false;
+        return;
+    }
+    // Switched between "from the zone" and "everywhere", or the zone was moved: restart it the new way
+    if (r.on && r.item >= 0 && sp.mode != data::SoundMode::LoopOnPlayer &&
+        (r.onAt != g_spatial || (r.onAt && vLenSq(vSub(r.onPos, r.pos)) > 0.25f))) {
+        loopOff(r, sp);
+        r.on = false;
+    }
+    switch (r.phase) {
+        case 0:
+            r.asset = xaud::assetCreate(sp.assetKind, sp.owner);
+            if (r.asset < 0) { fail(p, "its sound set was not found"); return; }
+            r.phase = 1; r.wait = 0;
+            SL::event("SOUND", "'%s' sound set slot %d, loading", sp.label, r.asset);
+            return;
+        case 1:
+            if (xaud::assetIsLoaded(r.asset)) {
+                r.item = xaud::itemCreate(r.asset, sp.sound);
+                if (r.item < 0) { fail(p, "the sound is not in its set"); return; }
+                r.phase = 2; r.wait = 0;
+            } else if (++r.wait > kLoadTimeoutTicks) fail(p, "its sound set did not load");
+            return;
+        case 2:
+            if (xaud::itemIsLoaded(r.item)) { r.phase = 3; SL::event("SOUND", "'%s' item slot %d ready", sp.label, r.item); }
+            else if (++r.wait > kLoadTimeoutTicks) fail(p, "the sound did not load");
+            return;
+        default:
+            if (!r.on) {
+                if (sp.mode == data::SoundMode::LoopOnPlayer) {
+                    if (!xaud::itemIsActive(r.item)) xaud::itemActivateEntity(r.item, g_player);
+                } else if (g_spatial) {
+                    xaud::itemActivateAt(r.item, r.pos);
+                    r.onAt = true;
+                    r.onPos = r.pos;
+                } else if (!xaud::itemIsActive(r.item)) xaud::itemActivateFrontend(r.item);
+                r.on = true;
+                SL::event("SOUND", "'%s' on %s", sp.label, sp.mode == data::SoundMode::LoopOnPlayer ? "(on the player)" : r.onAt ? "(from the zone)" : "(everywhere)");
+            }
+            return;
+    }
+}
+
+static void tickOneShot(int p) {
+    Run& r = g_runs[p];
+    const data::SoundPreset sp = data::soundPresetAt(p);
+    if (!r.inside) { r.fired = false; return; }
+    if (r.fired) return;
+    switch (r.phase) {
+        case 0:
+            r.bank = xaud::bankCreate(sp.owner);
+            if (r.bank < 0) { fail(p, "its sound bank was not found"); return; }
+            xaud::bankLoad(r.bank);
+            r.phase = 1; r.wait = 0;
+            SL::event("SOUND", "'%s' bank slot %d, loading", sp.label, r.bank);
+            return;
+        case 1:
+            if (xaud::bankIsLoaded(r.bank)) {
+                r.sound = xaud::soundCreate(r.bank, sp.sound);
+                if (r.sound < 0) { fail(p, "the sound is not in its bank"); return; }
+                xaud::soundPrepare(r.sound);
+                r.phase = 2; r.wait = 0;
+            } else if (++r.wait > kLoadTimeoutTicks) fail(p, "its sound bank did not load");
+            return;
+        case 2:
+            if (xaud::soundIsPrepared(r.sound)) r.phase = 3;
+            else if (++r.wait > kLoadTimeoutTicks) fail(p, "the sound did not get ready");
+            return;
+        default:
+            if (!xaud::soundIsPlaying(r.sound)) {
+                if (g_spatial) xaud::soundSetPosition(r.sound, r.pos);
+                xaud::soundPlayFrontend(r.sound);
+                if (g_spatial) xaud::soundSetPosition(r.sound, r.pos);   // also pushed to the voice that just started
+            }
+            r.fired = true;
+            SL::event("SOUND", "'%s' played (sound slot %d, %s)", sp.label, r.sound, g_spatial ? "from the zone" : "everywhere");
+            return;
+    }
+}
+
+// Sound of a sound-set object: created and played at once (the mission does not wait for anything), stopped on the way out.
+static void tickSetLoop(int p) {
+    Run& r = g_runs[p];
+    const data::SoundPreset sp = data::soundPresetAt(p);
+    if (!r.inside) {
+        if (r.on && r.setSound >= 0) {
+            xaud::setSoundStop(r.setSound);
+            SL::event("SOUND", "'%s' off (left the zone)", sp.label);
+        }
+        r.on = false;
+        return;
+    }
+    if (r.on) return;
+    if (r.set < 0) {
+        r.set = xaud::setCreate(sp.owner);
+        if (r.set < 0) { fail(p, "its sound set was not found"); return; }
+    }
+    if (r.setSound < 0) {
+        r.setSound = xaud::setSoundCreate(r.set, sp.sound);
+        if (r.setSound < 0) { fail(p, "the sound is not in its set"); return; }
+        r.phase = 3;
+    }
+    xaud::setSoundPlayFrontend(r.setSound);
+    r.on = true;
+    SL::event("SOUND", "'%s' on (sound set slot %d, sound slot %d, everywhere)", sp.label, r.set, r.setSound);
+}
+
+void tick(ShadesState& s, Ped playerPed) {
+    g_player = playerPed;
+    if (!s.sceneSoundZones) { if (g_any) stopAll(); return; }
+    bool hasZone = false;
+    for (const auto& it : g_items) if (it.kind == 4 && it.fxType == 5) { hasZone = true; break; }
+    if (!hasZone && !g_any) return;
+    const int total = data::soundPresetTotal();
+    if (static_cast<int>(g_runs.size()) != total) { stopAll(); g_runs.assign(static_cast<size_t>(total), Run{}); }
+    for (Run& r : g_runs) { r.wantNow = false; r.inNow = false; r.nearD2 = 1e30f; }
+    g_spatial = s.sceneSoundSpatial && xaud::positional();
+    bool any = false;
+    Vec3 cam{};
+    bool camOk = false;
+    for (const auto& it : g_items) {
+        if (it.kind != 4 || it.fxType != 5 || !isFiniteVec3(it.stagedPos)) continue;
+        if (!camOk) { cam = fxvol::viewPos(); camOk = true; if (!isFiniteVec3(cam)) return; }
+        const int p = std::clamp(it.fxPresetIdx, 0, total - 1);
+        Run& r = g_runs[p];
+        r.wantNow = true;
+        any = true;
+        const float rad = std::clamp(it.fxRange, 1.0f, 60.0f) + (r.inside ? 1.5f : 0.0f);   // a little slack on the way out
+        const float d2 = vLenSq(vSub(it.stagedPos, cam));
+        if (d2 <= rad * rad) {
+            r.inNow = true;
+            if (d2 < r.nearD2) { r.nearD2 = d2; r.nearPos = it.stagedPos; }
+        }
+    }
+    const int ask = g_audition.exchange(-1);
+    if (ask >= 0 && ask < total) { g_auditionCur = ask; g_auditionAt = GetTickCount(); g_auditionFresh = true; }
+    if (g_auditionCur >= 0) {
+        if (g_auditionCur >= total || GetTickCount() - g_auditionAt > 8000u) g_auditionCur = -1;
+        else if (Run& r = g_runs[g_auditionCur]; r.wantNow) {   // (the zone gets the new sound a tick after the click)
+            if (!r.inNow) { r.inNow = true; r.nearPos = camOk ? cam : r.pos; }
+            if (g_auditionFresh) { r.fired = false; r.failed = false; g_auditionFresh = false; }
+        }
+    }
+    if (!any && !g_any) return;
+    if (any && !xaud::available()) {
+        if (!g_warnedMissing) {
+            g_warnedMissing = true;
+            SL::event("SOUND", "audio natives missing in this game build: Sound zones stay silent");
+            pushToast("Sound zones can't play in this game build (audio functions not found)");
+        }
+        return;
+    }
+    g_any = any;
+    for (int p = 0; p < total; ++p) {
+        Run& r = g_runs[p];
+        if (!r.wantNow) { if (!idle(r)) release(p, "no zone left"); continue; }
+        r.wanted = true;
+        r.inside = r.inNow;
+        if (r.inNow) r.pos = r.nearPos;
+        if (r.failed) continue;
+        const data::SoundPreset sp = data::soundPresetAt(p);
+        if (sp.mode == data::SoundMode::MusicCue) {
+            if (!r.inside) {
+                if (r.fired) { xaud::cancelMusicEvent(sp.sound); SL::event("SOUND", "'%s' music event cancelled (left the zone)", sp.label); }
+                r.fired = false;
+            } else if (!r.fired) {
+                r.fired = true;
+                const bool ok = xaud::triggerMusicEvent(sp.sound);
+                SL::event("SOUND", "'%s' music event 0x%08X triggered -> %d", sp.label, sp.sound, ok ? 1 : 0);
+            }
+        } else if (sp.mode == data::SoundMode::OneShot) tickOneShot(p);
+        else if (sp.mode == data::SoundMode::SetLoop) tickSetLoop(p);
+        else tickLoop(p);
+    }
+}
+
+} // namespace sndzone
 
 // ============================================================================
 // Studio "Water & Waves": a scene-only sea level offset (added on top of the World menu value) and an
@@ -3168,6 +3726,198 @@ static void placeWaterKit(ShadesState& s, Vec3 pPos) {
     pushToast(std::string("Placed ") + wp.label + " (water prop - effect only, not swimmable)");
 }
 
+// ---- Content Browser "DLC" folder (data/dlc_packs.h) ----
+// A warp to a pack's place. The player is held still while the map around the spot loads, because the
+// Circles of Hell set floats 130 m over the sea: letting go before its floor exists means a long fall.
+// A sky set that never shows up (it may only exist while its mission runs) puts the player back.
+struct DlcWarp {
+    int         ticks = 0;      // 0 = idle, else counts up
+    Vec3        pos{};
+    Vec3        back{};
+    bool        sky = false;
+    std::string name;
+};
+static DlcWarp g_dlcWarp;
+// The hell set's map pieces, caught by the session log during the mission (2026-12-13): the first one came on when
+// circlesofhelldrugtrip started and went off when it ended, the second one on arrival at the set. Without them the
+// set is not there (two warps on 2026-12-13 found no floor). Same request call as the zombie arena.
+constexpr uint64_t kHellSetImaps[] = { 0xD0B4F0E38F224221ULL, 0xFF1D74F7B0CC8AF4ULL };
+static void requestHellSet() { for (uint64_t h : kHellSetImaps) xnat::requestImap(h); }
+constexpr int kDlcWarpSettleTicks = 25;    // earliest ground probe
+constexpr int kDlcWarpMaxTicks    = 240;   // give up after this many ticks
+
+static void startPlaceWarp(ShadesState& s, Ped playerPed, Vec3 pPos, Vec3 dest, bool sky, const char* name) {
+    if (!isFiniteVec3(dest)) return;
+    if (sky) { requestHellSet(); SL::event("DLC", "hell set map pieces requested"); }
+    N::WORLD::REQUEST_COLLISION_AT_COORD(dest);
+    if (FG_SCOPE(s.sceneStudioCam); s.sceneStudioCam) {
+        // Studio camera: move the camera and the streaming focus, leave the player where they are
+        g_studioCamPos = Vec3{ dest.x, dest.y - 14.0f, dest.z + 7.0f };
+        if (!focusBusy()) N::STREAMING::SET_FOCUS_POS_AND_VEL(g_studioCamPos, Vec3{ 0, 0, 0 });
+        buildings::requestScan();
+        SL::event("DLC", "camera to '%s' (%.1f, %.1f, %.1f)", name, dest.x, dest.y, dest.z);
+        pushToast(std::string("Studio camera moved to ") + name + (sky ? ". The set only shows if the game has it loaded" : ""));
+        return;
+    }
+    if (N::PED::IS_PED_IN_ANY_VEHICLE(playerPed)) {
+        pushToast(std::string("Get out of the vehicle first, then warp to ") + name);
+        return;
+    }
+    if (g_dlcWarp.ticks > 0) { pushToast("A warp is already loading - wait a moment"); return; }
+    g_dlcWarp.ticks = 1;
+    g_dlcWarp.pos = dest;
+    g_dlcWarp.back = pPos;
+    g_dlcWarp.sky = sky;
+    g_dlcWarp.name = name;
+    N::ENTITY::FREEZE_ENTITY_POSITION(playerPed, true);
+    N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(playerPed, dest, true, false, false, 0);
+    SL::event("DLC", "warp to '%s' (%.1f, %.1f, %.1f) sky=%d from (%.1f, %.1f, %.1f)", name, dest.x, dest.y, dest.z,
+              sky ? 1 : 0, pPos.x, pPos.y, pPos.z);
+    pushToast(std::string("Loading ") + name + "...");
+}
+
+static void tickDlcWarp(Ped playerPed) {
+    if (g_dlcWarp.ticks <= 0) return;
+    ++g_dlcWarp.ticks;
+    const Vec3 p = g_dlcWarp.pos;
+    if (g_dlcWarp.sky && (g_dlcWarp.ticks % 20) == 0) requestHellSet();
+    N::WORLD::REQUEST_COLLISION_AT_COORD(p);
+    float gz = 0.0f;
+    const bool floorReady = g_dlcWarp.ticks >= kDlcWarpSettleTicks &&
+        N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ p.x, p.y, p.z + 3.0f, 0.0f }, 0, &gz) != 0 &&
+        std::isfinite(gz) && std::fabs(gz - p.z) < 14.0f;
+    if (floorReady) {
+        N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(playerPed, Vec3{ p.x, p.y, gz + 1.0f, 0.0f }, true, false, false, 0);
+        N::ENTITY::FREEZE_ENTITY_POSITION(playerPed, false);
+        SL::event("DLC", "warp '%s' landed after %d ticks, floor z %.1f", g_dlcWarp.name.c_str(), g_dlcWarp.ticks, gz);
+        pushToast("Arrived: " + g_dlcWarp.name);
+        g_dlcWarp.ticks = 0;
+        return;
+    }
+    if (g_dlcWarp.ticks < (g_dlcWarp.sky ? kDlcWarpMaxTicks * 3 : kDlcWarpMaxTicks)) return;
+    if (g_dlcWarp.sky) {
+        // No floor ever appeared: the set is not loaded. Don't drop the player into the sea.
+        N::WORLD::REQUEST_COLLISION_AT_COORD(g_dlcWarp.back);
+        N::ENTITY::SET_ENTITY_COORDS_NO_OFFSET(playerPed, g_dlcWarp.back, true, false, false, 0);
+        N::ENTITY::FREEZE_ENTITY_POSITION(playerPed, false);
+        SL::event("DLC", "warp '%s': no floor after %d ticks, player put back", g_dlcWarp.name.c_str(), g_dlcWarp.ticks);
+        pushToast(g_dlcWarp.name + " did not load, so you were put back");
+    } else {
+        N::ENTITY::FREEZE_ENTITY_POSITION(playerPed, false);
+        SL::event("DLC", "warp '%s': no ground answer after %d ticks, released", g_dlcWarp.name.c_str(), g_dlcWarp.ticks);
+    }
+    g_dlcWarp.ticks = 0;
+}
+
+static bool dlcSameNameCI(const std::string& a, const char* b) {
+    size_t i = 0;
+    for (; i < a.size() && b[i]; ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+    }
+    return i == a.size() && b[i] == '\0';
+}
+
+// Uses the item picked in the DLC folder: places it at the reticle, searches its animations, or goes to its place.
+static void useDlcItem(ShadesState& s, Ped playerPed, Vec3 pPos) {
+    namespace SD = shades::sdata;
+    const auto& pack = data::kDlcPacks[std::clamp(s.sceneDlcPackIdx, 0, data::kDlcPackCount - 1)];
+    if (s.sceneDlcItemIdx < 0 || s.sceneDlcItemIdx >= pack.count) { pushToast("Pick an item in the DLC folder first"); return; }
+    const data::DlcItem& di = pack.items[s.sceneDlcItemIdx];
+
+    if (di.kind == data::DlcKind::Place) {
+        startPlaceWarp(s, playerPed, pPos, Vec3{ di.x, di.y, di.z, 0.0f }, di.value == 1, di.label);
+        return;
+    }
+    if (di.kind == data::DlcKind::AnimSet) {
+        std::snprintf(s.sceneAnimSearch, sizeof(s.sceneAnimSearch), "%s", di.name);
+        s.sceneAnimLibIdx = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lk(g_mutex);
+            std::snprintf(g_state.sceneAnimSearch, sizeof(g_state.sceneAnimSearch), "%s", di.name);
+            g_state.sceneAnimLibIdx = 0;
+        }
+        shades::animlib::ensureLoading();
+        shades::animlib::requestSearch(di.name);
+        SL::event("DLC", "anim search '%s' for '%s'", di.name, di.label);
+        pushToast(std::string("Animation Library now lists '") + di.label + "'. Select an actor, then Details > Animation Library > Play");
+        return;
+    }
+
+    Vec3 pos = (g_reticleValid && (s.sceneStudioCam || s.sceneWorkspaceOpen)) ? g_reticleWorldPos
+             : vAdd(s.sceneStudioCam ? g_studioCamPos : pPos, vMul(camForwardRad(), 6.0f));
+    if (!isFiniteVec3(pos)) { pushToast("No valid spot to place at - aim at the ground first"); return; }
+
+    if (di.kind == data::DlcKind::LoopFx) {
+        placeFxVolume(s, 2, pos, kHellFxFirst + std::clamp(di.value, 0, kHellFxCount - 1));
+        return;
+    }
+    if (di.kind == data::DlcKind::Sound) {
+        int have = 0;
+        for (const auto& it : g_items) if (it.kind == 4 && it.fxType == 5) ++have;
+        if (have >= kMaxSceneSounds) { pushToast("Limit reached: " + std::to_string(kMaxSceneSounds) + " sound zones per scene (BETA)"); return; }
+        const int sp = std::clamp(di.value, 0, data::kSoundPresetCount - 1);
+        const std::string label = std::string("Sound: ") + data::kSoundPresets[sp].label;
+        const int uid = queueSceneItem(4, static_cast<uint32_t>(sp), label, Vec3{ pos.x, pos.y, pos.z + 1.0f, 0.0f }, Vec3{ 0, 0, 0 }, true, true);
+        SceneItem* it = findItemByUid(uid);
+        if (!it) { pushToast("Could not place the sound zone"); return; }
+        it->fxType = 5;
+        it->fxPresetIdx = sp;
+        it->fxRange = 12.0f;
+        s.sceneSelectedIdx = std::max(0, static_cast<int>(g_items.size()) - 1);
+        g_lastSelectedUid = -1;
+        rebuildOutlinerLocked();
+        SL::event("SOUND", "zone placed uid=%d '%s' at (%.1f, %.1f, %.1f)", uid, label.c_str(), pos.x, pos.y, pos.z);
+        pushToast("Placed " + label + ". It plays while you are inside its 12 m radius (BETA)" +
+                  (s.sceneSoundZones ? "" : ". Sound zones are switched off: turn them on in the zone's Details"));
+        return;
+    }
+    if (di.kind == data::DlcKind::ScreenLook) {
+        if (!SD::isWorldReady() || SD::timecycles().empty()) { pushToast("Timecycle list still loading - try again in a moment"); return; }
+        int found = -1;
+        const auto& tcs = SD::timecycles();
+        for (int i = 0; i < static_cast<int>(tcs.size()); ++i) {
+            if (dlcSameNameCI(tcs[i].name, di.name)) { found = i; break; }
+        }
+        if (found < 0) {
+            SL::event("DLC", "screen look '%s' not in the timecycle pack", di.name);
+            pushToast(std::string("'") + di.name + "' isn't in the timecycle list of this ShadesData pack");
+            return;
+        }
+        const int keep = s.scenePpTcIdx;
+        s.scenePpTcIdx = found;
+        placeFxVolume(s, 3, pos);
+        s.scenePpTcIdx = keep;
+        return;
+    }
+
+    // Characters, animals and props are spawned by model name hash, like the other folders do
+    const int kind = (di.kind == data::DlcKind::Character) ? 1 : (di.kind == data::DlcKind::Animal ? 2 : 3);
+    const uint32_t h32 = data::dlcModelHash(di.name);
+    if (kind != 3 && !spawner::isPoolsEnumerated()) { pushToast("Model pools still scanning - try again in a second"); return; }
+    float gz = pos.z;
+    if (N::WORLD::GET_GROUND_Z_FOR_3D_COORD(Vec3{ pos.x, pos.y, pos.z + 3.0f }, 0, &gz) != 0 && std::isfinite(gz) && std::fabs(gz - pos.z) < 6.0f) {
+        float zOff = 0.0f;
+        if (kind == 3) { if (const auto* info = SD::findObjectByHash(h32)) zOff = -info->minZ; }
+        pos.z = gz + (std::isfinite(zOff) ? std::clamp(zOff, -2.0f, 2.0f) : 0.0f) + (kind == 3 ? 0.0f : 0.06f);
+    }
+    const bool frozen = (kind == 3) ? true : (s.scenePlaceFrozen || s.sceneFrozen);
+    const int uid = queueSceneItem(kind, h32, di.label, pos, Vec3{ 0.0f, 0.0f, s.scenePlaceHeading }, frozen, false);
+    if (uid <= 0) {
+        const char* why = spawner::lastSceneSpawnRefusal();
+        if (!why || !*why) why = "it isn't available in this area or session";
+        SL::event("DLC", "place refused: '%s' (%s, 0x%08X): %s", di.label, di.name, h32, why);
+        pushToast(std::string("'") + di.label + "' can't be placed right now: " + why);
+        return;
+    }
+    for (size_t i = 0; i < g_items.size(); ++i) {
+        if (g_items[i].uid == uid) { s.sceneSelectedIdx = static_cast<int>(i); break; }
+    }
+    g_lastSelectedUid = -1;
+    rebuildOutlinerLocked();
+    SL::event("DLC", "placed '%s' (%s, 0x%08X) uid=%d at (%.1f, %.1f, %.1f)", di.label, di.name, h32, uid, pos.x, pos.y, pos.z);
+    pushToast(std::string("Placed ") + di.label);
+}
+
 static void quickPlaceCurrentAsset(ShadesState& s, Vec3 pPos, float pHeading) {
     float rad = pHeading * kDeg2Rad;
     Vec3 fwd{ -std::sin(rad), std::cos(rad), 0.0f };
@@ -3397,6 +4147,9 @@ static void triggerSceneAction(ShadesState& s, Ped playerPed) {
 }
 
 } // anonymous namespace
+
+// Details panel "Play" (UI thread): outside the anonymous namespace so the UI can link to it
+void soundAudition(int preset) { sndzone::audition(preset); }
 
 unsigned uiResyncSerial() { return g_uiResyncSerial; }
 
@@ -3736,6 +4489,7 @@ static bool startScenarioScan(SceneItem& actor, ShadesState& s, bool quiet = fal
 void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pPos, float pHeading) {
     (void)veh;
     if (!playerPed.valid()) return;
+    tickDlcWarp(playerPed);   // DLC folder / Teleport menu warps (runs with the Studio closed too)
     SL::PhaseScope tickPhase(SL::Role::Script, "scene.tick");
     logSceneStateChanges(s);
     if (g_envRefreezeTicks > 0 && --g_envRefreezeTicks == 0) {
@@ -3757,6 +4511,20 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         buildings::tick(s, playerPed, s.sceneStudioCam ? g_studioCamPos : pPos, s.sceneWorkspaceOpen || s.sceneStudioCam);
     }
 
+    // Home fetch (BETA): note where each prop model's definition is loaded, and fetch a prop from there on request
+    {
+        SCENE_PHASE("scene.homefetch");
+        const DWORD fetchNow = GetTickCount();
+        if (g_fetchPhase == 0 && (s.sceneWorkspaceOpen || s.sceneStudioCam || buildings::surveyActive()) &&
+            fetchNow - modelspots::g_lastScan > 4000u) {
+            modelspots::g_lastScan = fetchNow;
+            Vec3 focus = s.sceneStudioCam ? g_studioCamPos : pPos;
+            buildings::surveyFocus(focus);
+            modelspots::scan(focus);
+        }
+        homefetch::tick(s, playerPed);
+    }
+
     // Zero-overhead fast early-out when Scene Studio is completely closed and empty!
     if (g_items.empty() && !s.sceneWorkspaceOpen && !s.sceneStudioCam && !g_prevStudioCam &&
         !g_voiceScan.active && !g_scenScan.active && !g_seqPlaying && !g_speak.active &&
@@ -3764,6 +4532,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         std::fabs(s.sceneSlowMo - 1.0f) <= 0.02f && std::fabs(g_prevSlowMo - 1.0f) <= 0.02f)
     {
         if (fxvol::anyActive()) fxvol::stopAll();   // scene emptied: no orphan fog loops / PP timecycle
+        if (sndzone::anyActive()) sndzone::stopAll();
         snap.sceneActive = false;
         snap.sceneActorCount = 0;
         snap.sceneVehCount = 0;
@@ -4216,6 +4985,15 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
 
     SCENE_PHASE("scene.3b fxVolumes");
     fxvol::tick();   // BETA: point lights, fog volumes, post-process zones
+    {   // static actors stay static (about once a second)
+        static int s_holdTick = 0;
+        if (++s_holdTick >= 50) {
+            s_holdTick = 0;
+            if (FG_SCOPE(s.sceneHoldStatic); s.sceneHoldStatic) holdStaticActors();
+        }
+    }
+    if (FG_SCOPE(s.sceneSoundZones); s.sceneSoundZones) sndzone::tick(s, playerPed);   // BETA: sound zones
+    else if (sndzone::anyActive()) sndzone::stopAll();
 
     SCENE_PHASE("scene.4 slowMo");
     // 4. Studio Slow-Mo Preview (yield cleanly if user sets it back to 1.0x)
@@ -4321,7 +5099,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
             g_studioCamPos = Vec3{ pPos.x, pPos.y, pPos.z + 2.5f };
         }
         // A running Buildings survey moves the streaming focus itself (it hands it back when it ends)
-        if (!buildings::surveyOwnsFocus()) N::STREAMING::SET_FOCUS_POS_AND_VEL(g_studioCamPos, Vec3{ 0.0f, 0.0f, 0.0f });
+        if (!focusBusy()) N::STREAMING::SET_FOCUS_POS_AND_VEL(g_studioCamPos, Vec3{ 0.0f, 0.0f, 0.0f });
         // Never drag a ped that is seated in a vehicle around every tick: focus alone streams the world.
         if (!N::PED::IS_PED_IN_ANY_VEHICLE(playerPed)) {
             N::ENTITY::SET_ENTITY_VISIBLE(playerPed, false);
@@ -4549,6 +5327,11 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                     sel->fxExtent = Vec3{ std::clamp(cur.ex, 0.5f, 200.0f), std::clamp(cur.ey, 0.5f, 200.0f), std::clamp(cur.ez, 0.5f, 100.0f), 0.0f };
                     sel->fxFeather = std::clamp(cur.feather, 0.0f, 50.0f);
                     sel->fxStrength = std::clamp(cur.strength, 0.0f, 1.0f);
+                } else if (sel->fxType == 5) {
+                    const int si = std::clamp(cur.fogIdx, 0, data::soundPresetTotal() - 1);
+                    if (si != sel->fxPresetIdx) sel->label = std::string("Sound: ") + data::soundPresetAt(si).label;
+                    sel->fxPresetIdx = si;
+                    sel->fxRange = std::clamp(cur.range, 1.0f, 60.0f);
                 }
                 rebuildOutlinerLocked();
             }
@@ -4636,8 +5419,9 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                 std::snprintf(row.roleTag, sizeof(row.roleTag), "%s", kRoleShort[std::clamp(it.roleIdx, 0, 7)]);
             } else if (it.kind == 4) {
                 if (it.fxType == 1)      std::snprintf(row.roleTag, sizeof(row.roleTag), "LIGHT %.0fm", it.fxRange);
-                else if (it.fxType == 2) std::snprintf(row.roleTag, sizeof(row.roleTag), "%s %.1fx", isWaterFxPreset(it.fxPresetIdx) ? "WATER" : "FOG", it.fxScale);
+                else if (it.fxType == 2) std::snprintf(row.roleTag, sizeof(row.roleTag), "%s %.1fx", isWaterFxPreset(it.fxPresetIdx) ? "WATER" : (isHellFxPreset(it.fxPresetIdx) ? "FIRE" : "FOG"), it.fxScale);
                 else if (it.fxType == 3) std::snprintf(row.roleTag, sizeof(row.roleTag), "PP ZONE");
+                else if (it.fxType == 5) std::snprintf(row.roleTag, sizeof(row.roleTag), "SOUND %.0fm", it.fxRange);
                 else std::snprintf(row.roleTag, sizeof(row.roleTag), "%.1fx/%.1fs", it.fxScale, it.fxPulseSec);
             }
             return row;
@@ -4703,7 +5487,7 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
         Vec3 spPos{}; float spYaw = 0.0f, spPitch = 0.0f;
         if (evalSeqSpline(g_seqPlayTime, segDur, spPos, spYaw, spPitch)) {
             g_studioCamPos = spPos;
-            if (!buildings::surveyOwnsFocus()) N::STREAMING::SET_FOCUS_POS_AND_VEL(spPos, Vec3{ 0, 0, 0 });
+            if (!focusBusy()) N::STREAMING::SET_FOCUS_POS_AND_VEL(spPos, Vec3{ 0, 0, 0 });
             N::CAMERA::REQUEST_CAM_AIM(spYaw, spPitch, 1.0f, false);
         }
     }
@@ -5013,8 +5797,9 @@ void tick(ShadesState& s, HudSnapshot& snap, Ped playerPed, Vehicle veh, Vec3 pP
                     fm.dist = vLen(vSub(it.stagedPos, camPosNow));
                     fm.selected = (selItem && selItem->uid == it.uid);
                     std::snprintf(fm.label, sizeof(fm.label), "%s", it.label.c_str());
-                    fm.fxType = std::clamp(it.fxType, 0, 3);
+                    fm.fxType = (it.fxType == 5) ? 5 : std::clamp(it.fxType, 0, 3);   // 5 = [SOUND]
                     if (fm.fxType == 2 && isWaterFxPreset(it.fxPresetIdx)) fm.fxType = 4;   // [WATER] beacon in the Studio UI
+                    else if (fm.fxType == 2 && isHellFxPreset(it.fxPresetIdx)) fm.fxType = 6;   // [FIRE]
                     fm.col[0] = it.fxColor[0]; fm.col[1] = it.fxColor[1]; fm.col[2] = it.fxColor[2];
                     if (fm.fxType == 3 && fm.dist < 250.0f) {   // BETA PP zone wire box
                         const float yr = it.stagedRot.z * kDeg2Rad;
@@ -5152,6 +5937,20 @@ static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicl
             placeBuilding(s, pPos);
             return true;
 
+        case ActionId::SceneDlcUse:
+            useDlcItem(s, playerPed, pPos);
+            return true;
+
+        case ActionId::HellWarpSet:
+            startPlaceWarp(s, playerPed, pPos, Vec3{ data::kHellSetX, data::kHellSetY, data::kHellSetZ, 0.0f }, true, "Hell Set (hidden, in the sky)");
+            return true;
+        case ActionId::HellWarpRitualSite:
+            startPlaceWarp(s, playerPed, pPos, Vec3{ data::kHellRitualX, data::kHellRitualY, data::kHellRitualZ, 0.0f }, false, "Ritual Site (candles)");
+            return true;
+        case ActionId::HellWarpHouse:
+            startPlaceWarp(s, playerPed, pPos, Vec3{ data::kHellHouseX, data::kHellHouseY, data::kHellHouseZ, 0.0f }, false, "Circles of Hell House");
+            return true;
+
         case ActionId::SceneBuildingGoThere: {
             buildings::PlaceInfo bi;
             if (!buildings::getSelected(s.sceneBuildingIdx, bi)) { pushToast("Pick a building first"); return true; }
@@ -5161,7 +5960,7 @@ static bool handleActionImpl(ActionId act, ShadesState& s, Ped playerPed, Vehicl
             if (FG_SCOPE(s.sceneStudioCam); s.sceneStudioCam) {
                 // Stand the camera back so the whole building is in view
                 g_studioCamPos = Vec3{ o.x, o.y - (bi.radius + 25.0f), o.z + std::clamp(h * 0.6f, 8.0f, 150.0f) };
-                if (!buildings::surveyOwnsFocus()) N::STREAMING::SET_FOCUS_POS_AND_VEL(g_studioCamPos, Vec3{ 0, 0, 0 });
+                if (!focusBusy()) N::STREAMING::SET_FOCUS_POS_AND_VEL(g_studioCamPos, Vec3{ 0, 0, 0 });
             } else {
                 N::ENTITY::SET_ENTITY_COORDS(playerPed, Vec3{ o.x, o.y - (bi.radius + 8.0f), o.z + 2.0f }, false, false, false, false);
             }
@@ -6694,9 +7493,12 @@ void restoreActorAnim(int uid) {
 } // namespace seqbridge
 
 void shutdown() {
+    homefetch::abort();      // never leave the streaming focus or the player held
+    modelspots::flush();
     SL::event("SHUTDOWN", "scene editor shutting down (%zu items)", g_items.size());
     buildings::shutdown();
     fxvol::stopAll();
+    sndzone::stopAll();
     waterfx::restoreTo(0.0f, -1);   // unload: game defaults (no-op unless the scene water override is applied)
     spawner::clearSceneSpawnQueue();
     if (g_prevStudioCam) {

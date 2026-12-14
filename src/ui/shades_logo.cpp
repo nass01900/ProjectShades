@@ -16,7 +16,9 @@ namespace {
 // row-run, colours quantised so neighbouring pixels merge, and a hard cap on the rectangle count.
 // Rectangle cap by shown height: ~26 per pixel row (Studio bar ~20 px = ~520 rects / 3.1k vertices, menu header
 // 42 px = ~1100 / 6.6k - the plain menu uses ~9k of the 32k, the Studio is the tight one).
-int maxRectsFor(int h) { return std::clamp(h * 26, 300, 1200); }
+// A small logo (the Studio bar) gets far fewer: at ~20 px it is an emblem, and its 520 rectangles were costing the
+// Studio more vertices than the whole Outliner (ShadesScene.log 2026-12-13: MenuBar 4572 of 32768).
+int maxRectsFor(int h) { return h <= 26 ? std::clamp(h * 9, 120, 240) : std::clamp(h * 26, 300, 1200); }
 
 struct Px { float r, g, b, a; };   // premultiplied
 

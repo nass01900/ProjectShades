@@ -1082,6 +1082,11 @@ bool startSurvey(bool wholeMap, Vec3 center, bool freezePlayer) {
 void stopSurvey(const char* why) { endSurvey(why ? why : "stopped", true); }
 bool surveyActive() { return g_survey.active; }
 bool surveyOwnsFocus() { return g_survey.active; }
+bool surveyFocus(Vec3& out) {
+    if (!g_survey.active || g_survey.idx >= g_survey.stops.size()) return false;
+    out = g_survey.stops[g_survey.idx];
+    return true;
+}
 void requestScan() { g_scanRequested = true; }
 
 int buildingCount() {

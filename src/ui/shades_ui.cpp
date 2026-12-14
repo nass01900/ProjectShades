@@ -4,6 +4,8 @@
 #include "ui/pad_pointer.h"
 #include "ui/draw_budget.h"
 #include "engine/scene_log.h"
+#include "engine/own_gfx.h"
+#include "features/native_capture_fx.h"
 #include "state.h"
 #include "features/spawner_fx.h"
 #include "features/scene_creator_fx.h"
@@ -1809,6 +1811,9 @@ void buildMenuTreeLocked() {
         v.push_back(markNew(makeSec("MINIGAMES, ARCADES & ACTIVITIES")));
         v.push_back(markNew(makeCyc("Minigame / Activity (36)", "Hidden 3D Zombie Arena, Street Trash 3, Rusty Anchor, mini-golf, golf, gyms, ranges, raceways, clubs, casino, mod shops...", &s.minigameLocIdx, minigameLabels)));
         v.push_back(markNew(makeAct("Teleport to Minigame / Activity", "Ground-snapped warp to the selected minigame or activity", ActionId::TeleportMinigame, "Warp")));
+        v.push_back(markNew(makeAct("Warp to Hidden Hell Set (Circles of Hell)", "Hidden drug-trip set floating 130 m over the sea at the Zephyr Islands. Holds you until its floor loads; puts you back if the set isn't there", ActionId::HellWarpSet, "Warp")));
+        v.push_back(markNew(makeAct("Warp to Hell Ritual Site (Candles)", "The hilltop candle site where the Circles of Hell trip puts you back (-4846, 5096)", ActionId::HellWarpRitualSite, "Warp")));
+        v.push_back(markNew(makeAct("Warp to Circles of Hell House", "The house in Port Gellhorn the mission is named after (-6337, 4373)", ActionId::HellWarpHouse, "Warp")));
         v.push_back(markNew(makeCyc("All Leonida Places (1,535 — Searchable!)", "Every categorized GTA VI place from LeonidaLoader (48 categories — press Enter/A to search)", &s.ps5PlaceIdx, ps5PlaceLabels)));
         v.push_back(markNew(makeAct("Teleport to Selected Place (1,535)", "Ground-snapped warp to the chosen LeonidaLoader place", ActionId::TeleportPs5Place, "Warp")));
         v.push_back(markNew(makeCyc("Secrets & Easter Eggs (566 — Searchable!)", "Every collectible, secret & Easter Egg from LeonidaLoader (26 categories — press Enter/A to search)", &s.ps5SecretIdx, ps5SecretLabels)));
@@ -3041,6 +3046,8 @@ void buildMenuTreeLocked() {
         v.push_back(makeTog("Compact Row Density", "Tightens row heights to fit more options per view", &s.expCompact));
 
         v.push_back(makeSec("INPUT, HUD & CONFIG"));
+        v.push_back(markNew(makeCyc("Scene Studio Renderer (BETA)", "New: the Scene Studio is drawn by Shades' own renderer - no vanishing panels, sharper text. It prepares in the background for a few seconds, then the Studio switches over by itself. If it ever stops, the Studio goes back to the classic overlay. Starts on Classic every session for now", &s.ownGfxMode, {"Classic (ScriptHookVI overlay)","New (own renderer)"})));
+        v.push_back(makeInf("Studio Renderer Status", "What the new renderer is doing right now", [](const HudSnapshot&) { char b[128]; shades::engine::own_gfx::status(b, sizeof(b)); return std::string(b); }));
         v.push_back(makeTog("Lock Game Controls While Open", "shviDisableAllControls while menu is open", &s.lockControlsOpen));
         v.push_back(markNew(makeTog("Controller Menu Navigation", "Full XInput nav: D-Pad, A select, B back, LB/RB tabs, LT/RT fast scrub", &s.controllerMenuNav)));
         v.push_back(markNew(makeTog("Controller Open Combo (RB + Left)", "Press RB + D-Pad Left anytime to open or close Shades Menu on controller", &s.controllerOpenCombo)));
@@ -3112,6 +3119,10 @@ void buildMenuTreeLocked() {
             return std::to_string(h.crashShieldSaved) + " blocked | " + std::string(h.crashShieldLast);
         })));
         v.push_back(markNew(makeTog("Session Telemetry & Script Log", "Zero-lag log of actions, toasts, mission scripts (1Hz) & perf to ShadesSession.log", &s.sessionTelemetryLog)));
+        v.push_back(markNew(makeTog("Mission Capture: Sounds & Effects (BETA)", "Records the sound, effect, screen-look and map calls the game makes into ShadesScene.log. Switch on, play the mission, switch off", &s.nativeCapture)));
+        v.push_back(makeInf("Mission Capture Status", "Hooks in place and calls recorded", [](const HudSnapshot&) {
+            char b[160]; features::native_capture::status(b, sizeof(b)); return std::string(b);
+        }));
         v.push_back(markNew(makeAct("Mark Bug Snapshot (F10)", "Saves coords, active scripts, aimed & nearby entities to ShadesSession.log", ActionId::MarkBugSnapshot, "Mark")));
         v.push_back(markNew(makeAct("Dump Active Game Scripts", "Writes all running GtaThread script hashes to ShadesSession.log", ActionId::DumpActiveScripts, "Dump")));
         v.push_back(markNew(makeTog("Hash Check Override", "Debug. Hooks one game check of the form BOOL NATIVE(Hash) and makes it return TRUE for every hash in scripts\\config\\hash_overrides.txt; other hashes go to the game. Default target MISC::_IS_CONTENT_COLLECTION_AVAILABLE (GTA VI has no IS_DLC_PRESENT); a native = line in the file picks another. Each new hash the game asks about is logged as HASHCHK in ShadesScene.log", &s.hashCheckOverride)));
@@ -3840,16 +3851,24 @@ void onRenderFrame(const NodDrawApi* d, const NodInput* inRaw, void*) {
 
     // Every draw this frame goes through the budget proxy: ScriptHookVI's overlay holds 32768 vertices per frame and
     // silently skips whatever comes after (that is what made the Details panel, dropdowns and the confirm vanish).
-    d = shades::ui::core::budget::begin(d, inRaw->screenW, inRaw->screenH);
+    // Scene Studio open + own renderer ready: this whole frame is recorded for engine/own_gfx instead (no vertex
+    // cap, real font). Anything else, or a renderer that stopped: ScriptHookVI's overlay as before.
+    // (the keyboard toggle of this very frame is counted, so reopening the menu does not flash one classic frame)
+    const bool ownUi = g_state.ownGfxMode != 0 && (g_menuOpen.load() != (inRaw->toggleMenu != 0)) && g_state.sceneWorkspaceOpen && shades::engine::own_gfx::uiReady();
+    if (ownUi) d = shades::engine::own_gfx::beginUi(d, inRaw->screenW, inRaw->screenH);
+    else shades::engine::own_gfx::clearUi();
+    d = shades::ui::core::budget::begin(d, inRaw->screenW, inRaw->screenH, ownUi);
     // The deferred top layer is always drawn last (inside the reserved budget), whatever path this frame returns through.
     struct OverlayFlush {
         const NodDrawApi* d;
+        bool ownUi;
         ~OverlayFlush() {
             shades::ui::core::budget::enterTopLayer();
             try { shades::ui::core::flushOverlay(d); } catch (...) { shades::ui::core::discardOverlay(); }
             shades::ui::core::budget::end();
+            if (ownUi) shades::engine::own_gfx::endUi();
         }
-    } overlayFlush{ d };
+    } overlayFlush{ d, ownUi };
 
     g_time += dt;
     g_hud.controllerConnected = pad.connected;

@@ -1,5 +1,30 @@
 # Changelog
 
+## v2.6.5 — 2026-12-14
+
+A Scene Studio update: a rebuilt Content Browser, a faster renderer for the Studio, sound zones and a first DLC pack.
+
+**Read this first:** as with 2.6.0, much of this is new and not all of it has been playtested. Entries marked **(BETA)** or **(Experimental)** may do nothing or misbehave on your setup. Everything is built for game build 1.0.2.1.
+
+### Scene Studio
+- **Content Browser, rebuilt:** a toolbar with path, search and a Tiles / List switch, a folder tree with groups (Actors, Props, Effects, DLC) and item counts, and a **Favorites** folder.
+- **Own renderer (BETA):** Controls & HUD > Scene Studio Renderer draws the Studio with ShadesMenu's own D3D12 renderer on the game's swap chain. It removes the 32,768-vertex limit of the classic overlay, so large panels no longer lose parts. Off by default and not saved between sessions.
+- **Panels no longer vanish** in the classic overlay when the Content Browser is full: the Details panel keeps a reserved share of the draw budget.
+- **Sound zones (BETA):** place a zone that plays a game sound, from the zone's position or everywhere. The Details panel has a bank and sound browser over 6,142 sound banks (8,373 sounds). The game has no names for them, so they are listed by id.
+- **Home Fetch (Experimental):** many props only exist while their part of the map is loaded. The Studio now remembers where it has seen each prop and can briefly load that area to spawn a prop that would otherwise be refused. Buildings > Survey Map fills this in for the whole map.
+- **Prop spawning** checks the game's live model table first, which removes most spawn timeouts. A refused prop now says why.
+- **Static NPCs stay put:** actors set to static ignore events and are put back on their mark (option, on by default).
+- **Sequencer:** fixed an endless loop on very large rotation values.
+
+### DLC packs
+- **DLC folder** in the Content Browser, with the first pack: **Satanic Mission Stuff** (props, characters, fire effects and sounds from the Circles of Hell mission).
+- **Hell warps (Teleport, Experimental):** Hell Set, Ritual Site and Circles of Hell House. A warp waits for the ground to load and puts you back if the place is not there.
+
+### Developer & Diagnostics
+- **Mission Capture:** records the sound, effect, look and map calls the game's own scripts make to `ShadesScene.log` (tag `CAPTURE`). Session only.
+- **Session Telemetry** logs each new model it sees once.
+- `tools\fetch_thumbnails.ps1` downloads rage.tools asset pictures for the Studio (optional, about 135 MB, run outside the game).
+
 ## v2.6.0 — 2026-12-13
 
 Four days of work and the largest update yet: about 56,000 new lines. It adds real body shaping, a proper mod shop, Lua scripting, addons, controller support for the Scene Studio and a set of world-editing tools.

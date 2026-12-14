@@ -5,10 +5,13 @@
 #include "features/wardrobe_morphs_fx.h"
 #include "data/gta6_tables.h"
 #include "data/leonida_extracted.h"
+#include "data/dlc_packs.h"
+#include "data/sound_catalog.h"
 #include "ui/shades_logo.h"
 #include "data/nod_presets_extra.h"
 #include "data/anim_library.h"
 #include "ui/asset_preview.h"
+#include "engine/own_gfx.h"
 #include "ui/sequencer_ui.h"
 #include "ui/ui_core.h"
 #include "ui/pad_pointer.h"
@@ -404,7 +407,7 @@ static int   g_zone = 2;
 static int   g_topFocus = 3;         // 0=File, 1=Edit, 2=Actor, 3=Save, 4=Place, 5=Play, 6=Frozen, 7=Reset, 8=SlowMo, 9=PilotCam, 10=CamSlot, 11=SetCam, 12=Exit
 static bool  g_drawerOpen = true;
 static int   g_bottomTab = 0;          // bottom dock: 0 = Content Drawer, 1 = Sequencer (BETA)
-static int   g_drawerTab = 5;        // 5=12 Scenarios, 0=VEH, 1=NPC, 2=ANM, 3=PRP, 4=FX
+static int   g_drawerTab = 5;        // 5=Scenarios, 0=VEH, 1=NPC, 2=ANM, 3=PRP, 4=FX, 6=All Props, 7=MLOs, 8=Water FX, 9=Buildings, 10=DLC pack
 static int   g_drawerFocus = 0;      // 0=Folder Tree, 1=Category/File Dropdown, 2=Asset Tile Grid
 static float g_drawerScroll = 0.0f;
 static float g_outlinerScroll = 0.0f;
@@ -422,6 +425,68 @@ static char  g_drawerFilter[40]{};                 // Content Drawer tile filter
 static std::vector<int> g_drawerFiltered;          // real indices matching g_drawerFilter (cached)
 static int   g_drawerFilterTab = -1, g_drawerFilterCount = -1, g_drawerFilterFx = -1;
 static char  g_drawerFilterSeen[40]{};
+// Content Browser (the drawer's UE5 layout): view mode, folder tree state
+static int   g_cbView = 0;                         // 0 = Tiles, 1 = List
+static bool  g_cbGroupOpen[4] = { true, true, true, true };   // Actors, Props, Effects, DLC
+static float g_cbTreeScroll = 0.0f;
+static int   g_cbTreeCursor = -1;                  // controller cursor in the tree's visible rows (-1 = follow the open folder)
+static int   g_cbFilterCat = -1;                   // DLC category the cached filter list was built for
+
+// ---- Content Browser favourites (ShadesScenes\favorites.txt: "tab<TAB>sub<TAB>label" per line) ----
+// An item is remembered by its folder and its name, not its position, because the lists are refilled by loaders.
+struct CbFav { int tab; int sub; std::string label; };   // sub = FX type (tab 4) or DLC pack (tab 10)
+static std::vector<CbFav> g_cbFavs;
+static bool  g_cbFavsLoaded = false;
+static int   g_cbFavIdx = 0;
+static float g_cbFavScroll = 0.0f;
+static std::string g_cbPendingPick;                // favourite being opened: pick this name once its folder is showing
+static int   g_cbPendingTab = -1;
+constexpr int kCbTabFav = 11;
+constexpr size_t kCbMaxFavs = 200;
+
+static std::string cbFavPath(bool create) {
+    char modPath[MAX_PATH] = {};
+    HMODULE hm = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCSTR>(&g_cbFavsLoaded), &hm);
+    if (!GetModuleFileNameA(hm, modPath, MAX_PATH)) return {};
+    std::string dir(modPath);
+    const size_t sl = dir.find_last_of("\\/");
+    if (sl != std::string::npos) dir.resize(sl);
+    if (dir.size() > 8 && _stricmp(dir.c_str() + dir.size() - 8, "\\scripts") == 0) dir.resize(dir.size() - 8);
+    dir += "\\ShadesScenes";
+    if (create) CreateDirectoryA(dir.c_str(), nullptr);
+    return dir + "\\favorites.txt";
+}
+static void cbFavLoad() {
+    g_cbFavsLoaded = true;
+    g_cbFavs.clear();
+    const std::string p = cbFavPath(false);
+    FILE* f = p.empty() ? nullptr : std::fopen(p.c_str(), "rb");
+    if (!f) return;
+    char line[256];
+    while (g_cbFavs.size() < kCbMaxFavs && std::fgets(line, sizeof(line), f)) {
+        int tab = -1, sub = 0, used = 0;
+        if (std::sscanf(line, "%d\t%d\t%n", &tab, &sub, &used) < 2 || used <= 0 || tab < 0 || tab > 10) continue;
+        std::string label(line + used);
+        while (!label.empty() && (label.back() == '\n' || label.back() == '\r')) label.pop_back();
+        if (!label.empty()) g_cbFavs.push_back(CbFav{ tab, sub, std::move(label) });
+    }
+    std::fclose(f);
+}
+static void cbFavSave() {
+    const std::string p = cbFavPath(true);
+    FILE* f = p.empty() ? nullptr : std::fopen(p.c_str(), "wb");
+    if (!f) return;
+    for (const CbFav& v : g_cbFavs) std::fprintf(f, "%d\t%d\t%s\n", v.tab, v.sub, v.label.c_str());
+    std::fclose(f);
+}
+static int cbFavFind(int tab, int sub, const char* label) {
+    if (!label || !*label) return -1;
+    for (size_t i = 0; i < g_cbFavs.size(); ++i)
+        if (g_cbFavs[i].tab == tab && g_cbFavs[i].sub == sub && g_cbFavs[i].label == label) return static_cast<int>(i);
+    return -1;
+}
 static float g_detMeasuredH = 0.0f;                // Details content height measured last frame (0 = unknown)
 static int   g_detSelKind = -99, g_detSelIdx = -1;  // selection the Details panel state belongs to
 static uint32_t g_detSelHash = 0;
@@ -1074,9 +1139,11 @@ void renderViewportOverlays(const NodDrawApi* d, const NodInput* in, const HudSn
             const float fx = fm.sx * W;
             const float fy = fm.sy * H;
             const float sz = (fm.selected ? 10.0f : 7.0f) * sc;
-            static const char* kFxTag[5] = { "[FX]", "[LIGHT]", "[FOG]", "[PP]", "[WATER]" };
-            const int ft4 = std::clamp(fm.fxType, 0, 4);   // 4 = looped water emitter (fog runtime)
+            static const char* kFxTag[7] = { "[FX]", "[LIGHT]", "[FOG]", "[PP]", "[WATER]", "[SOUND]", "[FIRE]" };
+            const int ft4 = std::clamp(fm.fxType, 0, 6);   // 4 = looped water emitter, 6 = looped fire (fog runtime), 5 = sound zone
             NodColor baseCol = (ft4 == 4) ? kUeWater : kUeBlueHi;
+            if (ft4 == 5) baseCol = rgba(0.35f, 0.92f, 0.62f, 1.0f);
+            else if (ft4 == 6) baseCol = rgba(1.0f, 0.55f, 0.20f, 1.0f);
             if (ft4 == 1) baseCol = rgba(0.35f + 0.65f * std::clamp(fm.col[0], 0.0f, 1.0f), 0.35f + 0.65f * std::clamp(fm.col[1], 0.0f, 1.0f),
                                          0.35f + 0.65f * std::clamp(fm.col[2], 0.0f, 1.0f), 1.0f);
             else if (ft4 == 2) baseCol = rgba(0.82f, 0.86f, 0.90f, 1.0f);
@@ -1437,6 +1504,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         const bool seqHasPad = (g_zone == 1 && g_drawerOpen && g_bottomTab == 1);   // Square / Triangle are Sequencer buttons then
         if (padXPressed && !seqHasPad) g_pendingActions.push_back((g_drawerOpen && g_bottomTab == 0 && g_drawerTab == 8) ? ActionId::SceneWaterPlace
                                                   : (g_drawerOpen && g_bottomTab == 0 && g_drawerTab == 9) ? ActionId::SceneBuildingPlace
+                                                  : (g_drawerOpen && g_bottomTab == 0 && g_drawerTab == 10) ? ActionId::SceneDlcUse
                                                                                                              : ActionId::SceneQuickPlace);
         if (padYPressed && !seqHasPad) g_pendingActions.push_back(ActionId::SceneToggleFreeze);
     }
@@ -1461,7 +1529,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
     const float rightW    = std::min(W * 0.30f, 326.0f * sc);
     const float vpW       = std::max(260.0f * sc, W - rightW);
     const float drawerH   = !g_drawerOpen ? 0.0f
-                          : (g_bottomTab == 1 ? std::min(bodyH * 0.56f, 340.0f * sc) : std::min(bodyH * 0.42f, 196.0f * sc));
+                          : (g_bottomTab == 1 ? std::min(bodyH * 0.56f, 340.0f * sc) : std::min(bodyH * 0.46f, 244.0f * sc));
     const float vpH       = std::max(120.0f * sc, bodyH - drawerH);
 
     // ========================================================================
@@ -1871,6 +1939,15 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
     // ========================================================================
     // 4. ZONE 1 — COLLAPSIBLE UE5 BOTTOM CONTENT DRAWER (Folder Tree + Dropdowns + Visual Asset Tiles)
     // ========================================================================
+    // The overlay has a fixed number of vertices per frame and this dock is the heaviest panel, while the Outliner /
+    // Details column and the status bar are drawn after it. Keep their share free (what they used lately, plus slack),
+    // so a busy Content Browser thins out its own tiles instead of making Details vanish.
+    {
+        static uint32_t s_rightPeak = 0;
+        const uint32_t rightLast = UC::budget::lastPanelVerts("Studio:RightDock");
+        s_rightPeak = std::max(rightLast, s_rightPeak > 24u ? s_rightPeak - 24u : 0u);
+        UC::budget::setHold(std::clamp(s_rightPeak + 1500u, 7200u, 12000u) + 800u);
+    }
     guardPanel(d, "Studio:BottomDock", [&](const NodDrawApi* d) {
     if (g_drawerOpen && drawerH > 20.0f && g_bottomTab == 1) {
         // Guarded: a throw inside the Sequencer (e.g. a toast taking g_mutex again) skips only this panel for one frame
@@ -1884,52 +1961,373 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 "Sequencer hit an error this frame and was skipped (logged to ShadesScene.log)");
         }
     } else if (g_drawerOpen && drawerH > 20.0f) {
+        // ---- CONTENT BROWSER (UE5 layout) ----
+        //   toolbar:  path (Content > Group > Folder) | search | Tiles / List | close
+        //   left:     folder tree with groups that open and close, item count per folder
+        //   right:    action row (category dropdown left, folder actions right), item grid, status line
         const float dx = 0.0f, dy = bodyY + vpH, dw = vpW, dh = drawerH;
         d->fillRect(d->user, dx, dy, dw, dh, kUePanel, 0.0f);
         d->fillRect(d->user, dx, dy, dw, 2.0f * sc, zDraw ? kUeBlueHi : kUeBlue, 0.0f);
         d->drawLine(d->user, dx + dw - 1.0f, dy, dx + dw - 1.0f, dy + dh, 1.0f, kUeSeam);
 
-        // Drawer Header Strip (24px)
         const float hdrH = 24.0f * sc;
         d->fillRect(d->user, dx, dy + 2.0f * sc, dw, hdrH, kUeChrome, 0.0f);
         d->drawLine(d->user, dx, dy + 2.0f * sc + hdrH, dx + dw, dy + 2.0f * sc + hdrH, 1.0f, kUeSeam);
 
-        constexpr int kNumFolders = 10;
-        static const char* kFolderNames[kNumFolders] = { "12 Scenarios", "Vehicles", "NPCs / Actors", "Animals", "Props (Pool)", "Pyro / FX", "26k Props", "Buildings", "1.3k MLOs", "Water FX" };
-        static const int   kFolderIds[kNumFolders]   = { 5, 0, 1, 2, 3, 4, 6, 9, 7, 8 };
-        static const char* kFolderTags[kNumFolders]  = { "SET", "VEH", "NPC", "ANM", "PRP", "FX", "26K", "BLD", "MLO", "H2O" };
-        const NodColor     kFolderCols[kNumFolders]  = { kUeOrange, kUeBlueHi, kUeViolet, kUeGreenHi, kUeOrange, kUePink, kUeGreenHi, kUeBuilding, kUeBlueHi, kUeWater };
+        // ---- Folder model: root folders and groups. g_drawerTab stays the id the rest of the Studio uses. ----
+        constexpr int kCbTabDlc = 10;
+        constexpr int kCbGroups = 4, kCbDlcGroup = 3;
+        static const char* kCbGroupNames[kCbGroups] = { "Actors", "Props", "Effects", "DLC" };
+        struct CbLeaf { int group; int tab; const char* name; const char* tag; };
+        static const CbLeaf kCbLeaves[] = {
+            { -1, 5, "Scenarios",           "SET" },
+            {  0, 0, "Vehicles",            "VEH" },
+            {  0, 1, "NPCs",                "NPC" },
+            {  0, 2, "Animals",             "ANM" },
+            {  1, 3, "Loaded Props",        "PRP" },
+            {  1, 6, "All Props",           "26K" },
+            {  1, 9, "Buildings",           "BLD" },
+            {  2, 4, "Pyro / Lights / Fog", "FX"  },
+            {  2, 8, "Water FX",            "H2O" },
+            { -1, 7, "Interiors (MLO)",     "MLO" },
+            { -1, kCbTabFav, "Favorites",   "FAV" },   // keep last: the row builder finds it by position
+        };
+        if (!g_cbFavsLoaded) cbFavLoad();
+        constexpr int kCbNumLeaves = (int)(sizeof(kCbLeaves) / sizeof(kCbLeaves[0]));
+        const NodColor kCbDlcCol = rgba(0.930f, 0.330f, 0.240f, 1.00f);
 
-        if (g_drawerTab < 0 || g_drawerTab > 9) g_drawerTab = 5;
-        int curFolderSlot = 0;
-        for (int f = 0; f < kNumFolders; ++f) if (kFolderIds[f] == g_drawerTab) curFolderSlot = f;
+        if (g_drawerTab < 0 || g_drawerTab > kCbTabFav) g_drawerTab = 5;
+        s.sceneDlcPackIdx = std::clamp(s.sceneDlcPackIdx, 0, data::kDlcPackCount - 1);
+        const data::DlcPack& dlcPack = data::kDlcPacks[s.sceneDlcPackIdx];
+        s.sceneDlcCatIdx = std::clamp(s.sceneDlcCatIdx, 0, data::kDlcCategoryCount - 1);
 
-        char bcBuf[64];
-        std::snprintf(bcBuf, sizeof(bcBuf), "Content  >  %s", kFolderNames[curFolderSlot]);
-        d->drawText(d->user, dx + 10.0f * sc, dy + 8.0f * sc, 9.5f * sc, zDraw ? kUeBlueHi : kUeText, bcBuf);
+        auto cbTabColor = [&](int tab) -> NodColor {
+            switch (tab) {
+                case 5: return kUeOrange;
+                case 0: return kUeBlueHi;
+                case 1: return kUeViolet;
+                case 2: return kUeGreenHi;
+                case 3: return kUeOrange;
+                case 6: return kUeGreenHi;
+                case 9: return kUeBuilding;
+                case 4: return kUePink;
+                case 8: return kUeWater;
+                case 7: return kUeBlueHi;
+                case kCbTabFav: return rgba(1.0f, 0.82f, 0.25f, 1.0f);
+                default: return kCbDlcCol;
+            }
+        };
+        auto cbTabCount = [&](int tab, int pack) -> int {
+            switch (tab) {
+                case 5: return (int)features::scene_creator::scenarioLabels().size();
+                case 0: return (int)features::spawner::g_vehLabels.size();
+                case 1: return (int)features::spawner::g_npcLabels.size();
+                case 2: return (int)features::spawner::g_animalLabels.size();
+                case 3: return (int)features::spawner::g_propLabels.size();
+                case 6: return (int)features::meta_tuning::g_objLabels.size();
+                case 9: return (int)features::buildings::g_labels.size();
+                case 4: return (int)(sizeof(data::kPtfxOneShots) / sizeof(data::kPtfxOneShots[0]));
+                case 8: return features::scene_creator::waterKitCount();
+                case 7: return (int)features::meta_tuning::g_interiorLabels.size();
+                case kCbTabFav: return (int)g_cbFavs.size();
+                default: return data::kDlcPacks[std::clamp(pack, 0, data::kDlcPackCount - 1)].count;
+            }
+        };
+        auto cbHasDropdown = [](int tab) -> bool { return tab < 4 || tab == 5 || tab == 6 || tab == 9 || tab == 10; };
+        auto cbSelect = [&](int tab, int pack) {
+            if (tab == kCbTabDlc && pack >= 0 && pack != s.sceneDlcPackIdx) { s.sceneDlcPackIdx = pack; s.sceneDlcItemIdx = 0; g_drawerFilterTab = -1; }
+            if (g_drawerTab != tab) g_drawerFilter[0] = '\0';   // a search belongs to the folder it was typed in
+            g_drawerTab = tab;
+            if (g_drawerTab < 5) s.scenePlaceKindIdx = g_drawerTab;
+            g_drawerScroll = 0.0f;
+        };
 
-        // Controller focus switching inside Content Drawer (0=Folder Tree, 1=Category/File Dropdown, 2=Asset Tiles)
+        // Visible tree rows (a closed group hides its folders)
+        struct CbRow { int group; int leaf; int pack; };   // group header: leaf -1 and pack -1
+        constexpr int kCbMaxRows = 40;
+        CbRow cbRows[kCbMaxRows];
+        int cbNumRows = 0;
+        auto cbBuildRows = [&]() {
+            cbNumRows = 0;
+            auto addGroup = [&](int g) {
+                cbRows[cbNumRows++] = CbRow{ g, -1, -1 };
+                if (!g_cbGroupOpen[g]) return;
+                if (g == kCbDlcGroup) {
+                    for (int p = 0; p < data::kDlcPackCount && cbNumRows < kCbMaxRows - 1; ++p) cbRows[cbNumRows++] = CbRow{ g, -1, p };
+                } else {
+                    for (int li = 0; li < kCbNumLeaves; ++li) if (kCbLeaves[li].group == g) cbRows[cbNumRows++] = CbRow{ g, li, -1 };
+                }
+            };
+            cbRows[cbNumRows++] = CbRow{ -1, kCbNumLeaves - 1, -1 };   // Favorites
+            cbRows[cbNumRows++] = CbRow{ -1, 0, -1 };                  // Scenarios
+            addGroup(0); addGroup(1); addGroup(2);
+            cbRows[cbNumRows++] = CbRow{ -1, kCbNumLeaves - 2, -1 };   // Interiors
+            addGroup(kCbDlcGroup);
+        };
+        auto cbRowIsGroup = [](const CbRow& r) { return r.leaf < 0 && r.pack < 0; };
+        auto cbRowTab = [&](const CbRow& r) -> int { return r.leaf >= 0 ? kCbLeaves[r.leaf].tab : kCbTabDlc; };
+        auto cbActiveRow = [&]() -> int {
+            for (int r = 0; r < cbNumRows; ++r) {
+                if (cbRowIsGroup(cbRows[r])) continue;
+                if (cbRowTab(cbRows[r]) != g_drawerTab) continue;
+                if (g_drawerTab == kCbTabDlc && cbRows[r].pack != s.sceneDlcPackIdx) continue;
+                return r;
+            }
+            return -1;
+        };
+        cbBuildRows();
+
+        // Group and folder name of what is open now (for the path)
+        int curGroup = -1;
+        const char* curLeafName = dlcPack.folder;
+        if (g_drawerTab == kCbTabDlc) curGroup = kCbDlcGroup;
+        else for (int li = 0; li < kCbNumLeaves; ++li) if (kCbLeaves[li].tab == g_drawerTab) { curGroup = kCbLeaves[li].group; curLeafName = kCbLeaves[li].name; }
+
+        // Controller: 0 = folder tree, 1 = category dropdown, 2 = item grid
         if (zDraw) {
             if (g_drawerFocus == 0) {
-                if (navDown) { curFolderSlot = (curFolderSlot + 1) % kNumFolders; g_drawerTab = kFolderIds[curFolderSlot]; if (g_drawerTab < 5) s.scenePlaceKindIdx = g_drawerTab; g_drawerScroll = 0.0f; }
-                if (navUp)   { curFolderSlot = (curFolderSlot + kNumFolders - 1) % kNumFolders; g_drawerTab = kFolderIds[curFolderSlot]; if (g_drawerTab < 5) s.scenePlaceKindIdx = g_drawerTab; g_drawerScroll = 0.0f; }
-                if (navRight || navAccept) { g_drawerFocus = (g_drawerTab < 4 || g_drawerTab == 5 || g_drawerTab == 6 || g_drawerTab == 9) ? 1 : 2; }
+                if (g_cbTreeCursor < 0 || g_cbTreeCursor >= cbNumRows) g_cbTreeCursor = std::max(0, cbActiveRow());
+                int cur = g_cbTreeCursor;
+                if (navDown) cur = std::min(cbNumRows - 1, cur + 1);
+                if (navUp)   cur = std::max(0, cur - 1);
+                if (cur != g_cbTreeCursor) {
+                    g_cbTreeCursor = cur;
+                    if (!cbRowIsGroup(cbRows[cur])) cbSelect(cbRowTab(cbRows[cur]), cbRows[cur].pack);
+                }
+                const CbRow cr = cbRows[g_cbTreeCursor];
+                if (cbRowIsGroup(cr)) {
+                    if (navAccept) g_cbGroupOpen[cr.group] = !g_cbGroupOpen[cr.group];
+                    else if (navRight) g_cbGroupOpen[cr.group] = true;
+                    else if (navLeft)  g_cbGroupOpen[cr.group] = false;
+                } else {
+                    if (navRight || navAccept) g_drawerFocus = cbHasDropdown(g_drawerTab) ? 1 : 2;
+                    else if (navLeft && cr.group >= 0) {
+                        for (int r = g_cbTreeCursor; r >= 0; --r) if (cbRowIsGroup(cbRows[r])) { g_cbTreeCursor = r; break; }
+                    }
+                }
+                cbBuildRows();
+                g_cbTreeCursor = std::clamp(g_cbTreeCursor, 0, cbNumRows - 1);
             } else if (g_drawerFocus == 1) {
-                if (navDown) g_drawerFocus = 2;
-                if (navUp)   g_drawerFocus = 0;
+                if (!cbHasDropdown(g_drawerTab)) g_drawerFocus = 2;
+                else {
+                    if (navDown) g_drawerFocus = 2;
+                    if (navUp)   g_drawerFocus = 0;
+                }
             }
         }
 
-        // Drawer Header Controls (Category/File Dropdown + Yaw + Static + Place + Collapse [X])
-        const float hby = dy + 4.0f * sc, hbh = 19.0f * sc;
-        float rx = dx + dw - 6.0f * sc;
-
-        // Collapse Drawer [X]
-        if (ueButton(d, rx - 20.0f * sc, hby, 20.0f * sc, hbh, sc, "X", kUeMuted, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) {
+        // ---- Toolbar: close, view switch, search, path ----
+        const float tby = dy + 4.0f * sc, tbh = 19.0f * sc;
+        float tbx = dx + dw - 6.0f * sc;
+        if (ueButton(d, tbx - 20.0f * sc, tby, 20.0f * sc, tbh, sc, "X", kUeMuted, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) {
             g_drawerOpen = false;
         }
-        rx -= 24.0f * sc;
+        tbx -= 26.0f * sc;
+        tipIf(tipOk, mx, my, tbx - 32.0f * sc, tby, 32.0f * sc, tbh, "Rows: more items on screen, long names fit");
+        if (ueButton(d, tbx - 32.0f * sc, tby, 32.0f * sc, tbh, sc, "List", kUeBlue, false, g_cbView == 1, !ddOpen && hasPtr, mx, my, clicked, false)) {
+            if (g_cbView != 1) { g_cbView = 1; g_drawerScroll = 0.0f; }
+        }
+        tbx -= 34.0f * sc;
+        tipIf(tipOk, mx, my, tbx - 36.0f * sc, tby, 36.0f * sc, tbh, "Tiles: big blocks coloured by type");
+        if (ueButton(d, tbx - 36.0f * sc, tby, 36.0f * sc, tbh, sc, "Tiles", kUeBlue, false, g_cbView == 0, !ddOpen && hasPtr, mx, my, clicked, false)) {
+            if (g_cbView != 0) { g_cbView = 0; g_drawerScroll = 0.0f; }
+        }
+        tbx -= 42.0f * sc;
 
+        // Search box (click, type; Enter / Esc to finish). Searches the open folder.
+        {
+            const float clrW = 20.0f * sc;
+            const float fbW = std::clamp(dw * 0.30f, 120.0f * sc, 300.0f * sc);
+            const float fbX = tbx - clrW - 3.0f * sc - fbW;
+            const bool foc = g_scenSearchFocused && g_searchTarget == 2;
+            const bool fbHov = !ddOpen && hasPtr && hitRect(mx, my, fbX, tby, fbW, tbh);
+            d->fillRect(d->user, fbX, tby, fbW, tbh, foc ? kUeRaised : kUeInput, 9.0f * sc);
+            d->strokeRect(d->user, fbX, tby, fbW, tbh, foc ? kUeBlueHi : (fbHov ? withA(kUeBlue, 0.70f) : kUeBorder), foc ? 1.4f : 1.0f, 9.0f * sc);
+            char fl[96];
+            if (g_drawerFilter[0]) std::snprintf(fl, sizeof(fl), "%s%s", g_drawerFilter, foc ? "_" : "");
+            else if (foc) std::snprintf(fl, sizeof(fl), "Type to search...");
+            else std::snprintf(fl, sizeof(fl), "Search %s", curLeafName);
+            drawTextFit(d, fbX + 9.0f * sc, tby + (tbh - 9.0f * sc) * 0.5f, fbW - 16.0f * sc, 8.8f * sc, (g_drawerFilter[0] || foc) ? kUeText : kUeMuted, fl);
+            if (clicked) {
+                if (fbHov) {
+                    g_scenSearchFocused = true;
+                    g_searchTarget = 2;
+                    std::memset(g_prevSearchKeys, 0, sizeof(g_prevSearchKeys));
+                } else if (foc && !hitRect(mx, my, fbX + fbW + 3.0f * sc, tby, clrW, tbh)) {
+                    g_scenSearchFocused = false;
+                }
+            }
+            if (g_drawerFilter[0] != '\0') {
+                tipIf(tipOk, mx, my, fbX + fbW + 3.0f * sc, tby, clrW, tbh, "Clear the search");
+                if (ueButton(d, fbX + fbW + 3.0f * sc, tby, clrW, tbh, sc, "X", kUeRed, false, true, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                    g_drawerFilter[0] = '\0';
+                    if (foc) g_scenSearchFocused = false;
+                }
+            }
+            tbx = fbX - 10.0f * sc;
+        }
+
+        // Path: Content > Group > Folder. Click "Content" to jump to the tree, a group to open it.
+        {
+            float px = dx + 10.0f * sc;
+            const float py = dy + 8.0f * sc, psz = 9.5f * sc;
+            auto crumb = [&](const char* txt, bool last) -> bool {
+                const float w = d->measureText(d->user, psz, txt);
+                if (px + w > tbx) return false;
+                const bool hov = !last && !ddOpen && hasPtr && hitRect(mx, my, px - 3.0f * sc, tby, w + 6.0f * sc, tbh);
+                if (hov) d->fillRect(d->user, px - 3.0f * sc, tby, w + 6.0f * sc, tbh, kUeRaised, 3.0f * sc);
+                d->drawText(d->user, px, py, psz, last ? (zDraw ? kUeBlueHi : kUeText) : (hov ? kUeText : kUeMuted), txt);
+                px += w;
+                if (!last) {
+                    d->drawText(d->user, px + 6.0f * sc, py, psz, withA(kUeMuted, 0.65f), ">");
+                    px += 18.0f * sc;
+                }
+                return hov && clicked;
+            };
+            if (crumb("Content", false)) { g_zone = 1; g_drawerFocus = 0; g_cbTreeCursor = -1; }
+            if (curGroup >= 0 && crumb(kCbGroupNames[curGroup], false)) {
+                g_cbGroupOpen[curGroup] = true;
+                g_zone = 1; g_drawerFocus = 0; g_cbTreeCursor = -1;
+                cbBuildRows();
+            }
+            crumb(curLeafName, true);
+        }
+
+        // ---- Body: folder tree | action row + grid + status line ----
+        const float dBodyY = dy + 2.0f * sc + hdrH + 1.0f;
+        const float dBodyH = std::max(40.0f * sc, dh - hdrH - 3.0f * sc);
+        const float treeW  = std::clamp(dw * 0.17f, 132.0f * sc, 172.0f * sc);
+
+        d->fillRect(d->user, dx, dBodyY, treeW, dBodyH, kUePanelLo, 0.0f);
+        d->drawLine(d->user, dx + treeW, dBodyY, dx + treeW, dBodyY + dBodyH, 1.0f, kUeSeam);
+        {
+            const float fRowH = 14.0f * sc;
+            const float treeTotal = cbNumRows * fRowH + 6.0f * sc;
+            const float treeMax = std::max(0.0f, treeTotal - dBodyH);
+            const bool overTree = !ddOpen && hasPtr && hitRect(mx, my, dx, dBodyY, treeW, dBodyH);
+            if (overTree && in->mouseWheel != 0.0f) g_cbTreeScroll -= in->mouseWheel * 30.0f * sc;
+            if (zDraw && g_drawerFocus == 0 && g_cbTreeCursor >= 0 && (navUp || navDown)) {
+                const float cy = g_cbTreeCursor * fRowH;
+                if (cy < g_cbTreeScroll) g_cbTreeScroll = cy;
+                else if (cy + fRowH + 6.0f * sc > g_cbTreeScroll + dBodyH) g_cbTreeScroll = cy + fRowH + 6.0f * sc - dBodyH;
+            }
+            g_cbTreeScroll = std::clamp(g_cbTreeScroll, 0.0f, treeMax);
+
+            int toggleGroup = -1;
+            d->pushClip(d->user, dx, dBodyY, treeW, dBodyH);
+            for (int r = 0; r < cbNumRows; ++r) {
+                const CbRow& row = cbRows[r];
+                const float fy = dBodyY + 3.0f * sc + r * fRowH - g_cbTreeScroll;
+                if (fy + fRowH < dBodyY || fy > dBodyY + dBodyH) continue;
+                const float rxl = dx + 3.0f * sc, rwl = treeW - 6.0f * sc - (treeMax > 0.5f ? 4.0f * sc : 0.0f), rhl = fRowH - 1.5f * sc;
+                const bool hov = overTree && hitRect(mx, my, rxl, fy, rwl, rhl);
+                const bool cursorHere = zDraw && g_drawerFocus == 0 && g_cbTreeCursor == r;
+                const float ty = fy + (rhl - 9.4f * sc) * 0.5f;
+                if (cbRowIsGroup(row)) {
+                    const bool open = g_cbGroupOpen[row.group];
+                    const bool holdsCur = (row.group == curGroup);
+                    if (hov) d->fillRect(d->user, rxl, fy, rwl, rhl, kUeRaised, 2.5f * sc);
+                    if (cursorHere) d->strokeRect(d->user, rxl, fy, rwl, rhl, kUeBlueHi, 1.2f, 2.5f * sc);
+                    d->drawText(d->user, dx + 7.0f * sc, ty, 8.6f * sc, kUeMuted, open ? "v" : ">");
+                    d->drawText(d->user, dx + 18.0f * sc, ty, 9.2f * sc, (holdsCur || hov) ? kUeText : withA(kUeText, 0.86f), kCbGroupNames[row.group]);
+                    if (!open && holdsCur) d->fillRect(d->user, dx + treeW - 14.0f * sc, fy + rhl * 0.5f - 2.0f * sc, 4.0f * sc, 4.0f * sc, kUeBlueHi, 2.0f * sc);
+                    if (clicked && hov) { toggleGroup = row.group; g_zone = 1; g_drawerFocus = 0; g_cbTreeCursor = r; }
+                    continue;
+                }
+                const int tab = cbRowTab(row);
+                const bool isAct = (tab == g_drawerTab) && (tab != kCbTabDlc || row.pack == s.sceneDlcPackIdx);
+                const float indent = (row.group >= 0) ? 14.0f * sc : 0.0f;
+                const char* name = (row.leaf >= 0) ? kCbLeaves[row.leaf].name : data::kDlcPacks[row.pack].folder;
+                if (isAct) d->fillRect(d->user, rxl, fy, rwl, rhl, kUeBlueSel, 2.5f * sc);
+                else if (hov) d->fillRect(d->user, rxl, fy, rwl, rhl, kUeRaised, 2.5f * sc);
+                if (cursorHere) d->strokeRect(d->user, rxl, fy, rwl, rhl, kUeBlueHi, 1.2f, 2.5f * sc);
+                d->fillRect(d->user, dx + 7.0f * sc + indent, fy + 3.5f * sc, 3.0f * sc, rhl - 7.0f * sc, cbTabColor(tab), 1.5f);
+                char cnt[16];
+                const int n = cbTabCount(tab, row.pack);
+                if (n >= 1000) std::snprintf(cnt, sizeof(cnt), "%.1fk", n / 1000.0f);
+                else std::snprintf(cnt, sizeof(cnt), "%d", n);
+                const float cw = d->measureText(d->user, 7.8f * sc, cnt);
+                drawTextFit(d, dx + 14.0f * sc + indent, ty, rwl - indent - 18.0f * sc - cw, 9.0f * sc, isAct ? kUeText : withA(kUeText, 0.84f), name);
+                d->drawText(d->user, rxl + rwl - cw - 4.0f * sc, ty + 0.8f * sc, 7.8f * sc, isAct ? kUeText : kUeMuted, cnt);
+                if (clicked && hov) {
+                    cbSelect(tab, row.pack);
+                    g_zone = 1;
+                    g_drawerFocus = 2;
+                    g_cbTreeCursor = r;
+                }
+            }
+            d->popClip(d->user);
+            if (treeMax > 0.5f) {
+                const float thH = std::max(16.0f * sc, (dBodyH / treeTotal) * dBodyH);
+                const float thY = dBodyY + (g_cbTreeScroll / treeMax) * (dBodyH - thH);
+                d->fillRect(d->user, dx + treeW - 5.0f * sc, thY, 3.0f * sc, thH, kUeBorder, 2.0f);
+            }
+            if (toggleGroup >= 0) g_cbGroupOpen[toggleGroup] = !g_cbGroupOpen[toggleGroup];
+        }
+
+        const float gridX = dx + treeW + 6.0f * sc;
+        float gridY = dBodyY + 4.0f * sc;
+        const float gridW = std::max(100.0f * sc, dw - treeW - 14.0f * sc);
+
+        // ---- Favorites folder: a plain list. Clicking a row opens the item's own folder with that item picked,
+        //      so placing it works exactly as it does there. ----
+        if (g_drawerTab == kCbTabFav) {
+            const float rowH = 20.0f * sc, listH = std::max(30.0f * sc, dBodyY + dBodyH - gridY - 2.0f * sc);
+            const int n = (int)g_cbFavs.size();
+            if (n == 0) {
+                drawTextCenter(d, gridX + gridW * 0.5f, gridY + listH * 0.30f, 9.6f * sc, kUeText, "No favorites yet");
+                drawTextCenter(d, gridX + gridW * 0.5f, gridY + listH * 0.30f + 15.0f * sc, 8.6f * sc, kUeMuted,
+                               "Pick an item in any folder, then press \"+ Favorite\" at the bottom right of the browser");
+                return;
+            }
+            g_cbFavIdx = std::clamp(g_cbFavIdx, 0, n - 1);
+            const float maxSc = std::max(0.0f, n * rowH - listH);
+            if (!ddOpen && hasPtr && in->mouseWheel != 0.0f && hitRect(mx, my, gridX, gridY, gridW, listH)) g_cbFavScroll -= in->mouseWheel * rowH * 2.0f;
+            if (zDraw && g_drawerFocus != 0) {
+                if (navDown) g_cbFavIdx = std::min(n - 1, g_cbFavIdx + 1);
+                if (navUp)   g_cbFavIdx = std::max(0, g_cbFavIdx - 1);
+                if (navLeft) { g_drawerFocus = 0; g_cbTreeCursor = -1; }
+                if (navUp || navDown) g_cbFavScroll = std::clamp(g_cbFavScroll, (g_cbFavIdx + 1) * rowH - listH, g_cbFavIdx * rowH);
+            }
+            g_cbFavScroll = std::clamp(g_cbFavScroll, 0.0f, maxSc);
+            int openIdx = -1, removeIdx = -1;
+            if (zDraw && g_drawerFocus != 0 && navAccept) openIdx = g_cbFavIdx;
+            d->pushClip(d->user, gridX, gridY, gridW, listH);
+            for (int i = 0; i < n; ++i) {
+                const float ry = gridY + i * rowH - g_cbFavScroll;
+                if (ry + rowH < gridY || ry > gridY + listH) continue;
+                const CbFav& fv = g_cbFavs[i];
+                const char* folder = "DLC";
+                if (fv.tab == kCbTabDlc) folder = data::kDlcPacks[std::clamp(fv.sub, 0, data::kDlcPackCount - 1)].folder;
+                else for (int li = 0; li < kCbNumLeaves; ++li) if (kCbLeaves[li].tab == fv.tab) folder = kCbLeaves[li].name;
+                const bool sel = (i == g_cbFavIdx);
+                const bool hov = !ddOpen && hasPtr && my >= gridY && my < gridY + listH && hitRect(mx, my, gridX, ry, gridW - 6.0f * sc, rowH - 2.0f * sc);
+                const float xW = 18.0f * sc, xX = gridX + gridW - xW - 8.0f * sc;
+                const bool hovX = hov && mx >= xX;
+                d->fillRect(d->user, gridX, ry, gridW - 6.0f * sc, rowH - 2.0f * sc, sel ? rgba(0.11f, 0.21f, 0.33f, 0.96f) : (hov ? kUeRaisedHi : kUeRaised), 2.5f * sc);
+                d->fillRect(d->user, gridX, ry, 3.0f * sc, rowH - 2.0f * sc, cbTabColor(fv.tab), 1.0f);
+                drawTextFit(d, gridX + 9.0f * sc, ry + 4.5f * sc, gridW * 0.55f, 9.2f * sc, kUeText, fv.label.c_str());
+                drawTextFit(d, gridX + 9.0f * sc + gridW * 0.57f, ry + 5.0f * sc, gridW * 0.30f, 8.2f * sc, kUeMuted, folder);
+                drawTextCenter(d, xX + xW * 0.5f, ry + 4.5f * sc, 9.0f * sc, hovX ? kUeText : kUeMuted, "x");
+                if (clicked && hov) { g_cbFavIdx = i; g_zone = 1; g_drawerFocus = 2; if (hovX) removeIdx = i; else openIdx = i; }
+                if (hov && tipOk) { g_tipText = hovX ? "Remove from Favorites" : "Open this item in its folder, picked and ready to place"; g_tipX = mx; g_tipY = ry + rowH; }
+            }
+            d->popClip(d->user);
+            if (removeIdx >= 0) { g_cbFavs.erase(g_cbFavs.begin() + removeIdx); cbFavSave(); }
+            else if (openIdx >= 0) {
+                const CbFav fv = g_cbFavs[openIdx];
+                if (fv.tab == 4) s.sceneFxTypeIdx = std::clamp(fv.sub, 0, 3);
+                g_cbPendingPick = fv.label;
+                g_cbPendingTab = fv.tab;
+                cbSelect(fv.tab, fv.tab == kCbTabDlc ? std::clamp(fv.sub, 0, data::kDlcPackCount - 1) : -1);
+                if (fv.tab == kCbTabDlc) s.sceneDlcCatIdx = 0;
+            }
+            return;
+        }
+
+        // ---- Action row: category dropdown on the left, this folder's actions on the right ----
+        const float hby = gridY, hbh = 19.0f * sc;
+        float rx = gridX + gridW - 2.0f * sc;
         // + Place Selected (X) or 26k Prop / MLO Jump
         if (g_drawerTab == 6) {
             if (ueButton(d, rx - 94.0f * sc, hby, 94.0f * sc, hbh, sc, "+ Place 26k Prop", kUeGreen, false, true, !ddOpen && hasPtr, mx, my, clicked, false)) {
@@ -1979,6 +2377,26 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 s.scenePlaceHeading = std::fmod(s.scenePlaceHeading + 45.0f, 360.0f);
             }
             rx -= 60.0f * sc;
+        } else if (g_drawerTab == kCbTabDlc) {
+            s.sceneDlcItemIdx = std::clamp(s.sceneDlcItemIdx, 0, std::max(0, dlcPack.count - 1));
+            const data::DlcKind selKind = dlcPack.items[s.sceneDlcItemIdx].kind;
+            const bool placeable = selKind != data::DlcKind::Place && selKind != data::DlcKind::AnimSet;
+            const float vw = 92.0f * sc;
+            tipIf(tipOk, mx, my, rx - vw, hby, vw, hbh,
+                  selKind == data::DlcKind::Place ? "Go to this place. A hidden set holds you until its floor has loaded, and puts you back if it isn't there"
+                : selKind == data::DlcKind::AnimSet ? "List this animation set in an actor's Details > Animation Library"
+                : "Place the picked item at the blue ring (pad X)");
+            if (ueButton(d, rx - vw, hby, vw, hbh, sc, data::kDlcKindVerbs[(int)selKind], kCbDlcCol, false, true, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                g_pendingActions.push_back(ActionId::SceneDlcUse);
+            }
+            rx -= vw + 4.0f * sc;
+            if (placeable) {
+                char yBuf[20]; std::snprintf(yBuf, sizeof(yBuf), "Yaw %.0fd", s.scenePlaceHeading);
+                if (ueButton(d, rx - 56.0f * sc, hby, 56.0f * sc, hbh, sc, yBuf, kUeBlue, false, false, !ddOpen && hasPtr, mx, my, clicked, false)) {
+                    s.scenePlaceHeading = std::fmod(s.scenePlaceHeading + 45.0f, 360.0f);
+                }
+                rx -= 60.0f * sc;
+            }
         } else if (g_drawerTab < 5) {
             if (ueButton(d, rx - 78.0f * sc, hby, 78.0f * sc, hbh, sc, "+ Place (X)", kUeBlue, false, true, !ddOpen && hasPtr, mx, my, clicked, false)) {
                 g_pendingActions.push_back(ActionId::SceneQuickPlace);
@@ -2040,10 +2458,10 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             rx -= 50.0f * sc;
         }
 
-        // Category Dropdown (Tabs 0..3) OR Disk Slot Dropdown (Tab 5) RIGHT IN THE DRAWER HEADER!
-        const float ddW = std::min(158.0f * sc, std::max(100.0f * sc, rx - (dx + 150.0f * sc)));
+        // Category dropdown (or the save slot for Scenarios), always at the left of the action row
+        const float ddW = std::min(176.0f * sc, rx - gridX - 6.0f * sc);
         if (ddW >= 86.0f * sc) {
-            float ddX = rx - ddW;
+            float ddX = gridX;
             if (g_drawerTab < 4) {
                 const auto& cats = (g_drawerTab == 0) ? features::spawner::vehicleCategoryLabels()
                                  : (g_drawerTab == 1) ? features::spawner::npcCategoryLabels()
@@ -2079,6 +2497,13 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                     openIntDropdown(109, ddX, hby, ddW, hbh, &s.sceneBuildingCatIdx, cats);
                     g_drawerScroll = 0.0f;
                 }
+            } else if (g_drawerTab == kCbTabDlc) {
+                static const std::vector<const char*> kDlcCats(std::begin(data::kDlcCategoryNames), std::end(data::kDlcCategoryNames));
+                if (ueDropdownBox(d, ddX, hby, ddW, hbh, sc, data::kDlcCategoryNames[s.sceneDlcCatIdx], 110, zDraw && g_drawerFocus == 1,
+                                  !ddOpen && hasPtr, mx, my, clicked, navAccept, &s.sceneDlcCatIdx, data::kDlcCategoryCount, navLeft, navRight)) {
+                    openIntDropdownC(110, ddX, hby, ddW, hbh, &s.sceneDlcCatIdx, kDlcCats);
+                    g_drawerScroll = 0.0f;
+                }
             } else if (g_drawerTab == 5) {
                 const auto& slots = features::scene_creator::g_diskSceneLabels;
                 int nSlots = std::max(1, (int)slots.size());
@@ -2090,46 +2515,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 }
             }
         }
-
-        // Drawer Body Split: Left Folder Tree (124px) | Right 3-Column UE5 Asset Tile Grid
-        const float dBodyY = dy + 2.0f * sc + hdrH + 1.0f;
-        const float dBodyH = std::max(40.0f * sc, dh - hdrH - 3.0f * sc);
-        const float treeW  = 124.0f * sc;
-
-        d->fillRect(d->user, dx, dBodyY, treeW, dBodyH, kUePanelLo, 0.0f);
-        d->drawLine(d->user, dx + treeW, dBodyY, dx + treeW, dBodyY + dBodyH, 1.0f, kUeSeam);
-
-        const float fRowH = std::clamp((dBodyH - 8.0f * sc) / (float)kNumFolders, 14.0f * sc, 19.5f * sc);
-        d->pushClip(d->user, dx, dBodyY, treeW, dBodyH);
-        for (int f = 0; f < kNumFolders; ++f) {
-            float fy = dBodyY + 4.0f * sc + f * fRowH;
-            bool isAct = (kFolderIds[f] == g_drawerTab);
-            bool hov = !ddOpen && hasPtr && hitRect(mx, my, dx + 3.0f * sc, fy, treeW - 6.0f * sc, fRowH - 2.0f * sc);
-            if (isAct) {
-                d->fillRect(d->user, dx + 3.0f * sc, fy, treeW - 6.0f * sc, fRowH - 2.0f * sc, kUeBlueSel, 2.5f * sc);
-                if (zDraw && g_drawerFocus == 0) {
-                    d->strokeRect(d->user, dx + 3.0f * sc, fy, treeW - 6.0f * sc, fRowH - 2.0f * sc, kUeBlueHi, 1.2f, 2.5f * sc);
-                }
-            } else if (hov) {
-                d->fillRect(d->user, dx + 3.0f * sc, fy, treeW - 6.0f * sc, fRowH - 2.0f * sc, kUeRaised, 2.5f * sc);
-            }
-            d->fillRect(d->user, dx + 7.0f * sc, fy + 5.0f * sc, 3.0f * sc, fRowH - 12.0f * sc, kFolderCols[f], 1.5f);
-            d->drawText(d->user, dx + 14.0f * sc, fy + 4.5f * sc, 9.2f * sc, isAct ? kUeText : withA(kUeText, 0.82f), kFolderNames[f]);
-            drawTextRight(d, dx + treeW - 7.0f * sc, fy + 5.0f * sc, 8.0f * sc, isAct ? kUeBlueHi : kUeMuted, kFolderTags[f]);
-            if (clicked && hov) {
-                g_drawerTab = kFolderIds[f];
-                if (g_drawerTab < 5) s.scenePlaceKindIdx = g_drawerTab;
-                g_drawerScroll = 0.0f;
-                g_zone = 1;
-                g_drawerFocus = 2;
-            }
-        }
-        d->popClip(d->user);
-
-        // Right 3-Column Visual UE5 Asset / Scenario Tile Grid
-        const float gridX = dx + treeW + 6.0f * sc;
-        float gridY = dBodyY + 5.0f * sc;
-        const float gridW = std::max(100.0f * sc, dw - treeW - 14.0f * sc);
+        gridY += hbh + 4.0f * sc;
 
         // ---- Water FX folder: scene "Water & Waves" strip (effects on the existing ocean, never new water) ----
         if (g_drawerTab == 8) {
@@ -2190,39 +2576,27 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             gridY += rowH + 4.0f * sc;
         }
 
-        // ---- Filter box for the tile list (click, type; Enter / Esc to finish) ----
-        {
-            const float fbH = 17.0f * sc, clrW = 22.0f * sc;
-            const float fbW = gridW - clrW - 9.0f * sc;
-            const bool foc = g_scenSearchFocused && g_searchTarget == 2;
-            const bool fbHov = !ddOpen && hasPtr && hitRect(mx, my, gridX, gridY, fbW, fbH);
-            d->fillRect(d->user, gridX, gridY, fbW, fbH, foc ? kUeRaised : kUeInput, 2.5f * sc);
-            d->strokeRect(d->user, gridX, gridY, fbW, fbH, foc ? kUeBlueHi : (fbHov ? withA(kUeBlue, 0.70f) : kUeBorder), foc ? 1.4f : 1.0f, 2.5f * sc);
-            char fl[72];
-            if (g_drawerFilter[0]) std::snprintf(fl, sizeof(fl), "Filter: %s%s", g_drawerFilter, foc ? "_" : "");
-            else std::snprintf(fl, sizeof(fl), "%s", foc ? "Type to filter this folder..." : "Click to filter this folder...");
-            drawTextFit(d, gridX + 5.0f * sc, gridY + (fbH - 8.6f * sc) * 0.5f, fbW - 8.0f * sc, 8.4f * sc, (g_drawerFilter[0] || foc) ? kUeText : kUeMuted, fl);
-            if (clicked) {
-                if (fbHov) {
-                    g_scenSearchFocused = true;
-                    g_searchTarget = 2;
-                    std::memset(g_prevSearchKeys, 0, sizeof(g_prevSearchKeys));
-                } else if (foc && !hitRect(mx, my, gridX + fbW + 3.0f * sc, gridY, clrW, fbH)) {
-                    g_scenSearchFocused = false;
-                }
-            }
-            if (ueButton(d, gridX + fbW + 3.0f * sc, gridY, clrW, fbH, sc, "X", kUeRed, false, g_drawerFilter[0] != '\0', !ddOpen && hasPtr, mx, my, clicked, false)) {
-                g_drawerFilter[0] = '\0';
-                if (foc) g_scenSearchFocused = false;
-            }
-            gridY += fbH + 4.0f * sc;
-        }
-
-        const float gridH = std::max(30.0f * sc, (dBodyY + dBodyH - 5.0f * sc) - gridY);
-        const int   cols  = (gridW > 420.0f * sc) ? 3 : 2;
+        // ---- Item grid (Tiles or List) + status line ----
+        const float statusH = 15.0f * sc;
+        const float statusY = dBodyY + dBodyH - statusH;
+        const float gridH = std::max(30.0f * sc, (statusY - 3.0f * sc) - gridY);
+        const bool  tileView = (g_cbView == 0);
         const float gap   = 5.0f * sc;
+        const int   cols  = tileView ? std::max(2, (int)((gridW - 6.0f * sc + gap) / (112.0f * sc + gap)))
+                                     : ((gridW > 420.0f * sc) ? 3 : 2);
         const float tileW = (gridW - (float)(cols - 1) * gap - 6.0f * sc) / (float)cols;
-        const float tileH = (g_drawerTab == 5) ? (38.0f * sc) : (32.0f * sc);
+        // Real pictures (own renderer + scripts\ShadesData\thumbs): vehicles, people, animals and props get a tall tile
+        // with the asset's render on it. Anything else, or the classic overlay: the coloured block as before.
+        const char  thumbKind = !shades::engine::own_gfx::thumbsReady() ? '\0'
+                              : (g_drawerTab == 0) ? 'V' : (g_drawerTab == 1 || g_drawerTab == 2) ? 'P' : (g_drawerTab == 3) ? 'O' : '\0';
+        const std::vector<uint32_t>* thumbHashes = (g_drawerTab == 0) ? &features::spawner::g_vehHashes
+                                                 : (g_drawerTab == 1) ? &features::spawner::g_npcHashes
+                                                 : (g_drawerTab == 2) ? &features::spawner::g_animalHashes
+                                                 : (g_drawerTab == 3) ? &features::spawner::g_propHashes : nullptr;
+        const bool  picTiles = tileView && thumbKind != '\0' && thumbHashes != nullptr;
+        const float picSize = picTiles ? std::floor(std::min(tileW - 8.0f * sc, 96.0f * sc)) : 0.0f;
+        const float tileH = picTiles ? (picSize + 34.0f * sc)
+                          : tileView ? (58.0f * sc) : ((g_drawerTab == 5) ? (38.0f * sc) : (32.0f * sc));
 
         int itemCount = 0;
         int* idxPtr = nullptr;
@@ -2235,11 +2609,15 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         else if (g_drawerTab == 3) { itemCount = (int)features::spawner::g_propLabels.size();           idxPtr = &s.spawnerPropIdx; }
         else if (g_drawerTab == 8) { itemCount = features::scene_creator::waterKitCount();             idxPtr = &s.sceneWaterKitIdx; }
         else if (g_drawerTab == 9) { itemCount = (int)features::buildings::g_labels.size();            idxPtr = &s.sceneBuildingIdx; }
+        else if (g_drawerTab == kCbTabDlc) { itemCount = dlcPack.count;                                 idxPtr = &s.sceneDlcItemIdx; }
         else if (s.sceneFxTypeIdx == 1) { itemCount = features::scene_creator::fxPresetCount(1); idxPtr = &s.sceneLightPresetIdx; }
         else if (s.sceneFxTypeIdx == 2) { itemCount = features::scene_creator::fxPresetCount(2); idxPtr = &s.sceneFogPresetIdx; }
         else if (s.sceneFxTypeIdx == 3) { itemCount = (int)features::meta_tuning::g_timecycleLabels.size(); idxPtr = &s.scenePpTcIdx; }
         else                       { itemCount = (int)(sizeof(data::kPtfxOneShots) / sizeof(data::kPtfxOneShots[0])); idxPtr = &s.ptfxOneShotIdx; }
         const int fxTileType = (g_drawerTab == 4) ? std::clamp(s.sceneFxTypeIdx, 0, 3) : 0;
+        const bool isDlc = (g_drawerTab == kCbTabDlc);
+        const char* folderTag = "DLC";
+        for (int li = 0; li < kCbNumLeaves; ++li) if (kCbLeaves[li].tab == g_drawerTab) folderTag = kCbLeaves[li].tag;
 
         // Bounds-checked tile label (lists can be refilled by loaders; never index past the end)
         auto tileLabel = [&](int i) -> const char* {
@@ -2253,24 +2631,88 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             if (g_drawerTab == 3) return vs(features::spawner::g_propLabels);
             if (g_drawerTab == 8) return features::scene_creator::waterKitLabel(i);
             if (g_drawerTab == 9) return vs(features::buildings::g_labels);
+            if (isDlc) return (i >= 0 && i < dlcPack.count) ? dlcPack.items[i].label : "";
             if (fxTileType == 1 || fxTileType == 2) return features::scene_creator::fxPresetLabel(fxTileType, i);
             if (fxTileType == 3) return vs(features::meta_tuning::g_timecycleLabels);
             constexpr int kOs = (int)(sizeof(data::kPtfxOneShots) / sizeof(data::kPtfxOneShots[0]));
             return (i >= 0 && i < kOs) ? data::kPtfxOneShots[i].label : "";
         };
+        // Second line of a tile, and its colour
+        auto tileSub = [&](int i, NodColor& col) -> const char* {
+            col = kUeMuted;
+            if (g_drawerTab == 8) { if (features::scene_creator::waterKitIsEmitter(i)) col = kUeWater; return features::scene_creator::waterKitSubLabel(i); }
+            if (g_drawerTab == 9) {
+                const auto& subs = features::buildings::g_subLabels;
+                if (i < (int)features::buildings::g_hereNow.size() && features::buildings::g_hereNow[i]) col = kUeGreenHi;
+                return (i >= 0 && i < (int)subs.size()) ? subs[i].c_str() : "";
+            }
+            if (g_drawerTab == 5) return kScenarioMeta[i % 12];
+            if (g_drawerTab == 6) return "Prop with size data";
+            if (g_drawerTab == 7) return "Interior, click to warp";
+            if (isDlc) return (i >= 0 && i < dlcPack.count) ? dlcPack.items[i].sub : "";
+            if (fxTileType != 0) {
+                static const char* kFxSub[4] = { "", "Point Light (BETA)", "Fog Volume (BETA)", "Post-Process Zone (BETA)" };
+                return kFxSub[fxTileType];
+            }
+            return kindClassName(g_drawerTab);
+        };
+        auto dlcKindColor = [&](data::DlcKind k) -> NodColor {
+            switch (k) {
+                case data::DlcKind::Character:  return kUeViolet;
+                case data::DlcKind::Animal:     return kUeGreenHi;
+                case data::DlcKind::Prop:       return kUeOrange;
+                case data::DlcKind::LoopFx:     return kCbDlcCol;
+                case data::DlcKind::ScreenLook: return kUePink;
+                case data::DlcKind::AnimSet:    return kUeGreen;
+                case data::DlcKind::Sound:      return rgba(0.35f, 0.92f, 0.62f, 1.0f);
+                default:                        return kUeWater;
+            }
+        };
+        auto tileAction = [&]() -> ActionId {
+            return (g_drawerTab == 5) ? ActionId::SceneLoadBuiltInScenario
+                 : (g_drawerTab == 6) ? ActionId::SceneSpawnShadesObject
+                 : (g_drawerTab == 7) ? ActionId::SceneJumpInteriorMlo
+                 : (g_drawerTab == 8) ? ActionId::SceneWaterPlace
+                 : (g_drawerTab == 9) ? ActionId::SceneBuildingPlace
+                 : isDlc              ? ActionId::SceneDlcUse
+                                      : ActionId::SceneQuickPlace;
+        };
 
-        // Filtered position list, rebuilt only when the folder, the list size or the filter text changes
-        const bool filtering = (g_drawerFilter[0] != '\0');
+        // A favourite was opened: pick it by name now that its folder is the one showing
+        const int favSub = (g_drawerTab == 4) ? fxTileType : (isDlc ? s.sceneDlcPackIdx : 0);
+        if (!g_cbPendingPick.empty()) {
+            if (g_cbPendingTab == g_drawerTab && idxPtr && itemCount > 0) {
+                for (int i = 0; i < itemCount; ++i) {
+                    if (g_cbPendingPick == tileLabel(i)) {
+                        *idxPtr = i;
+                        g_drawerScroll = (float)(i / std::max(1, cols)) * (tileH + gap);
+                        g_cbPendingPick.clear();
+                        break;
+                    }
+                }
+                // not found: the list may still be loading. Give up once the user moves to another folder
+            } else if (g_cbPendingTab != g_drawerTab) g_cbPendingPick.clear();
+        }
+
+        // Filtered position list, rebuilt only when the folder, the list size, the search text or the DLC category changes
+        const int dlcCat = isDlc ? s.sceneDlcCatIdx : 0;
+        const bool filtering = (g_drawerFilter[0] != '\0') || dlcCat != 0;
         if (filtering && (g_drawerFilterTab != g_drawerTab || g_drawerFilterCount != itemCount || g_drawerFilterFx != fxTileType ||
-                          std::strcmp(g_drawerFilterSeen, g_drawerFilter) != 0)) {
-            g_drawerFilterTab = g_drawerTab; g_drawerFilterCount = itemCount; g_drawerFilterFx = fxTileType;
+                          g_cbFilterCat != dlcCat || std::strcmp(g_drawerFilterSeen, g_drawerFilter) != 0)) {
+            g_drawerFilterTab = g_drawerTab; g_drawerFilterCount = itemCount; g_drawerFilterFx = fxTileType; g_cbFilterCat = dlcCat;
             std::snprintf(g_drawerFilterSeen, sizeof(g_drawerFilterSeen), "%s", g_drawerFilter);
             g_drawerFiltered.clear();
             g_drawerFiltered.reserve(256);
+            const bool hasText = (g_drawerFilter[0] != '\0');
             std::string tmp;
             for (int i = 0; i < itemCount; ++i) {
-                tmp.assign(tileLabel(i));
-                if (ddContainsCI(tmp, g_drawerFilter)) g_drawerFiltered.push_back(i);
+                if (isDlc && dlcCat != 0 && data::dlcCategoryOf(dlcPack.items[i].kind) != dlcCat) continue;
+                if (hasText) {
+                    tmp.assign(tileLabel(i));
+                    if (isDlc) { tmp.push_back(' '); tmp.append(dlcPack.items[i].sub); }   // model names are searchable too
+                    if (!ddContainsCI(tmp, g_drawerFilter)) continue;
+                }
+                g_drawerFiltered.push_back(i);
             }
         }
         const int nPos = filtering ? (int)g_drawerFiltered.size() : itemCount;
@@ -2294,33 +2736,26 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 int step = navFast ? (cols * 3) : 1;
                 if (navRight) np = (cp + step) % nPos;
                 if (navLeft) {
-                    if (cp == 0 && !navFast) g_drawerFocus = 0;
+                    if (cp == 0 && !navFast) { g_drawerFocus = 0; g_cbTreeCursor = -1; }
                     else np = (cp - step + nPos * 8) % nPos;
                 }
                 if (navDown) np = std::min(nPos - 1, cp + cols);
                 if (navUp) {
-                    if (cp < cols) g_drawerFocus = (g_drawerTab < 4 || g_drawerTab == 5 || g_drawerTab == 9) ? 1 : 0;
+                    if (cp < cols) { g_drawerFocus = cbHasDropdown(g_drawerTab) ? 1 : 0; g_cbTreeCursor = -1; }
                     else np = cp - cols;
                 }
                 if (np != cp || (curPos < 0 && (navRight || navDown))) {
                     const int rr = posReal(np);
                     if (rr >= 0) { *idxPtr = rr; curPos = np; }
                 }
-                if (navAccept && curPos >= 0) {
-                    if (g_drawerTab == 5) g_pendingActions.push_back(ActionId::SceneLoadBuiltInScenario);
-                    else if (g_drawerTab == 6) g_pendingActions.push_back(ActionId::SceneSpawnShadesObject);
-                    else if (g_drawerTab == 7) g_pendingActions.push_back(ActionId::SceneJumpInteriorMlo);
-                    else if (g_drawerTab == 8) g_pendingActions.push_back(ActionId::SceneWaterPlace);
-                    else if (g_drawerTab == 9) g_pendingActions.push_back(ActionId::SceneBuildingPlace);
-                    else g_pendingActions.push_back(ActionId::SceneQuickPlace);
-                }
+                if (navAccept && curPos >= 0) g_pendingActions.push_back(tileAction());
             }
 
             const int totalRows = (nPos + cols - 1) / cols;
             const float totalH = totalRows * (tileH + gap);
             const float maxSc = std::max(0.0f, totalH - gridH);
             if (!ddOpen && hasPtr && in->mouseWheel != 0.0f && hitRect(mx, my, gridX, gridY, gridW, gridH)) {
-                g_drawerScroll -= in->mouseWheel * 44.0f * sc;
+                g_drawerScroll -= in->mouseWheel * (tileView ? (tileH + gap) : 44.0f * sc);
             }
             if (zDraw && g_drawerFocus == 2 && curPos >= 0 && (navUp || navDown || navLeft || navRight)) {
                 float sy = (float)(curPos / cols) * (tileH + gap);
@@ -2334,6 +2769,26 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             const int visRows  = (int)std::ceil(gridH / (tileH + gap)) + 3;
             const int firstP   = firstRow * cols;
             const int lastP    = std::min(nPos - 1, (firstRow + visRows) * cols - 1);
+
+            // Cost check before drawing: a tile is ~8 rectangles plus one per letter. When the tiles on screen would not
+            // fit in what this frame has left, drop the grey second line (level 1), then the outlines (level 2); the
+            // picked and hovered tiles always stay complete. Without this the last tiles simply would not be drawn.
+            int cbLite = 0;
+            {
+                const int showRows = std::min(totalRows, (int)std::ceil(gridH / (tileH + gap)) + 1);
+                const int showTiles = std::min(nPos, showRows * cols);
+                const uint32_t roomQ = UC::budget::room() / 6u;
+                const uint32_t chars = (uint32_t)std::clamp((tileW - (tileView ? 10.0f : 46.0f) * sc) / (5.0f * sc), 4.0f, 40.0f);
+                const uint32_t full = (uint32_t)showTiles * (9u + chars * 2u) + 60u;
+                const uint32_t noSub = (uint32_t)showTiles * (9u + chars) + 60u;
+                if (full > roomQ) cbLite = (noSub > roomQ) ? 2 : 1;
+                static int s_cbLiteLogged = -1;
+                if (cbLite != s_cbLiteLogged) {
+                    s_cbLiteLogged = cbLite;
+                    shades::engine::scene_log::event("UI-BUDGET", "Content Browser detail level %d (%d tiles on screen need ~%u quads, %u free)",
+                                                     cbLite, showTiles, full, roomQ);
+                }
+            }
 
             for (int p = firstP; p <= lastP; ++p) {
                 const int i = posReal(p);
@@ -2350,74 +2805,82 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                                 : (g_drawerTab == 7) ? kUeBlueHi
                                 : (g_drawerTab == 8) ? kUeWater
                                 : (g_drawerTab == 9) ? ((i < (int)features::buildings::g_hereNow.size() && features::buildings::g_hereNow[i]) ? kUeGreenHi : kUeBuilding)
+                                : isDlc              ? dlcKindColor(dlcPack.items[i].kind)
                                                      : kindColor(g_drawerTab);
 
-                d->fillRect(d->user, tx, ty, tileW, tileH, isSel ? rgba(0.11f, 0.21f, 0.33f, 0.96f) : (hov ? kUeRaisedHi : kUeRaised), 3.0f * sc);
-                d->fillRect(d->user, tx, ty, tileW, 2.5f * sc, barCol, 1.5f);
-                d->strokeRect(d->user, tx, ty, tileW, tileH, isSel ? kUeBlueHi : (hov ? withA(kUeBlue, 0.70f) : kUeBorder), isSel ? 1.3f : 1.0f, 3.0f * sc);
-
                 const char* lbl = tileLabel(i);
+                NodColor subCol = kUeMuted;
+                const char* sub = tileSub(i, subCol);
+                const char* tag = isDlc ? data::kDlcKindTags[(int)dlcPack.items[i].kind] : folderTag;
+                // What a second click does, shown as a small pill
+                const char* pill = nullptr;
+                NodColor pillBg = kUeBlueSel, pillFg = kUeText;
+                if (g_drawerTab == 5) { pill = "STAGE"; pillBg = withA(kUeGreen, isSel ? 0.55f : 0.30f); pillFg = kUeGreenHi; }
+                else if (isSel) {
+                    pill = (g_drawerTab == 7) ? "WARP"
+                         : !isDlc ? "+X"
+                         : (dlcPack.items[i].kind == data::DlcKind::Place) ? "GO"
+                         : (dlcPack.items[i].kind == data::DlcKind::AnimSet) ? "FIND" : "+X";
+                }
 
-                drawTextFit(d, tx + 6.0f * sc, ty + 6.0f * sc, tileW - 46.0f * sc, 9.2f * sc, kUeText, lbl);
-                if (g_drawerTab == 8) {
-                    drawTextFit(d, tx + 6.0f * sc, ty + 18.5f * sc, tileW - 46.0f * sc, 7.8f * sc,
-                        features::scene_creator::waterKitIsEmitter(i) ? kUeWater : kUeMuted, features::scene_creator::waterKitSubLabel(i));
-                } else if (g_drawerTab == 9) {
-                    const auto& subs = features::buildings::g_subLabels;
-                    const bool here = i < (int)features::buildings::g_hereNow.size() && features::buildings::g_hereNow[i];
-                    drawTextFit(d, tx + 6.0f * sc, ty + 18.5f * sc, tileW - 46.0f * sc, 7.8f * sc, here ? kUeGreenHi : kUeMuted,
-                                (i >= 0 && i < (int)subs.size()) ? subs[i].c_str() : "");
-                } else if (g_drawerTab == 5) {
-                    drawTextFit(d, tx + 6.0f * sc, ty + 21.0f * sc, tileW - 46.0f * sc, 8.0f * sc, kUeMuted, kScenarioMeta[i % 12]);
-                } else if (g_drawerTab == 6) {
-                    drawTextFit(d, tx + 6.0f * sc, ty + 18.5f * sc, tileW - 46.0f * sc, 7.8f * sc, kUeMuted, "ShadesData BBox Prop");
-                } else if (g_drawerTab == 7) {
-                    drawTextFit(d, tx + 6.0f * sc, ty + 18.5f * sc, tileW - 46.0f * sc, 7.8f * sc, kUeMuted, "MLO Interior (Click Warp)");
-                } else if (fxTileType != 0) {
-                    static const char* kFxSub[4] = { "", "Point Light (BETA)", "Fog Volume (BETA)", "Post-Process Zone (BETA)" };
-                    drawTextFit(d, tx + 6.0f * sc, ty + 18.5f * sc, tileW - 46.0f * sc, 7.8f * sc, kUeMuted, kFxSub[fxTileType]);
+                d->fillRect(d->user, tx, ty, tileW, tileH, isSel ? rgba(0.11f, 0.21f, 0.33f, 0.96f) : (hov ? kUeRaisedHi : kUeRaised), 3.0f * sc);
+                if (picTiles) {
+                    // Picture tile: render on a dark well, type colour line under it, name below
+                    const float wellX = tx + 3.0f * sc, wellY = ty + 3.0f * sc, wellW = tileW - 6.0f * sc, wellH = picSize + 2.0f * sc;
+                    d->fillRect(d->user, wellX, wellY, wellW, wellH, rgba(0.05f, 0.055f, 0.07f, 0.92f), 2.5f * sc);
+                    const uint32_t th = (i >= 0 && i < (int)thumbHashes->size()) ? (*thumbHashes)[i] : 0u;
+                    int got = th ? shades::engine::own_gfx::drawThumb(thumbKind, th, tx + (tileW - picSize) * 0.5f, wellY + 1.0f * sc, picSize, 1.0f) : 0;
+                    // No rage.tools picture (it has them for 1,071 of the game's 2,714 character models): the menu's older preview, when it has one
+                    if (got == 0 && th && thumbKind != 'O' && shades::ui::preview::has(thumbKind, th) &&
+                        shades::ui::preview::draw(d, tx + (tileW - picSize) * 0.5f, wellY + 1.0f * sc, picSize, thumbKind, th, 1.0f)) got = 1;
+                    if (got != 1) drawTextCenter(d, tx + tileW * 0.5f, wellY + (wellH - 10.0f * sc) * 0.5f, 9.0f * sc, withA(barCol, got == 2 ? 0.45f : 0.80f), got == 2 ? "..." : tag);
+                    d->fillRect(d->user, wellX, wellY + wellH, wellW, 2.0f * sc, barCol, 0.0f);
+                    if (pill) {
+                        const float pw = 30.0f * sc, ph = 12.0f * sc;
+                        d->fillRect(d->user, tx + tileW - pw - 5.0f * sc, ty + 5.0f * sc, pw, ph, pillBg, 2.5f);
+                        drawTextCenter(d, tx + tileW - pw * 0.5f - 5.0f * sc, ty + 5.0f * sc + (ph - 8.0f * sc) * 0.5f, 7.4f * sc, pillFg, pill);
+                    }
+                    drawTextFit(d, tx + 5.0f * sc, wellY + wellH + 5.0f * sc, tileW - 10.0f * sc, 8.8f * sc, kUeText, lbl);
+                    drawTextFit(d, tx + 5.0f * sc, wellY + wellH + 17.0f * sc, tileW - 10.0f * sc, 7.4f * sc, subCol, sub);
+                } else if (tileView) {
+                    // Thumbnail block coloured by type (the overlay can't draw pictures), type tag in the middle
+                    const float thH = 25.0f * sc;
+                    d->fillRect(d->user, tx + 3.0f * sc, ty + 3.0f * sc, tileW - 6.0f * sc, thH, withA(barCol, isSel ? 0.34f : 0.20f), 2.5f * sc);
+                    d->fillRect(d->user, tx + 3.0f * sc, ty + 3.0f * sc + thH, tileW - 6.0f * sc, 2.0f * sc, barCol, 0.0f);
+                    drawTextCenter(d, tx + tileW * 0.5f, ty + 3.0f * sc + (thH - 11.0f * sc) * 0.5f, 10.6f * sc, withA(barCol, 0.95f), tag);
+                    if (pill) {
+                        const float pw = d->measureText(d->user, 7.4f * sc, pill) + 8.0f * sc, ph = 12.0f * sc;
+                        d->fillRect(d->user, tx + tileW - pw - 5.0f * sc, ty + 5.0f * sc, pw, ph, pillBg, 2.5f);
+                        drawTextCenter(d, tx + tileW - pw * 0.5f - 5.0f * sc, ty + 5.0f * sc + (ph - 8.0f * sc) * 0.5f, 7.4f * sc, pillFg, pill);
+                    }
+                    drawTextFit(d, tx + 5.0f * sc, ty + 33.0f * sc, tileW - 10.0f * sc, 8.8f * sc, kUeText, lbl);
+                    if (cbLite == 0 || isSel || hov) drawTextFit(d, tx + 5.0f * sc, ty + 45.0f * sc, tileW - 10.0f * sc, 7.4f * sc, subCol, sub);
                 } else {
-                    drawTextFit(d, tx + 6.0f * sc, ty + 18.5f * sc, tileW - 46.0f * sc, 7.8f * sc, kUeMuted, kindClassName(g_drawerTab));
+                    d->fillRect(d->user, tx, ty, tileW, 2.5f * sc, barCol, 1.5f);
+                    drawTextFit(d, tx + 6.0f * sc, ty + 6.0f * sc, tileW - 46.0f * sc, 9.2f * sc, kUeText, lbl);
+                    if (cbLite == 0 || isSel || hov) drawTextFit(d, tx + 6.0f * sc, ty + ((g_drawerTab == 5) ? 21.0f : 18.5f) * sc, tileW - 46.0f * sc, 7.8f * sc, subCol, sub);
+                    if (pill) {
+                        const float pw = d->measureText(d->user, 7.8f * sc, pill) + 10.0f * sc, ph = 15.0f * sc;
+                        d->fillRect(d->user, tx + tileW - pw - 4.0f * sc, ty + (tileH - ph) * 0.5f + 1.0f, pw, ph, pillBg, 2.5f);
+                        drawTextCenter(d, tx + tileW - pw * 0.5f - 4.0f * sc, ty + (tileH - 8.5f * sc) * 0.5f + 1.0f, 7.8f * sc, pillFg, pill);
+                    }
                 }
-
-                // Action Pill on Selected Tile
-                if (g_drawerTab == 5) {
-                    float pw = 36.0f * sc, ph = 15.0f * sc;
-                    d->fillRect(d->user, tx + tileW - pw - 4.0f * sc, ty + (tileH - ph) * 0.5f + 1.0f, pw, ph, withA(kUeGreen, isSel ? 0.55f : 0.30f), 2.5f);
-                    drawTextCenter(d, tx + tileW - pw * 0.5f - 4.0f * sc, ty + (tileH - 8.5f * sc) * 0.5f + 1.0f, 7.8f * sc, kUeGreenHi, "STAGE");
-                } else if (g_drawerTab == 7 && isSel) {
-                    float pw = 36.0f * sc, ph = 15.0f * sc;
-                    d->fillRect(d->user, tx + tileW - pw - 4.0f * sc, ty + (tileH - ph) * 0.5f + 1.0f, pw, ph, kUeBlueSel, 2.5f);
-                    drawTextCenter(d, tx + tileW - pw * 0.5f - 4.0f * sc, ty + (tileH - 8.5f * sc) * 0.5f + 1.0f, 7.8f * sc, kUeText, "WARP");
-                } else if (isSel) {
-                    float pw = 24.0f * sc, ph = 15.0f * sc;
-                    d->fillRect(d->user, tx + tileW - pw - 4.0f * sc, ty + (tileH - ph) * 0.5f + 1.0f, pw, ph, kUeBlueSel, 2.5f);
-                    drawTextCenter(d, tx + tileW - pw * 0.5f - 4.0f * sc, ty + (tileH - 8.5f * sc) * 0.5f + 1.0f, 8.0f * sc, kUeText, "+X");
-                }
+                if (cbLite < 2 || isSel || hov)
+                    d->strokeRect(d->user, tx, ty, tileW, tileH, isSel ? kUeBlueHi : (hov ? withA(kUeBlue, 0.70f) : kUeBorder), isSel ? 1.3f : 1.0f, 3.0f * sc);
 
                 if (clicked && hov) {
                     bool wasSel = (*idxPtr == i);
                     *idxPtr = i;
                     g_zone = 1;
                     g_drawerFocus = 2;
-                    if (g_drawerTab == 5) {
-                        g_pendingActions.push_back(ActionId::SceneLoadBuiltInScenario);
-                    } else if (g_drawerTab == 6 && wasSel) {
-                        g_pendingActions.push_back(ActionId::SceneSpawnShadesObject);
-                    } else if (g_drawerTab == 7 && wasSel) {
-                        g_pendingActions.push_back(ActionId::SceneJumpInteriorMlo);
-                    } else if (g_drawerTab == 8 && wasSel) {
-                        g_pendingActions.push_back(ActionId::SceneWaterPlace);
-                    } else if (g_drawerTab == 9 && wasSel) {
-                        g_pendingActions.push_back(ActionId::SceneBuildingPlace);
-                    } else if (wasSel) {
-                        g_pendingActions.push_back(ActionId::SceneQuickPlace);
-                    }
+                    if (g_drawerTab == 5 || wasSel) g_pendingActions.push_back(tileAction());
                 }
                 if (hov && tipOk) {
                     g_tipText = (g_drawerTab == 5) ? "Click to stage this scenario"
                               : (g_drawerTab == 7) ? "Click to pick, click again to warp inside"
                               : (g_drawerTab == 9) ? "Click to pick, click again (or press X) to place. Green = loaded around you now"
+                              : (isDlc && dlcPack.items[i].kind == data::DlcKind::Place) ? "Click to pick, click again to go there"
+                              : (isDlc && dlcPack.items[i].kind == data::DlcKind::AnimSet) ? "Click to pick, click again to list these animations for the selected actor"
                               : "Click to pick, click again (or press X) to place";
                     g_tipX = mx; g_tipY = std::min(ty + tileH, gridY + gridH);
                 }
@@ -2433,16 +2896,58 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             }
         } else {
             // Empty state: say why there is nothing to show and what to do about it
-            const char* l1 = (itemCount > 0 && filtering) ? "No items match the filter"
+            const bool noMatch = (itemCount > 0 && filtering);
+            const char* l1 = noMatch ? "Nothing here matches"
                            : (g_drawerTab == 9) ? "No buildings found in this category yet"
                            : (g_drawerTab == 6 || g_drawerTab == 7 || fxTileType == 3) ? "This list is still loading..."
                            : "Nothing in this folder yet";
-            const char* l2 = (itemCount > 0 && filtering) ? "Press X next to the filter box to clear it"
+            const char* l2 = noMatch ? (g_drawerFilter[0] ? "Clear the search with the X next to it, or pick another category" : "Pick another category in the dropdown")
                            : (g_drawerTab == 9) ? "Fly around with the Studio camera, or press Survey 2 km / Survey Map above"
                            : (g_drawerTab == 6 || g_drawerTab == 7 || fxTileType == 3) ? "ShadesData loads in the background - give it a few seconds"
                            : "Pick another category or folder on the left";
             drawTextCenter(d, gridX + gridW * 0.5f, gridY + gridH * 0.32f, 9.6f * sc, kUeText, l1);
             drawTextCenter(d, gridX + gridW * 0.5f, gridY + gridH * 0.32f + 15.0f * sc, 8.6f * sc, kUeMuted, l2);
+        }
+
+        // Status line: how many items, what is picked, what the folder is
+        {
+            d->drawLine(d->user, gridX - 6.0f * sc, statusY - 1.0f, dx + dw, statusY - 1.0f, 1.0f, kUeSeam);
+            char st[160];
+            if (filtering) std::snprintf(st, sizeof(st), "%d of %d items", nPos, itemCount);
+            else std::snprintf(st, sizeof(st), "%d items", itemCount);
+            const float sw = d->measureText(d->user, 8.0f * sc, st);
+            d->drawText(d->user, gridX, statusY + 3.0f * sc, 8.0f * sc, kUeMuted, st);
+            float sx = gridX + sw + 12.0f * sc;
+            float sEnd = gridX + gridW - 4.0f * sc;
+            // + Favorite / - Favorite for the picked item
+            if (idxPtr && itemCount > 0 && *idxPtr >= 0 && *idxPtr < itemCount && tileLabel(*idxPtr)[0]) {
+                const int fi = cbFavFind(g_drawerTab, favSub, tileLabel(*idxPtr));
+                const float fw = 66.0f * sc, fx0 = sEnd - fw;
+                tipIf(tipOk, mx, my, fx0, statusY + 1.0f, fw, statusH - 2.0f, fi >= 0 ? "Remove the picked item from the Favorites folder" : "Keep the picked item in the Favorites folder (top of the folder list)");
+                if (ueButton(d, fx0, statusY + 1.0f, fw, statusH - 2.0f, sc, fi >= 0 ? "- Favorite" : "+ Favorite", rgba(1.0f, 0.82f, 0.25f, 1.0f), false, fi >= 0,
+                             !ddOpen && hasPtr, mx, my, clicked, false)) {
+                    if (fi >= 0) g_cbFavs.erase(g_cbFavs.begin() + fi);
+                    else if (g_cbFavs.size() < kCbMaxFavs) g_cbFavs.push_back(CbFav{ g_drawerTab, favSub, tileLabel(*idxPtr) });
+                    cbFavSave();
+                }
+                sEnd = fx0 - 8.0f * sc;
+            }
+            if (idxPtr && itemCount > 0 && *idxPtr >= 0 && *idxPtr < itemCount) {
+                std::snprintf(st, sizeof(st), "Picked: %s", tileLabel(*idxPtr));
+                const float pwMax = (sEnd - sx) * 0.45f;
+                drawTextFit(d, sx, statusY + 3.0f * sc, pwMax, 8.0f * sc, kUeText, st);
+                sx += std::min(pwMax, d->measureText(d->user, 8.0f * sc, st)) + 12.0f * sc;
+            }
+            const char* about = isDlc ? dlcPack.about
+                              : (g_drawerTab == 5) ? "Ready-made scenes. Click one to stage it"
+                              : (g_drawerTab == 3) ? "Props the game has loaded around you now"
+                              : (g_drawerTab == 6) ? "Every prop in the game data, with sizes"
+                              : (g_drawerTab == 9) ? "Map buildings found so far. Green = loaded around you now"
+                              : (g_drawerTab == 7) ? "Interiors you can warp into"
+                              : (g_drawerTab == 8) ? "Water props and emitters. Real swimmable water can't be added"
+                              : (g_drawerTab == 4) ? "Bursts, lights, fog and screen zones"
+                              : "Click to pick, click again or press X to place at the blue ring";
+            if (sEnd - sx > 60.0f * sc) drawTextFit(d, sx, statusY + 3.0f * sc, sEnd - sx, 8.0f * sc, withA(kUeMuted, 0.80f), about);
         }
     }
     });
@@ -2450,6 +2955,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
     // ========================================================================
     // 5. RIGHT DOCK — UE5 WORLD OUTLINER (TOP 38%) + UE5 DETAILS INSPECTOR (BOTTOM 62%)
     // ========================================================================
+    UC::budget::setHold(800u);   // only the status bar is left after this column
     guardPanel(d, "Studio:RightDock", [&](const NodDrawApi* d) {
         const float rx = vpW, ry = bodyY, rw = rightW, rh = bodyH;
         const float outH = std::max(145.0f * sc, rh * 0.38f);
@@ -2715,11 +3221,14 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
         if (s.sceneShowPreview) {
             namespace PV = shades::ui::preview;
             PV::ensureLoading();
-            auto kindChar = [](int k) -> char { return k == 0 ? 'V' : (k == 1 || k == 2) ? 'P' : '\0'; };
+            // Own renderer: the real 192 px picture (props too); otherwise the small baked preview.
+            const bool realPics = shades::engine::own_gfx::thumbsReady();
+            auto kindChar = [realPics](int k) -> char { return k == 0 ? 'V' : (k == 1 || k == 2) ? 'P' : (k == 3 && realPics) ? 'O' : '\0'; };
+            auto hasPic = [realPics](char k, uint32_t h) { return (realPics && shades::engine::own_gfx::hasThumb(k, h)) || (k != 'O' && PV::has(k, h)); };
             char pk = '\0'; uint32_t ph = 0; const char* title = nullptr;
-            if (selKind >= 0 && kindChar(selKind) && PV::has(kindChar(selKind), hud.sceneSelHash)) {
+            if (selKind >= 0 && kindChar(selKind) && hasPic(kindChar(selKind), hud.sceneSelHash)) {
                 pk = kindChar(selKind); ph = hud.sceneSelHash; title = "Selected";
-            } else if (g_drawerOpen && hud.sceneDeckKind >= 0 && kindChar(hud.sceneDeckKind) && PV::has(kindChar(hud.sceneDeckKind), hud.sceneDeckHash)) {
+            } else if (g_drawerOpen && hud.sceneDeckKind >= 0 && kindChar(hud.sceneDeckKind) && hasPic(kindChar(hud.sceneDeckKind), hud.sceneDeckHash)) {
                 pk = kindChar(hud.sceneDeckKind); ph = hud.sceneDeckHash; title = hud.sceneDeckLabel[0] ? hud.sceneDeckLabel : "Asset deck";
             }
             if (pk) {
@@ -2728,7 +3237,9 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 d->fillRect(d->user, cx, cy, cardW, cardH, rgba(0.10f, 0.11f, 0.13f, 0.92f), 4.0f * sc);
                 d->strokeRect(d->user, cx, cy, cardW, cardH, kUeBorder, 1.0f, 4.0f * sc);
                 drawTextFit(d, cx + 6.0f * sc, cy + 4.0f * sc, cardW - 12.0f * sc, 8.4f * sc, kUeMuted, title);
-                PV::draw(d, cx + 6.0f * sc, cy + 16.0f * sc, cardW - 12.0f * sc, pk, ph, 1.0f);
+                if (!realPics || shades::engine::own_gfx::drawThumb(pk, ph, cx + 6.0f * sc, cy + 16.0f * sc, cardW - 12.0f * sc, 1.0f) != 1) {
+                    if (pk != 'O') PV::draw(d, cx + 6.0f * sc, cy + 16.0f * sc, cardW - 12.0f * sc, pk, ph, 1.0f);
+                }
                 UC::addBlocker(cx, cy, cardW, cardH);   // the viewport under the card never takes its clicks
             }
         }
@@ -2775,9 +3286,9 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
             //  NPC (1|2): 7=Team(dd), 8=Role(dd), 9=WeaponKit(dd), 10=SpecificGun(dd)+Give, 11=Emote(dd), 12=Voice(dd), 13=Delivery(dd), 14=Apply/All/Emote, 15=Scan/Speak
             //  VEH (0):   7=Repair/Engine, 8=Siren/Flip, 9=SeatDriver
             //  FX  (4):   7=Effect(dd), 8=Scale bar, 9=Pulse bar, 10=Fire Cue
-            static const int kFxRows[4] = { 11, 12, 10, 13 };   // pyro / light / fog / pp zone
+            static const int kFxRows[6] = { 11, 12, 10, 13, 10, 10 };   // pyro / light / fog / pp zone / (unused) / sound zone
             const int totalRows = (selKind == 1 || selKind == 2) ? 16 : (selKind == 0 ? 10
-                                : (selKind == 4 ? kFxRows[std::clamp(s.sceneEditFxType, 0, 3)] : 7));
+                                : (selKind == 4 ? kFxRows[std::clamp(s.sceneEditFxType, 0, 5)] : 7));
             if (g_detailsRow < 0 || g_detailsRow >= totalRows) { g_detailsRow = 0; g_detailsCol = 0; }
             if (zDet) {
                 if (navDown) { g_detailsRow = (g_detailsRow + 1) % totalRows; g_detailsCol = 0; }
@@ -3295,6 +3806,9 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                 const char* ctxHdr = (selKind == 1 || selKind == 2) ? "Actor Director (AI & Voice)"
                                    : (selKind == 0)                 ? "Vehicle Stage"
                                    : (selKind == 4 && s.sceneEditFxType == 1) ? "Point Light (BETA)"
+                                   : (selKind == 4 && s.sceneEditFxType == 5) ? "Sound Zone (BETA)"
+                                   : (selKind == 4 && s.sceneEditFxType == 2 && s.sceneEditFxFogIdx >= features::scene_creator::fxPresetCount(2) + features::scene_creator::waterEmitterCount())
+                                                                    ? "Fire Effect (looped)"
                                    : (selKind == 4 && s.sceneEditFxType == 2 && s.sceneEditFxFogIdx >= features::scene_creator::fxPresetCount(2))
                                                                     ? "Water Effect (not swimmable)"
                                    : (selKind == 4 && s.sceneEditFxType == 2) ? "Fog Volume (BETA)"
@@ -3736,8 +4250,26 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                     // One looped-volume runtime, two families: fog presets first, then the Water FX emitters.
                     const int fogCnt = std::max(1, features::scene_creator::fxPresetCount(2));
                     const int wCnt   = std::max(1, features::scene_creator::waterEmitterCount());
-                    const bool isWater = s.sceneEditFxFogIdx >= fogCnt;
-                    if (isWater) {
+                    const int fCnt   = std::max(1, features::scene_creator::fireEmitterCount());
+                    const bool isFire  = s.sceneEditFxFogIdx >= fogCnt + wCnt;      // DLC fire loops sit after the water ones
+                    const bool isWater = !isFire && s.sceneEditFxFogIdx >= fogCnt;
+                    if (isFire) {
+                        static int s_firePick = 0, s_firePrev = 0;
+                        if (s_firePick != s_firePrev) {
+                            s_firePick = std::clamp(s_firePick, 0, fCnt - 1);
+                            s.sceneEditFxFogIdx = fogCnt + wCnt + s_firePick;
+                        } else {
+                            s_firePick = std::clamp(s.sceneEditFxFogIdx - fogCnt - wCnt, 0, fCnt - 1);
+                        }
+                        s_firePrev = s_firePick;
+                        d->drawText(d->user, ix, cy + 5.0f * sc, 9.0f * sc, kUeOrange, "Fire Effect");
+                        if (ueDropdownBox(d, ctlX, cy, ctlW, propH - 2.0f, sc, features::scene_creator::fireEmitterLabel(s_firePick), 253, zDet && g_detailsRow == 7,
+                                          ptrInDet, mx, my, clicked, navAccept, &s_firePick, fCnt, navLeft, navRight)) {
+                            std::vector<std::string> opts; opts.reserve(fCnt);
+                            for (int f = 0; f < fCnt; ++f) { const char* l = features::scene_creator::fireEmitterLabel(f); opts.emplace_back(l ? l : ""); }
+                            openIntDropdown(253, ctlX, cy, ctlW, propH - 2.0f, &s_firePick, opts);
+                        }
+                    } else if (isWater) {
                         if (g_waterEmitPick != g_waterEmitPrev) {            // picked in the dropdown / D-Pad last frame
                             g_waterEmitPick = std::clamp(g_waterEmitPick, 0, wCnt - 1);
                             s.sceneEditFxFogIdx = fogCnt + g_waterEmitPick;
@@ -3767,9 +4299,75 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
                     cy += 24.0f * sc;
                     ueAxisSlider(d, ix, cy, iw, 21.0f * sc, sc, "A", kUeBlueHi, &s.sceneEditFxStrength, 0.0f, 1.0f, 0.02f, 0.2f, "%.2f", zDet && g_detailsRow == 9, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast);
                     cy += 26.0f * sc;
-                    d->drawText(d->user, ix, cy, 8.0f * sc, kUeMuted, isWater
+                    d->drawText(d->user, ix, cy, 8.0f * sc, kUeMuted, isFire
+                        ? "S scale, A opacity. Runs within 140m. Looks only: no burn damage."
+                        : isWater
                         ? "S scale, A opacity. Water EFFECT only - not swimmable."
                         : "S scale, A opacity. BETA: fog runs within 140m.");
+                    cy += 14.0f * sc;
+                }
+                // ---- CONTEXT C5: BETA SOUND ZONE ----
+                else if (selKind == 4 && s.sceneEditFxType == 5) {
+                    const int sCnt = data::kSoundPresetCount;        // built-in sounds (the dropdown)
+                    const int sAll = data::soundPresetTotal();       // + every sound of the game's bank catalog
+                    s.sceneEditFxFogIdx = std::clamp(s.sceneEditFxFogIdx, 0, sAll - 1);
+                    const data::SoundPreset sp = data::soundPresetAt(s.sceneEditFxFogIdx);
+                    d->drawText(d->user, ix, cy + 5.0f * sc, 9.0f * sc, kUeMuted, "Sound");
+                    if (ueDropdownBox(d, ctlX, cy, ctlW, propH - 2.0f, sc, sp.label, 254, zDet && g_detailsRow == 7,
+                                      ptrInDet, mx, my, clicked, navAccept, &s.sceneEditFxFogIdx, sCnt, navLeft, navRight)) {
+                        std::vector<std::string> opts; opts.reserve(sCnt);
+                        for (int f = 0; f < sCnt; ++f) opts.emplace_back(data::kSoundPresets[f].label);
+                        openIntDropdown(254, ctlX, cy, ctlW, propH - 2.0f, &s.sceneEditFxFogIdx, opts);
+                    }
+                    cy += propH + 4.0f * sc;
+                    // Game sound banks (scripts\ShadesData\sound_banks.bin): step through every bank and its sounds.
+                    // Each step puts that sound on the zone and plays it, so you find sounds by ear.
+                    if (const int bankN = data::soundBankCount(); bankN > 0) {
+                        static int s_bank = 0, s_snd = 0;
+                        const bool isGame = s.sceneEditFxFogIdx >= sCnt;
+                        if (isGame) {
+                            s_bank = data::soundPresetBank(s.sceneEditFxFogIdx);
+                            s_snd  = s.sceneEditFxFogIdx - sCnt - static_cast<int>(data::soundBank(s_bank).first);
+                        }
+                        s_bank = std::clamp(s_bank, 0, bankN - 1);
+                        int stepBank = 0, stepSnd = 0;
+                        bool play = false;
+                        const float bw = 24.0f * sc, rh = 20.0f * sc, g2 = 2.0f * sc;
+                        char row[72];
+                        if (ueButton(d, ix, cy, bw, rh, sc, "<<", kUeOrange, false, false, ptrInDet, mx, my, clicked, false)) stepBank = -25;
+                        if (ueButton(d, ix + bw + g2, cy, bw, rh, sc, "<", kUeOrange, false, false, ptrInDet, mx, my, clicked, false)) stepBank = -1;
+                        if (ueButton(d, ix + iw - 2.0f * bw - g2, cy, bw, rh, sc, ">", kUeOrange, false, false, ptrInDet, mx, my, clicked, false)) stepBank = 1;
+                        if (ueButton(d, ix + iw - bw, cy, bw, rh, sc, ">>", kUeOrange, false, false, ptrInDet, mx, my, clicked, false)) stepBank = 25;
+                        if (stepBank != 0) { s_bank = (s_bank + stepBank % bankN + bankN) % bankN; s_snd = 0; }
+                        std::snprintf(row, sizeof(row), "Game bank %d / %d", s_bank + 1, bankN);
+                        drawTextCenter(d, ix + iw * 0.5f, cy + 5.0f * sc, 8.6f * sc, isGame || stepBank != 0 ? kUeText : kUeMuted, row);
+                        cy += rh + 3.0f * sc;
+                        const int sndN = std::max(1, static_cast<int>(data::soundBank(s_bank).count));
+                        s_snd = std::clamp(s_snd, 0, sndN - 1);
+                        const float pw = 44.0f * sc;
+                        if (ueButton(d, ix, cy, bw, rh, sc, "<", kUeOrange, false, false, ptrInDet, mx, my, clicked, false)) stepSnd = -1;
+                        if (ueButton(d, ix + iw - bw, cy, bw, rh, sc, ">", kUeOrange, false, false, ptrInDet, mx, my, clicked, false)) stepSnd = 1;
+                        if (ueButton(d, ix + iw - bw - g2 - pw, cy, pw, rh, sc, "Play", kUeOrange, false, false, ptrInDet, mx, my, clicked, false)) play = true;
+                        if (stepSnd != 0) s_snd = (s_snd + stepSnd + sndN) % sndN;
+                        std::snprintf(row, sizeof(row), "Sound %d / %d", s_snd + 1, sndN);
+                        drawTextCenter(d, ix + (bw + iw - bw - g2 - pw) * 0.5f, cy + 5.0f * sc, 8.6f * sc, isGame || stepBank != 0 || stepSnd != 0 ? kUeText : kUeMuted, row);
+                        cy += rh + 4.0f * sc;
+                        if (stepBank != 0 || stepSnd != 0) s.sceneEditFxFogIdx = data::soundPresetOf(s_bank, s_snd);
+                        if (stepBank != 0 || stepSnd != 0 || play) features::scene_creator::soundAudition(s.sceneEditFxFogIdx);
+                    }
+                    ueAxisSlider(d, ix, cy, iw, 21.0f * sc, sc, "R", kUeOrange, &s.sceneEditFxRange, 1.0f, 60.0f, 0.5f, 3.0f, "%.1fm", zDet && g_detailsRow == 8, ptrInDet, mx, my, clicked, ptrInDet, navLeft, navRight, navFast);
+                    cy += 26.0f * sc;
+                    if (ueButton(d, ix, cy, iw, 22.0f * sc, sc, !s.sceneSoundZones ? "Sound Zones: OFF (all zones)" : s.sceneSoundSpatial ? "Sound Zones: ON, from the zone" : "Sound Zones: ON, everywhere", kUeBlue,
+                                 zDet && g_detailsRow == 9, s.sceneSoundZones, ptrInDet, mx, my, clicked, navAccept)) {
+                        // click cycles: from the zone -> everywhere -> off
+                        if (!s.sceneSoundZones) { s.sceneSoundZones = true; s.sceneSoundSpatial = true; }
+                        else if (s.sceneSoundSpatial) s.sceneSoundSpatial = false;
+                        else s.sceneSoundZones = false;
+                    }
+                    cy += 26.0f * sc;
+                    d->drawText(d->user, ix, cy, 8.0f * sc, kUeMuted, sp.sub);
+                    cy += 11.0f * sc;
+                    d->drawText(d->user, ix, cy, 8.0f * sc, kUeMuted, "R radius. Plays while the view is inside. BETA.");
                     cy += 14.0f * sc;
                 }
                 // ---- CONTEXT C4: BETA POST-PROCESS ZONE ----
@@ -3840,6 +4438,7 @@ static bool renderStudioWorkspaceImpl(const NodDrawApi* d, const NodInput* in, c
     // ========================================================================
     // 6. UE5 BOTTOM STATUS BAR (24px — [Content Drawer] + Output Log + Controls)
     // ========================================================================
+    UC::budget::setHold(0u);
     guardPanel(d, "Studio:StatusBar", [&](const NodDrawApi* d) {
         const float sy = H - statusH;
         d->fillRect(d->user, 0.0f, sy, W, statusH, kUeChrome, 0.0f);

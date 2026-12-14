@@ -13,7 +13,7 @@
 
 namespace shades {
 
-inline constexpr const char* kShadesVersion = "2.6.0";
+inline constexpr const char* kShadesVersion = "2.6.5";
 
 enum class ActionId : uint32_t {
     None = 0,
@@ -482,6 +482,10 @@ enum class ActionId : uint32_t {
     SceneBuildingSurveyNear,  // Buildings: sweep the streaming focus 2 km around you to find more buildings
     SceneBuildingSurveyMap,   // Buildings: sweep the whole map (long; cancellable)
     SceneBuildingSurveyStop,  // Buildings: stop a running survey
+    SceneDlcUse,              // Content Browser "DLC" folder: place / go to / search the picked pack item
+    HellWarpSet,              // Teleport: hidden Circles of Hell set in the sky (load guard, returns you if it isn't there)
+    HellWarpRitualSite,       // Teleport: the candle site on the hill where the trip puts you back
+    HellWarpHouse,            // Teleport: Circles of Hell House, Port Gellhorn
     // Settings & Runtime
     CloseStuckUiApps,
     ClearObjectiveBanner,
@@ -1774,7 +1778,15 @@ struct ShadesState {
     int   sceneBuildingCatIdx    = 0;     // category dropdown
     bool  sceneBuildingWithParts = true;  // spawn the pieces that stand on the same spot (details, glass) attached
     float sceneBuildingYaw       = 0.0f;  // extra heading for the next placement, degrees
-
+    // Content Browser "DLC" folder (data/dlc_packs.h)
+    int   sceneDlcPackIdx        = 0;     // which pack (subfolder)
+    int   sceneDlcItemIdx        = 0;     // picked item, index into the pack's item list
+    int   sceneDlcCatIdx         = 0;     // category dropdown (0 = All)
+    bool  sceneHoldStatic        = true;  // static NPCs / animals: reactions off + put back on their mark (Feature Guard can turn it off)
+    int   ownGfxMode             = 0;     // Scene Studio on the own D3D12 renderer (engine/own_gfx): 0 classic overlay, 1 own (session only, never saved)
+    bool  nativeCapture          = false; // Mission capture: record the game's sound / effect / look / map calls (session only, never saved)
+    bool  sceneSoundSpatial      = true;  // Sound zones play from the zone's spot (false = same volume everywhere, the old way)
+    bool  sceneSoundZones        = true;  // placed Sound zones play (BETA; Feature Guard turns this off if the audio calls fault)
     // ---- Settings ----
     bool  lockControlsOpen = true;
     bool  controllerMenuNav = true;

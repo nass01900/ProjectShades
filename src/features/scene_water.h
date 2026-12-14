@@ -22,4 +22,9 @@ bool        waterKitIsEmitter(int idx);  // true = looped particle emitter, fals
 int         waterEmitterCount();
 const char* waterEmitterLabel(int e);
 
+// Looped fire emitters (DLC folder). They follow the water emitters in the same list:
+// preset index = fxPresetCount(2) + waterEmitterCount() + e.
+int         fireEmitterCount();
+const char* fireEmitterLabel(int e);
+
 } // namespace shades::features::scene_creator

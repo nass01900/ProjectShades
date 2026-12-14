@@ -23,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace shvi;
@@ -436,10 +437,51 @@ void logToast(const std::string& msg) {
     writeLine("TOAST", msg.c_str(), false);
 }
 
+// Mission capture (2026-12-13): once a second, every prop / ped / vehicle model within 200 m that this session has
+// not seen yet gets one NEW_OBJ / NEW_PED / NEW_VEH line with where it stood. Raw pool reads only (no script guids,
+// no natives, no hooks), so it is safe to leave on through a whole mission. The first pass only counts what is
+// already there. Effects and sounds are not entities: they do not show up here.
+static void captureNewModels(Vec3 pPos) {
+    static std::unordered_set<uint64_t> s_seen[3];
+    static bool     s_primed = false;
+    static uint64_t s_lastMs = 0;
+    static E::pools::RawEntityInfo s_buf[2048];
+    const uint64_t nowMs = GetTickCount64();
+    if (nowMs - s_lastMs < 1000ULL) return;
+    s_lastMs = nowMs;
+    if (!E::pools::isReady()) return;
+    static const char* const kTag[3] = { "NEW_PED", "NEW_VEH", "NEW_OBJ" };
+    int logged = 0, base = 0;
+    for (int kind = 0; kind < 3; ++kind) {
+        const int n = E::pools::scanRawEntitiesNear(kind, pPos.x, pPos.y, pPos.z, pPos.x, pPos.y, pPos.z, 200.0f, s_buf, 2048);
+        for (int i = 0; i < n; ++i) {
+            const auto& r = s_buf[i];
+            if (r.modelHash64 == 0 || s_seen[kind].count(r.modelHash64)) continue;
+            if (s_primed && logged >= 80) continue;                 // the rest is picked up on the next pass
+            if (s_seen[kind].size() >= 20000) continue;
+            s_seen[kind].insert(r.modelHash64);
+            if (!s_primed) { ++base; continue; }
+            char buf[220]{};
+            std::snprintf(buf, sizeof(buf), "model=0x%016llX name='%s' dist=%.1fm pos=(%.1f,%.1f,%.1f) player=(%.1f,%.1f,%.1f)",
+                static_cast<unsigned long long>(r.modelHash64), kind == 2 ? "" : resolveQuickName(kind == 0 ? 1 : 2, r.modelHash64),
+                std::sqrt(r.dist), r.x, r.y, r.z, pPos.x, pPos.y, pPos.z);
+            writeLine(kTag[kind], buf, false);
+            ++logged;
+        }
+    }
+    if (!s_primed) {
+        s_primed = true;
+        char buf[120]{};
+        std::snprintf(buf, sizeof(buf), "capture on: %d models already around the player (not listed); new ones are logged from now", base);
+        writeLine("NEW_BASE", buf, true);
+    }
+}
+
 void tick(const ShadesState& s, Ped playerPed, Vehicle veh, bool inVeh,
           Vec3 pPos, float pHeadDeg, float tickMs) {
     g_enabledCache.store(s.sessionTelemetryLog, std::memory_order_release);
     if (!s.sessionTelemetryLog || !playerPed.valid()) return;
+    captureNewModels(pPos);
 
     // 1. Edge-triggered F10 Bug-Mark hotkey (skipped if user bound Extra Toggle Key to F10)
     if (s.extraToggleKeyIdx != 6) {

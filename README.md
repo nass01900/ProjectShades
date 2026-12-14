@@ -30,7 +30,7 @@
 
 ## Install
 
-1. **Download** `ShadesMenu-v2.6.0.zip` from the [Releases page](https://github.com/nass01900/ShadesMenu/releases/latest).
+1. **Download** `ShadesMenu-v2.6.5.zip` from the [Releases page](https://github.com/nass01900/ShadesMenu/releases/latest).
 2. **Extract everything** from the zip into your game folder. Keep the `scripts` folder as it is.
 3. **Start the game.** If the menu does not appear, run `ScriptHookVI_Injector.exe` from the same folder.
 4. **Press `F4` or `Insert`** to open the menu. On a controller, hold `RB` and press `D-Pad Left`.
@@ -119,7 +119,7 @@ You need **Visual Studio 2022 Build Tools** (x64 C++) and the **ScriptHookVI SDK
 .\build.ps1 -DebugBuild
 
 # Make the release zip
-.\package_release.ps1 -Version v2.6.0
+.\package_release.ps1 -Version v2.6.5
 ```
 
 - A full build takes several minutes.

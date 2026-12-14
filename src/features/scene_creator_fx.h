@@ -26,6 +26,8 @@ const std::vector<std::string>& envPresetLabels();
 // Scene FX volumes (BETA): preset lists for fxType 1 = Point Light, 2 = Fog Volume
 int fxPresetCount(int fxType);
 const char* fxPresetLabel(int fxType, int idx);
+// Sound zones: play this preset now, as if the view had just entered a zone that uses it (Details panel "Play").
+void soundAudition(int preset);
 
 // Initializes default dropdown entries and scans ShadesScenes\ directory
 void initDefaults();

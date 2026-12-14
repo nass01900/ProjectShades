@@ -23,6 +23,7 @@ struct Hook {
     uintptr_t   detour = 0;
     size_t      len = 0;
     uintptr_t   jccDest = 0;   // installJccTail only: where the prologue's short conditional jump goes
+    size_t      jccLen = 0;    // Jcc-tail hooks: 2 (short Jcc) or 6 (near Jcc, 0F 8x rel32)
     uint8_t     original[32]{};
     uint8_t*    tramp = nullptr;
     bool        installed = false;
@@ -40,6 +41,9 @@ bool install(Hook& h, const char* name, uintptr_t target, const uint8_t* expect,
 bool installJccTail(Hook& h, const char* name, uintptr_t target, const uint8_t* expect, size_t len,
                     void* detour, void* volatile* origOut, const char** err);
 
+// Same again for a prologue whose last instruction is a NEAR conditional jump (0F 80..8F rel32, 6 bytes).
+bool installJccNearTail(Hook& h, const char* name, uintptr_t target, const uint8_t* expect, size_t len,
+                        void* detour, void* volatile* origOut, const char** err);
 // Puts the original bytes back. Returns false (and leaves the bytes alone) if the jump at the target is no
 // longer ours, or game threads could not be paused.
 bool remove(Hook& h);

@@ -12,6 +12,7 @@ extern std::vector<std::string> g_vehLabels;
 extern std::vector<std::string> g_npcLabels;
 extern std::vector<std::string> g_animalLabels;
 extern std::vector<std::string> g_propLabels;
+extern std::vector<uint32_t> g_vehHashes, g_npcHashes, g_animalHashes, g_propHashes;   // model hash per label row (0 = none)
 // Full unfiltered live pools for Character Swap (ALL 2,453 NPCs + ALL 261 Animals!)
 extern std::vector<std::string> g_allNpcLabels;
 extern std::vector<std::string> g_allAnimalLabels;
@@ -48,6 +49,12 @@ int  collectModelsByKeywords(int kind /*0=veh,1=npc,2=animal,3=prop*/, const cha
                              const char* excludeKw, std::vector<std::pair<uint32_t, std::string>>& out);
 bool findModelByKeywords(int kind /*0=veh,1=npc,2=animal,3=prop*/, const char* const* keywords, int kwCount, int fallbackCat, int variantIdx, uint32_t& outHash32, std::string& outLabel);
 bool enqueueSceneSpawn(int kind /*0=veh,1=npc,2=animal,3=prop*/, uint32_t hash32, shvi::Vec3 pos, float headingDeg, int tag, SceneSpawnCb cb);
+// Why the last enqueueSceneSpawn returned false, as the end of a sentence ("" when it has no specific reason).
+const char* lastSceneSpawnRefusal();
+void setSceneSpawnRefusal(const char* text);     // a caller that handles the refusal itself rewords it
+// Object models the game has registered right now (hash32 of each). Returns how many, 0 when the table can't be read.
+int  collectRegisteredProps(std::vector<uint32_t>& out);
+bool isPropRegistered(uint32_t hash32);
 bool enqueuePedSpawnByKey64(uint64_t key64, const std::string& label, shvi::Vec3 pos, float headingDeg, int tag, SceneSpawnCb cb);
 bool enqueueSceneObjectByKey64(uint64_t key64, uint32_t hash32, const std::string& label, shvi::Vec3 pos, float headingDeg, int tag, SceneSpawnCb cb);
 int  getSceneSpawnQueueCount();

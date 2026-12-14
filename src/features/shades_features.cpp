@@ -37,6 +37,8 @@
 #include "features/vehicle_part_guard.h"
 #include "features/save_backup_fx.h"
 #include "features/hash_override_fx.h"
+#include "engine/own_gfx.h"
+#include "features/native_capture_fx.h"
 #include "state.h"
 #include "natives.h"
 #include "engine/native_firewall.h"
@@ -4344,6 +4346,9 @@ void tickFeatures() {
     shades::engine::crash_shield::runSlot(CS::HashOverride, [&]() {
         hash_override::tick(s, snap);
     });
+    // Developer: own D3D12 renderer test (nothing registered or hooked while the option is Off)
+    shades::engine::own_gfx::tick(s.ownGfxMode);
+    native_capture::tick(s.nativeCapture);
 
     // ---- Zero-Lag Session Telemetry, 1 Hz Mission Script Watcher & F10 Bug-Mark ----
     shades::engine::crash_shield::runSlot(CS::Telemetry, [&]() {
@@ -4529,6 +4534,8 @@ void shutdownRestore() {
     SD(phone::shutdown());
     SD(partguard::shutdown());
     SD(hash_override::shutdown());
+    SD(shades::engine::own_gfx::shutdown());
+    SD(native_capture::shutdown());
 #undef SD
     shviClearAllControlLocks();
     if (g_vegSphereHandle != 0) { N::WORLD::REMOVE_VEG_MODIFIER_SPHERE(&g_vegSphereHandle); g_vegSphereHandle = 0; }

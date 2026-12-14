@@ -92,9 +92,10 @@ int clampFrame(int f) { return std::clamp(f, -kMaxFrame, kMaxFrame); }
 
 float wrapNear(float v, float ref) {
     if (!std::isfinite(v) || !std::isfinite(ref)) return v;
-    while (v - ref > 180.0f) v -= 360.0f;
-    while (v - ref < -180.0f) v += 360.0f;
-    return v;
+    // One step, whatever the distance. The old "subtract 360 until close" loops never ended for a very large value
+    // (at 1e9 a float no longer changes when 360 is subtracted), which freezes the script thread for good.
+    const float d = std::remainder(v - ref, 360.0f);
+    return std::isfinite(d) ? ref + d : v;
 }
 
 } // namespace

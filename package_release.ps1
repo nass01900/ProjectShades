@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "v2.6.0",
+    [string]$Version = "v2.6.5",
     [string]$ScriptHookDir = "",
     [switch]$SkipBuild
 )

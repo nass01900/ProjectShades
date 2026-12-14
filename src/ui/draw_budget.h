@@ -25,13 +25,22 @@ namespace shades::ui::core::budget {
 constexpr uint32_t kHostVerts  = 32768;   // ScriptHookVI overlay vertex buffer, per frame, all plugins together
 constexpr uint32_t kHostMargin = 1536;    // left for ScriptHookVI's own drawing and other plugins
 constexpr uint32_t kTopReserve = 6144;    // popups / modal / tooltips / pointer
+constexpr uint32_t kOwnVerts      = 240000;   // own renderer (engine/own_gfx): its buffer holds 262144 vertices
+constexpr uint32_t kOwnTopReserve = 40000;
 
 // Wraps `host` for this frame and returns the API every panel should draw with. Call once per UI frame.
-const NodDrawApi* begin(const NodDrawApi* host, float screenW, float screenH);
+// unlimited = `host` is the own renderer's API: the ScriptHookVI cap does not apply.
+const NodDrawApi* begin(const NodDrawApi* host, float screenW, float screenH, bool unlimited = false);
 // From here on the frame may use the top reserve (call right before drawing popups / the modal / the overlay).
 void enterTopLayer();
 // Ends the frame: stats for the next frame + the throttled UI-BUDGET log line.
 void end();
+
+// Keeps `verts` free for panels that are drawn later in this frame (0 = off). Without it the panel drawn last
+// pays for a heavy panel drawn before it: the Studio's Details column vanished behind the Content Browser.
+void     setHold(uint32_t verts);
+uint32_t room();                  // vertices the current layer can still draw (after the hold)
+uint32_t lastPanelVerts(const char* name);   // what this panel used last frame (0 = not drawn)
 
 uint32_t used();                  // vertices sent to the host so far this frame
 void     notePanel(const char* staticName, uint32_t verts);   // per-panel use (name must be a string literal)

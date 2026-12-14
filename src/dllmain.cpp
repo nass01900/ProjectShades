@@ -11,6 +11,8 @@
 #include "features/vehicle_part_guard.h"
 #include "features/bone_scaler_fx.h"
 #include "features/hash_override_fx.h"
+#include "engine/own_gfx.h"
+#include "features/native_capture_fx.h"
 
 #include <windows.h>
 #include <atomic>
@@ -136,6 +138,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             shades::features::bone_scaler::emergencyUnhook();
             shades::features::partguard::emergencyUnhook();
             shades::features::hash_override::emergencyUnhook();
+            shades::engine::own_gfx::emergencyStop();
+            shades::features::native_capture::emergencyUnhook();
             shades::engine::crash_shield::uninstall();
             scriptUnregister(hModule);
         }

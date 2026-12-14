@@ -31,6 +31,8 @@ std::vector<std::string> g_vehLabels    = { "(Scanning live vehicle pool...)" };
 std::vector<std::string> g_npcLabels    = { "(Scanning live NPC pool...)" };
 std::vector<std::string> g_animalLabels = { "(Scanning live animal pool...)" };
 std::vector<std::string> g_propLabels   = { "(Scanning live prop pool...)" };
+// Model hash of each label above (0 = placeholder row). Swapped together with the labels under g_mutex.
+std::vector<uint32_t> g_vehHashes, g_npcHashes, g_animalHashes, g_propHashes;
 std::vector<std::string> g_allNpcLabels    = { "(Scanning 2,400+ live NPCs...)" };
 std::vector<std::string> g_allAnimalLabels = { "(Scanning 260+ live Animals...)" };
 
@@ -805,9 +807,12 @@ static void rebuildFilteredCategory(int which, int catIdx, int& modelIdxRef) {
                 else         tmp.push_back(r.label);
             }
         }
-        if (tmp.empty()) tmp.push_back("(No vehicles in this category)");
+        std::vector<uint32_t> tmpH;
+        tmpH.reserve(g_filtVehs.size());
+        for (const auto& r : g_filtVehs) tmpH.push_back(r.hash32);
+        if (tmp.empty()) { tmp.push_back("(No vehicles in this category)"); tmpH.assign(1, 0u); }
         if (modelIdxRef >= (int)tmp.size()) modelIdxRef = 0;
-        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_vehLabels = std::move(tmp); }
+        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_vehLabels = std::move(tmp); g_vehHashes = std::move(tmpH); }
         g_curVehCat = ci;
     } else if (which == 1) {
         g_filtNpcs.clear();
@@ -819,9 +824,12 @@ static void rebuildFilteredCategory(int which, int catIdx, int& modelIdxRef) {
                 tmp.push_back(r.label);
             }
         }
-        if (tmp.empty()) tmp.push_back("(No NPCs in this category)");
+        std::vector<uint32_t> tmpH;
+        tmpH.reserve(g_filtNpcs.size());
+        for (const auto& r : g_filtNpcs) tmpH.push_back(r.hash32);
+        if (tmp.empty()) { tmp.push_back("(No NPCs in this category)"); tmpH.assign(1, 0u); }
         if (modelIdxRef >= (int)tmp.size()) modelIdxRef = 0;
-        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_npcLabels = std::move(tmp); }
+        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_npcLabels = std::move(tmp); g_npcHashes = std::move(tmpH); }
         g_curNpcCat = ci;
     } else if (which == 2) {
         g_filtAnimals.clear();
@@ -833,9 +841,12 @@ static void rebuildFilteredCategory(int which, int catIdx, int& modelIdxRef) {
                 tmp.push_back(r.label);
             }
         }
-        if (tmp.empty()) tmp.push_back("(No animals in this category)");
+        std::vector<uint32_t> tmpH;
+        tmpH.reserve(g_filtAnimals.size());
+        for (const auto& r : g_filtAnimals) tmpH.push_back(r.hash32);
+        if (tmp.empty()) { tmp.push_back("(No animals in this category)"); tmpH.assign(1, 0u); }
         if (modelIdxRef >= (int)tmp.size()) modelIdxRef = 0;
-        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_animalLabels = std::move(tmp); }
+        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_animalLabels = std::move(tmp); g_animalHashes = std::move(tmpH); }
         g_curAnimalCat = ci;
     } else if (which == 3) {
         g_filtProps.clear();
@@ -850,9 +861,12 @@ static void rebuildFilteredCategory(int which, int catIdx, int& modelIdxRef) {
                 tmp.push_back(r.label);
             }
         }
-        if (tmp.empty()) tmp.push_back("(No props in this category)");
+        std::vector<uint32_t> tmpH;
+        tmpH.reserve(g_filtProps.size());
+        for (const auto& r : g_filtProps) tmpH.push_back(r.hash32);
+        if (tmp.empty()) { tmp.push_back("(No props in this category)"); tmpH.assign(1, 0u); }
         if (modelIdxRef >= (int)tmp.size()) modelIdxRef = 0;
-        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_propLabels = std::move(tmp); }
+        { std::lock_guard<std::recursive_mutex> lk(g_mutex); g_propLabels = std::move(tmp); g_propHashes = std::move(tmpH); }
         g_curPropCat = ci;
     }
 }
@@ -2112,15 +2126,128 @@ int collectModelsByKeywords(int kind, const char* const* keywords, int kwCount,
     return added;
 }
 
+// ---- Late models ("prefabs that can't be spawned") ----
+// The model lists are read once, shortly after the menu loads. The game registers more models later: a prefab or a
+// mission character only gets its entry when the map section / mission that owns it loads. Those were refused
+// forever ("isn't available in this area or session"). On a miss the pool is now read again for that one model.
+// Nothing is forced: it is only queued when the game has the model registered AND has a file slot for it, which is
+// the same condition every other spawn here already meets.
+struct LateModel { bool found = false; uint64_t key64 = 0; uint32_t packed = 0; uint8_t type = 0; };
+static char g_sceneRefusal[160] = "";
+
+static LateModel probeModelByHash(uintptr_t poolRva, uint32_t expectedElemSz, uint32_t hash32) {
+    LateModel out;
+    const uintptr_t base = E::mainModule().base;
+    uintptr_t pool = 0, elements = 0, flagsArr = 0;
+    uint32_t elemSize = 0, capacity = 0, validMask = 0;
+    if (!base || !E::safeRead<uintptr_t>(base + poolRva, pool) || pool < 0x10000ULL) return out;
+    if (!E::safeRead<uintptr_t>(pool + 0x00, elements) || elements < 0x10000ULL) return out;
+    if (!E::safeRead<uint32_t>(pool + 0x08, elemSize) || elemSize != expectedElemSz) return out;
+    if (!E::safeRead<uint32_t>(pool + 0x0C, capacity) || capacity == 0 || capacity > 0x40000u) return out;
+    if (!E::safeRead<uintptr_t>(pool + 0x28, flagsArr) || flagsArr < 0x10000ULL) return out;
+    if (!E::safeRead<uint32_t>(pool + 0x30, validMask) || validMask == 0) return out;
+    for (uint32_t i = 0; i < capacity; ++i) {
+        uint32_t fl = 0, h = 0;
+        if (!E::safeRead<uint32_t>(flagsArr + i * 4, fl)) return out;
+        if ((fl & validMask) != validMask) continue;
+        const uintptr_t mi = elements + static_cast<uintptr_t>(i) * static_cast<uintptr_t>(elemSize);
+        if (!E::safeRead<uint32_t>(mi + 0x68, h) || h != hash32) continue;
+        if (!E::safeRead<uint32_t>(mi + 0x5C, out.packed)) continue;
+        if (!E::safeRead<uint64_t>(mi + 0x60, out.key64) || out.key64 == 0) continue;
+        if (!E::safeRead<uint8_t>(mi + 0x99, out.type)) continue;
+        out.type &= 0x07u;
+        out.found = true;
+        return out;
+    }
+    return out;
+}
+
+const char* lastSceneSpawnRefusal() { return g_sceneRefusal; }
+void setSceneSpawnRefusal(const char* text) { std::snprintf(g_sceneRefusal, sizeof(g_sceneRefusal), "%s", text ? text : ""); }
+
+bool isPropRegistered(uint32_t hash32) { return hash32 != 0u && probeModelByHash(kObjPoolRva, 0x0C0, hash32).found; }
+
+int collectRegisteredProps(std::vector<uint32_t>& out) {
+    out.clear();
+    const uintptr_t base = E::mainModule().base;
+    uintptr_t pool = 0, elements = 0, flagsArr = 0;
+    uint32_t elemSize = 0, capacity = 0, validMask = 0;
+    if (!base || !E::safeRead<uintptr_t>(base + kObjPoolRva, pool) || pool < 0x10000ULL) return 0;
+    if (!E::safeRead<uintptr_t>(pool + 0x00, elements) || elements < 0x10000ULL) return 0;
+    if (!E::safeRead<uint32_t>(pool + 0x08, elemSize) || elemSize != 0x0C0u) return 0;
+    if (!E::safeRead<uint32_t>(pool + 0x0C, capacity) || capacity == 0 || capacity > 0x40000u) return 0;
+    if (!E::safeRead<uintptr_t>(pool + 0x28, flagsArr) || flagsArr < 0x10000ULL) return 0;
+    if (!E::safeRead<uint32_t>(pool + 0x30, validMask) || validMask == 0) return 0;
+    static std::vector<uint32_t> flags;
+    flags.resize(capacity);
+    if (!E::safeReadBytes(flagsArr, flags.data(), static_cast<size_t>(capacity) * sizeof(uint32_t))) return 0;
+    out.reserve(capacity);
+    for (uint32_t i = 0; i < capacity; ++i) {
+        if ((flags[i] & validMask) != validMask) continue;
+        uint32_t h = 0;
+        if (E::safeRead<uint32_t>(elements + static_cast<uintptr_t>(i) * 0x0C0u + 0x68, h) && h != 0u) out.push_back(h);
+    }
+    return static_cast<int>(out.size());
+}
+
+// kind 1/2/3 only. true = `rec` is filled and safe to queue.
+static bool findLateModel(int kind, uint32_t hash32, ModelRec& rec) {
+    const bool isObj = (kind == 3);
+    const uint8_t wantType = isObj ? 1u : 6u;
+    const LateModel lm = isObj ? probeModelByHash(kObjPoolRva, 0x0C0, hash32) : probeModelByHash(kPedPoolRva, 0x2A0, hash32);
+    char lbuf[200]{};
+    if (!lm.found) {
+        std::snprintf(g_sceneRefusal, sizeof(g_sceneRefusal), "the game has not loaded its definition here: it belongs to a map area or mission that isn't loaded");
+        std::snprintf(lbuf, sizeof(lbuf), "[ShadesMenu] Spawner: late model 0x%08X (kind %d) is not registered in the game right now", hash32, kind);
+        shviLog(lbuf);
+        return false;
+    }
+    std::snprintf(lbuf, sizeof(lbuf), "[ShadesMenu] Spawner: late model 0x%08X (kind %d) found: key=0x%llX packed=0x%08X type=%u",
+                  hash32, kind, static_cast<unsigned long long>(lm.key64), lm.packed, lm.type);
+    shviLog(lbuf);
+    if (lm.type != wantType) {
+        std::snprintf(g_sceneRefusal, sizeof(g_sceneRefusal), "it is a different kind of model (type %u), which can't be placed as a %s", lm.type, isObj ? "prop" : "character");
+        return false;
+    }
+    if ((lm.packed & 0x3FFFFFu) == 0x3FFFFFu) {
+        std::snprintf(g_sceneRefusal, sizeof(g_sceneRefusal), "the game knows it but has no model file for it loaded");
+        return false;
+    }
+    rec = ModelRec{};
+    rec.key64 = lm.key64;
+    rec.hash32 = hash32;
+    rec.packed = lm.packed;
+    char hexBuf[32];
+    std::snprintf(hexBuf, sizeof(hexBuf), "%s 0x%08X", isObj ? "Prop" : (kind == 2 ? "Animal" : "NPC"), hash32);
+    rec.label = hexBuf;
+    if (isObj) g_allObjHashToKey[hash32] = { lm.key64, lm.packed };
+    return true;
+}
+
 bool enqueueSceneSpawn(int kind, uint32_t hash32, Vec3 pos, float headingDeg, int tag, SceneSpawnCb cb) {
-    if (g_sceneQueue.size() >= 64) return false;
+    g_sceneRefusal[0] = '\0';
+    if (g_sceneQueue.size() >= 64) { std::snprintf(g_sceneRefusal, sizeof(g_sceneRefusal), "too many spawns are waiting, try again in a moment"); return false; }
     const auto& pool = (kind == 0) ? g_allVehs
                      : (kind == 1) ? g_allNpcs
                      : (kind == 2) ? g_allAnimals
                                    : g_allProps;
+    // Props: the game drops a prop model's entry again when the map area that uses it unloads, and gives it another
+    // file slot when it comes back. The key and slot read at menu load are then stale (the request went nowhere and
+    // the spawn timed out). So every prop request reads the live table: gone = refused, found = fresh key and slot.
+    LateModel liveProp;
+    if (kind == 3) {
+        liveProp = probeModelByHash(kObjPoolRva, 0x0C0, hash32);
+        if (!liveProp.found) {
+            g_allObjHashToKey.erase(hash32);
+            std::snprintf(g_sceneRefusal, sizeof(g_sceneRefusal), "the game has not loaded its definition here: it belongs to a map area or mission that isn't loaded");
+            return false;
+        }
+    }
     for (const auto& r : pool) {
         if (r.hash32 == hash32) {
-            g_sceneQueue.push_back(SceneSpawnRequest{ kind, r, pos, headingDeg, tag, cb });
+            ModelRec fresh = r;
+            if (kind == 3) { fresh.key64 = liveProp.key64; fresh.packed = liveProp.packed; }
+            g_sceneQueue.push_back(SceneSpawnRequest{ kind, std::move(fresh), pos, headingDeg, tag, cb });
             return true;
         }
     }
@@ -2129,9 +2256,9 @@ bool enqueueSceneSpawn(int kind, uint32_t hash32, Vec3 pos, float headingDeg, in
         auto itObj = g_allObjHashToKey.find(hash32);
         if (itObj != g_allObjHashToKey.end()) {
             ModelRec rec{};
-            rec.key64  = itObj->second.first;
+            rec.key64  = liveProp.key64;      // live values (see above), not the ones cached at menu load
             rec.hash32 = hash32;
-            rec.packed = itObj->second.second;
+            rec.packed = liveProp.packed;
             char hexBuf[32];
             std::snprintf(hexBuf, sizeof(hexBuf), "Prop 0x%08X", hash32);
             rec.label = hexBuf;
@@ -2139,7 +2266,17 @@ bool enqueueSceneSpawn(int kind, uint32_t hash32, Vec3 pos, float headingDeg, in
             return true;
         }
         // Do NOT silently spawn a random unrelated prop (pool[0]) if this interior/region .ytyp isn't resident!
-        return false;
+    }
+    // Registered after the lists were read? (prefabs, mission characters)
+    if (kind >= 1 && kind <= 3) {
+        // A character asked for as an animal (or the other way round) is a plain miss: callers try both kinds.
+        const auto& other = (kind == 1) ? g_allAnimals : g_allNpcs;
+        if (kind != 3) for (const auto& r : other) if (r.hash32 == hash32) return false;
+        ModelRec late{};
+        if (findLateModel(kind, hash32, late)) {
+            g_sceneQueue.push_back(SceneSpawnRequest{ kind, std::move(late), pos, headingDeg, tag, cb });
+            return true;
+        }
     }
     // Do NOT silently fall back to pool[0] — callers (like CharSwapCloneSelf) rely on false to try other pools!
     return false;
