@@ -17,7 +17,7 @@
 
 **A free mod menu for GTA VI.** Spawn anything, change your character, tune cars, control the weather,<br>and build and film your own scenes, all from one menu inside the game.
 
-[Install](#install) &nbsp;·&nbsp; [Controls](#controls) &nbsp;·&nbsp; [What you can do](#what-you-can-do) &nbsp;·&nbsp; [What's new](#whats-new-in-26) &nbsp;·&nbsp; [Help](#if-something-goes-wrong) &nbsp;·&nbsp; [Report a bug](https://vice-city.fun/report) &nbsp;·&nbsp; [Licence](#can-i-use-the-code)
+[Install](#install) &nbsp;·&nbsp; [Shades launcher](#the-shades-launcher-new) &nbsp;·&nbsp; [What's changing](#whats-changing) &nbsp;·&nbsp; [Controls](#controls) &nbsp;·&nbsp; [What you can do](#what-you-can-do) &nbsp;·&nbsp; [What's new](#whats-new-in-265) &nbsp;·&nbsp; [Help](#if-something-goes-wrong) &nbsp;·&nbsp; [Report a bug](https://vice-city.fun/report) &nbsp;·&nbsp; [Licence](#can-i-use-the-code)
 
 </div>
 
@@ -30,6 +30,11 @@
 
 ## Install
 
+There are two ways to get Shades Menu:
+
+- **The easy way: the Shades launcher (new, pre-release).** Download `Shades-v2.7.0.zip` from the [Releases page](https://github.com/nass01900/ShadesMenu/releases), extract it into a folder of its own and start `Shades.exe`. The menu is already inside and updates itself. [More about the launcher](#the-shades-launcher-new).
+- **Just the menu:** follow the steps below.
+
 1. **Download** `ShadesMenu-v2.6.5.zip` from the [Releases page](https://github.com/nass01900/ShadesMenu/releases/latest).
 2. **Extract everything** from the zip into your game folder. Keep the `scripts` folder as it is.
 3. **Start the game.** If the menu does not appear, run `ScriptHookVI_Injector.exe` from the same folder.
@@ -38,6 +43,32 @@
 Everything you need is in the zip. There is nothing else to download.
 
 **Updating from an older version?** Extract the new zip over the old files and let it replace them. Your settings and saved scenes are kept.
+
+## The Shades launcher (new)
+
+**One app for everything you mod GTA VI with.** Shades starts the game for you, loads your mods, keeps Shades Menu up to date and looks after your saves, all from one window, without changing your game files.
+
+- **Press Play and go.** Shades checks your setup first and tells you in plain words if something is missing.
+- **Runtimes included.** larp and VODKA come with it. Switch with one click, update them safely, and roll back if an update misbehaves.
+- **Mods and profiles.** Import mods from a folder or zip, switch them on and off, make profiles like "Story" or "Cars", and see conflicts before you play.
+- **Mod Hub.** Browse and install community mods from [vice-city.fun](https://vice-city.fun) inside the app. Sign in (optional) to comment, upvote and upload your own.
+- **Libraries handled for you.** If a mod needs VISE or ViceHook, Shades gets it.
+- **Shades Menu built in**, with a **Mods** tab in the game that lists everything running and how to open it.
+- **Multiplayer (SixM).** See the server list and join in one click. Your real saves stay safe: you choose which save to bring along.
+- **Saves.** Every save with its mission name and completion %, one-click backups, restore, and "start the game with this save".
+- **Updates itself** and Shades Menu.
+
+Shades 2.7.0 is a **pre-release**: it works, but it has not been tested on many PCs yet. Grab it from the [Releases page](https://github.com/nass01900/ShadesMenu/releases) and tell us how it goes.
+
+## What's changing
+
+From now on, **the Shades launcher is the main way to get Shades Menu.**
+
+- **In the launcher, you get every update as soon as it's ready.** Fixes and new features arrive in Shades first, and Shades installs them for you in one click. No downloading zips, no copying files.
+- **The standalone menu zip continues, but less often.** `ShadesMenu-vX.zip` with ScriptHookVI will still be released here for people who only want the menu, but as bigger drops that bundle several updates together.
+- **Nothing is taken away.** The menu is the same either way, and your settings and scenes carry over when you switch to the launcher.
+
+**In short:** want the newest things first? Use the launcher. Happy with just the menu? Keep using the zip, and update when a new drop comes out.
 
 ## Controls
 
@@ -79,7 +110,15 @@ Everything you need is in the zip. There is nothing else to download.
 - **Your save is broken.** The menu copies your saves automatically while you play. Look in the `save_backups` folder next to your game's saves.
 - **You want to report a bug.** Press `F10` in the game when it happens, then fill in the form at [vice-city.fun/report](https://vice-city.fun/report) and say what you were doing just before. If you can share the `ShadesScene.log` file from your game folder, [open a GitHub issue](https://github.com/nass01900/ShadesMenu/issues) instead and attach it there.
 
-## What's new in 2.6
+## What's new in 2.6.5
+
+- **Menu sounds:** soft clicks and chimes as you use the menu. Four sets to choose from, or use your own sounds.
+- **Mods tab:** every mod you're running in one list, with how to open each one, and a warning when two menus share a key.
+- **VISE Trainer addon:** VISE's trainer opens from World > Addons and no longer pops up on its own.
+- **Scene Studio:** a rebuilt Content Browser with search and Favorites, sound zones, props from anywhere on the map, and NPCs that stay on their mark.
+- **First DLC pack:** props, characters and fire effects from the Circles of Hell mission, plus warps to its locations.
+
+**Also in 2.6:**
 
 - Real body shaping for Jason and Lucia, a second wardrobe, and "wear their look".
 - A proper mod shop for vehicles.
@@ -123,7 +162,7 @@ You need **Visual Studio 2022 Build Tools** (x64 C++) and the **ScriptHookVI SDK
 ```
 
 - A full build takes several minutes.
-- `addons\build_addons.ps1` builds the Heavy Weight addon into its own DLL. `build.ps1` runs it for you.
+- `addons\build_addons.ps1` builds the addons (Heavy Weight, VISE Trainer) into their own DLLs. `build.ps1` runs it for you. `addons\vise-trainer\test\run_test.ps1` tests the VISE Trainer off-game.
 - `tools\build_shades_data.py` builds the data packs from the `vi-data` datasets.
 - Lua 5.4 is included in `third_party\lua` and is compiled as part of the build.
 
@@ -137,7 +176,7 @@ You need **Visual Studio 2022 Build Tools** (x64 C++) and the **ScriptHookVI SDK
 - **Kerosene** by ACDevkit and contributors: several body, wardrobe, police vehicle and teleport features are ported from it, and addons use its addon format.
 - **Heavy Weight** by sweetbellly, included as an addon.
 - **Lua** by Lua.org, PUC-Rio.
-- **SixM**, **VISE**, **ViceHook**, **Pocket-iOS for GTA VI**, **rage.tools**, **GTA VI NativeDB** and **gtadb.org** for research, ideas and data.
+- **SixM**, **VISE**, **ViceHook**, **Pocket-iOS for GTA VI**, **rage.tools**, **GTA VI NativeDB** and **gtadb.org** for research, ideas and data. The VISE Trainer addon opens VISE's own trainer (VISE by letilav0, MIT); it ships none of VISE's code.
 
 Full details and licence texts are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
