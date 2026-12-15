@@ -32,7 +32,7 @@
 
 ## Which one do I want?
 
-| | **Shades Launcher** &nbsp;`2.7.2` | **Shades Menu** &nbsp;`2.6.5` |
+| | **Shades Launcher** &nbsp;`2.7.3` | **Shades Menu** &nbsp;`2.6.5` |
 |---|---|---|
 | **What it is** | A desktop app that starts GTA VI for you and manages everything around it | A mod menu you open inside the game |
 | **What you get** | Runtimes, Mod Hub, mods and profiles, SixM multiplayer, saves, updates. **Shades Menu is included.** | Your character, vehicles, weapons, the world, the Scene Studio, Lua scripts and addons |
@@ -56,8 +56,15 @@ Both buttons always download the newest version. The files ending in `-updates.z
 <img src="assets/card-multiplayer.svg" width="49.5%" alt="Multiplayer: SixM server list with search and filters; join a server with one click; join buttons on the website open Shades; SixM installed and kept up to date; bring the save you pick; autosave off on servers"> <img src="assets/card-saves.svg" width="49.5%" alt="Saves: every save with mission name and completion; Find and Preserve, a safe copy per day; restore any copy; Shades Menu's auto-backups listed; pick the save the game starts with; reminders to back up">
 </p>
 
-### What's new in Shades Launcher 2.7.2
-Shades Launcher 2.7.2 is the biggest change in how Project Shades is delivered. Compared with the standalone Shades Menu 2.6.5 release, the launcher is not just a shortcut to the menu—it is a complete place to prepare, launch and manage a modded game.
+### What's new in Shades Launcher 2.7.3
+- **Update all:** Shades, Shades Menu and now **ShadesCore** update themselves; when more than one update is out, one click installs them all.
+- **My profile:** sign in and see your vice-city.fun profile in Shades (banner, picture, bio, stats) with your **Mods, Scenes and Photos** in tabs, newest first. **Pin up to three** posts per tab; pins show on your public vice-city.fun page too, which now lists your mods as well.
+- **Runtime settings on Home** and **Recommended for your PC:** your runtime's own game and launch options in Shades, with settings suggested for your graphics card and screen.
+- **VODKA starts straight from Shades** with VODKA's own settings, shaders are prepared before the game starts, and ViceHook plugins run on ShadesCore under VODKA.
+- **ShadesCore 0.3.1:** mods are never edited; ShadesCore runs the original files.
+
+### Shades Launcher 2.7
+Shades Launcher 2.7 is the biggest change in how Project Shades is delivered. Compared with the standalone Shades Menu 2.6.5 release, the launcher is not just a shortcut to the menu—it is a complete place to prepare, launch and manage a modded game.
 
 - **Everything starts from one app:** choose a profile, check the setup and launch GTA VI with one Play button.
 - **Runtime management:** install and switch between larp and VODKA, browse ranked community builds, install older or newer releases, verify SHA-256 downloads and roll back updates.
@@ -123,7 +130,7 @@ Some mods need a library to run. Shades sorts that out for you.
 - **Shades Menu 2.6.5** with ScriptHookVI, set up and started with the game. Its **Mods** tab shows everything that's running and how to open each mod.
 - **ShadesCore:** runs **ViceHook** and **ScriptHookVI** plugins beside each other and contains plugin faults where possible, so one crashing plugin is less likely to take down the whole setup.
 - **ShadesLoader:** handles the mods you selected for the active profile and hands them to the game while it runs.
-- **Self-updating:** Shades checks for new versions of itself and Shades Menu when it starts, and updates in one click. Your settings, mods, profiles and saves stay.
+- **Self-updating:** Shades checks for new versions of itself, Shades Menu and ShadesCore when it starts, and updates them all in one click. Your settings, mods, profiles and saves stay.
 
 ### Install the launcher
 1. Download **[`Shades.zip`](https://github.com/nass01900/ProjectShades/releases/latest/download/Shades.zip)** (the newest launcher, everything included).
