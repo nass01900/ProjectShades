@@ -1,5 +1,40 @@
 # Changelog
 
+## v2.7.2 — 2026-12-15
+
+The current full Project Shades release, built around the new Shades Launcher.
+
+### Mod Hub updates
+- Installed Hub mods are checked at startup and once an hour.
+- Linked GitHub releases are also discovered, even if they have not reached the Hub yet.
+- The launcher shows **Update** or **Update all** and preserves each mod's profile position and approved plugin permissions.
+- Downloads are verified with their published SHA-256 when available.
+
+### Account and creator tools
+- Sign in with GitHub, then comment and upvote from inside Shades.
+- Mod creators can prepare an upload, submit it for review and manage published versions and pictures.
+- GitHub-linked projects can publish future releases automatically.
+
+## v2.7.1 — 2026-12-14
+
+The first public creator and account update for Shades.
+
+- Added a Creator page for making, uploading and managing mods.
+- Added GitHub sign-in. Existing vice-city.fun accounts are matched by verified email.
+- Added Mod Hub photos, in-launcher comments and upvotes, and a review workflow for uploaded mods.
+- Added GitHub-linked mod releases and an immediate **Check GitHub now** action.
+
+## v2.7.0 — 2026-12-14
+
+The first launcher-led release of Project Shades.
+
+- Added one-button game launching with preflight checks for the game folder, runtime, loader and menu.
+- Bundled larp and VODKA runtime options, runtime release browsing and SHA-256-checked updates.
+- Added Mod Hub browsing and installation, mod imports, profiles, dependency handling and conflict checks.
+- Added SixM server browsing and joining, save preservation and restore tools.
+- Bundled Shades Menu 2.6.5, ScriptHookVI, ShadesCore and ShadesLoader.
+- Added launcher, menu and runtime update handling.
+
 ## v2.6.5 — 2026-12-14
 
 A Scene Studio update: a rebuilt Content Browser, a faster renderer for the Studio, sound zones and a first DLC pack.

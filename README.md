@@ -42,6 +42,8 @@
 
 Both buttons always download the newest version. The files ending in `-updates.zip` on the [Releases page](https://github.com/nass01900/ProjectShades/releases) are for Shades' own one-click updates: you don't need them.
 
+**New to Project Shades? Start with Shades Launcher.** It checks the setup, manages the mods and opens GTA VI for you. Use the standalone menu only if you already manage runtimes and ScriptHookVI yourself.
+
 <img src="assets/divider.svg" width="100%" alt="">
 
 ## Shades Launcher
@@ -60,6 +62,8 @@ Shades Launcher 2.7.2 is the biggest change in how Project Shades is delivered. 
 - **Everything starts from one app:** choose a profile, check the setup and launch GTA VI with one Play button.
 - **Runtime management:** install and switch between larp and VODKA, browse ranked community builds, install older or newer releases, verify SHA-256 downloads and roll back updates.
 - **One place for mods:** browse the vice-city.fun Mod Hub, install with one click, import folders or ZIPs, reorder overrides, manage dependencies and create profiles.
+- **Automatic mod updates:** Shades checks installed Mod Hub mods at startup and once an hour. It also watches linked GitHub releases and offers **Update** or **Update all** when a newer version is available.
+- **Creator and account tools:** sign in with GitHub, upload mods for review, manage your published mods, and receive comments and upvotes inside Shades.
 - **Safer launch checks:** the launcher checks the game folder, runtime, loader and menu before play and explains missing or conflicting setup in plain language.
 - **SixM multiplayer:** find servers, filter and search the list, join with one click and bring a chosen save.
 - **Save management:** view every save, preserve clean copies, restore backups and choose which save the game starts with.
@@ -76,7 +80,7 @@ The standalone Shades Menu 2.6.5 remains available for people who already manage
 - **After every session** you get a short summary: what was loaded, and any errors. The **Logs** page shows the launcher's, the loader's, the runtime's and the menu's logs side by side, refreshing live.
 
 ### Runtimes
-A runtime is the program that runs GTA VI on your PC. Shades comes with two and keeps them up to date.
+A **runtime** is the compatible game/mod environment that runs GTA VI on your PC. Shades comes with two and keeps them up to date.
 - **larp** and **VODKA** are included. Switch between them in one click.
 - **Build library:** a list of runtime builds from around the community, **ranked by BuildWatch** and kept current. Add any of them to your runtimes with one click.
 - **Every release of every runtime**, compared with what you have installed. Install, update or go back to an older one in one click.
@@ -88,14 +92,14 @@ A runtime is the program that runs GTA VI on your PC. Shades comes with two and 
 - **"Install with Shades" buttons** on vice-city.fun open straight in the launcher.
 - **Dependencies handled:** if a mod needs another mod or a library, Shades finds it and installs it with the mod.
 - **Your account (optional):** sign in with your vice-city.fun account to **comment**, **upvote** and **upload your own mods**. Every upload is reviewed before it shows in the Hub. Everything else works without an account.
-- **New versions** of your installed mods are offered when they come out.
+- **New versions offered:** Shades checks installed mods automatically and also watches linked GitHub releases, so updates can appear before they reach the Hub.
 
 ### Mods and profiles
 - **Import any mod** from a folder or a zip. Shades shows you what it found before anything is copied, and the original stays where it is.
 - **Switch mods on and off** with one click. **Drag** them into the order you want: when two mods change the same file, the one higher up wins.
 - **Conflicts** are listed before you press Play, so you know which mod is overriding which.
 - **Profiles:** make as many mod lists as you like ("Story", "Cars", "Chaos", ...) and switch between them. **Vanilla** plays with nothing loaded.
-- **Safety first:** a mod that runs its own programs inside the game only does so when you allow it.
+- **Safety first:** a mod that runs its own programs inside the game is not enabled without your permission.
 
 ### Libraries
 Some mods need a library to run. Shades sorts that out for you.
@@ -117,8 +121,8 @@ Some mods need a library to run. Shades sorts that out for you.
 
 ### Also inside
 - **Shades Menu 2.6.5** with ScriptHookVI, set up and started with the game. Its **Mods** tab shows everything that's running and how to open each mod.
-- **ShadesCore:** runs **ViceHook** and **ScriptHookVI** plugins side by side, each in its own safe space, so one crashing plugin doesn't take the others down.
-- **ShadesLoader:** the small file that hands your mods to the game.
+- **ShadesCore:** runs **ViceHook** and **ScriptHookVI** plugins beside each other and contains plugin faults where possible, so one crashing plugin is less likely to take down the whole setup.
+- **ShadesLoader:** handles the mods you selected for the active profile and hands them to the game while it runs.
 - **Self-updating:** Shades checks for new versions of itself and Shades Menu when it starts, and updates in one click. Your settings, mods, profiles and saves stay.
 
 ### Install the launcher
