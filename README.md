@@ -32,7 +32,7 @@
 
 ## Which one do I want?
 
-| | **Shades Launcher** &nbsp;`2.7.1` | **Shades Menu** &nbsp;`2.6.5` |
+| | **Shades Launcher** &nbsp;`2.7.2` | **Shades Menu** &nbsp;`2.6.5` |
 |---|---|---|
 | **What it is** | A desktop app that starts GTA VI for you and manages everything around it | A mod menu you open inside the game |
 | **What you get** | Runtimes, Mod Hub, mods and profiles, SixM multiplayer, saves, updates. **Shades Menu is included.** | Your character, vehicles, weapons, the world, the Scene Studio, Lua scripts and addons |
