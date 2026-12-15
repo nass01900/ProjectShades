@@ -54,6 +54,20 @@ Both buttons always download the newest version. The files ending in `-updates.z
 <img src="assets/card-multiplayer.svg" width="49.5%" alt="Multiplayer: SixM server list with search and filters; join a server with one click; join buttons on the website open Shades; SixM installed and kept up to date; bring the save you pick; autosave off on servers"> <img src="assets/card-saves.svg" width="49.5%" alt="Saves: every save with mission name and completion; Find and Preserve, a safe copy per day; restore any copy; Shades Menu's auto-backups listed; pick the save the game starts with; reminders to back up">
 </p>
 
+### What's new in Shades Launcher 2.7.2
+Shades Launcher 2.7.2 is the biggest change in how Project Shades is delivered. Compared with the standalone Shades Menu 2.6.5 release, the launcher is not just a shortcut to the menu—it is a complete place to prepare, launch and manage a modded game.
+
+- **Everything starts from one app:** choose a profile, check the setup and launch GTA VI with one Play button.
+- **Runtime management:** install and switch between larp and VODKA, browse ranked community builds, install older or newer releases, verify SHA-256 downloads and roll back updates.
+- **One place for mods:** browse the vice-city.fun Mod Hub, install with one click, import folders or ZIPs, reorder overrides, manage dependencies and create profiles.
+- **Safer launch checks:** the launcher checks the game folder, runtime, loader and menu before play and explains missing or conflicting setup in plain language.
+- **SixM multiplayer:** find servers, filter and search the list, join with one click and bring a chosen save.
+- **Save management:** view every save, preserve clean copies, restore backups and choose which save the game starts with.
+- **Shades Menu included:** this release ships with Shades Menu 2.6.5, ScriptHookVI and the supporting setup.
+- **Updates stay in-app:** the launcher checks for a newer Shades Launcher or Shades Menu and can install updates without making you download and copy a ZIP manually.
+
+The standalone Shades Menu 2.6.5 remains available for people who already manage their own runtime and mod setup. It contains the full 2.6.5 menu, Scene Studio and Lua/addon features, but it does not include the launcher, Mod Hub, runtime management or save tools.
+
 ### Press Play
 - **One button.** Pick your profile and press Play. Shades starts the game the way your runtime needs it.
 - **Checks first, in plain words.** Before the game starts, Shades checks the game folder, the runtime, the mod loader and the menu. If something is missing, it tells you what and how to fix it, often with a button that does it.
