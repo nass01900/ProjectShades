@@ -40,7 +40,7 @@
 | **Download** | [`Shades.zip`](https://github.com/nass01900/ProjectShades/releases/latest/download/Shades.zip) (newest launcher, everything included) | [`ShadesMenu.zip`](https://github.com/nass01900/ProjectShades/releases/latest/download/ShadesMenu.zip) (newest menu, with ScriptHookVI) |
 | **Best for** | **Almost everyone.** It's the easiest way to play modded. | People who already have their own setup and only want the menu |
 
-Both buttons always download the newest version. Every release also has the same files with the version in the name, on the [Releases page](https://github.com/nass01900/ProjectShades/releases).
+Both buttons always download the newest version. The files ending in `-updates.zip` on the [Releases page](https://github.com/nass01900/ProjectShades/releases) are for Shades' own one-click updates: you don't need them.
 
 <img src="assets/divider.svg" width="100%" alt="">
 
@@ -108,7 +108,7 @@ Some mods need a library to run. Shades sorts that out for you.
 - **Self-updating:** Shades checks for new versions of itself and Shades Menu when it starts, and updates in one click. Your settings, mods, profiles and saves stay.
 
 ### Install the launcher
-1. Download **[`Shades.zip`](https://github.com/nass01900/ProjectShades/releases/latest/download/Shades.zip)** (the newest launcher; the same file as `Shades-v<version>.zip` on the [latest release](https://github.com/nass01900/ProjectShades/releases/latest)).
+1. Download **[`Shades.zip`](https://github.com/nass01900/ProjectShades/releases/latest/download/Shades.zip)** (the newest launcher, everything included).
 2. Extract it into **a folder of its own**, for example `C:\Games\Shades`. Not into the game folder.
 3. Start **`Shades.exe`**, and point it at your game folder once.
 4. Press **Play**.
@@ -145,7 +145,7 @@ Everything Shades writes goes into the `ShadesData` folder beside it, so you can
 Many of these are marked **Experimental** in the menu. The full list, with known problems, is in the [changelog](CHANGELOG.md).
 
 ### Install the menu on its own
-1. Download **[`ShadesMenu.zip`](https://github.com/nass01900/ProjectShades/releases/latest/download/ShadesMenu.zip)** (the newest menu; the same file as `ShadesMenu-v<version>.zip` on the [latest release](https://github.com/nass01900/ProjectShades/releases/latest)).
+1. Download **[`ShadesMenu.zip`](https://github.com/nass01900/ProjectShades/releases/latest/download/ShadesMenu.zip)** (the newest menu, with ScriptHookVI).
 2. **Extract everything** into your game folder. Keep the `scripts` folder as it is.
 3. **Start the game.** If the menu does not appear, run `ScriptHookVI_Injector.exe` from the same folder.
 4. **Press `F4` or `Insert`** to open the menu. On a controller, hold `RB` and press `D-Pad Left`.
