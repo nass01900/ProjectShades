@@ -32,7 +32,7 @@
 
 ## Which one do I want?
 
-| | **Shades Launcher** &nbsp;`2.7.6` | **Shades Menu** &nbsp;`2.6.6` |
+| | **Shades Launcher** &nbsp;`2.7.7` | **Shades Menu** &nbsp;`2.6.6` |
 |---|---|---|
 | **What it is** | A desktop app that starts GTA VI for you and manages everything around it | A mod menu you open inside the game |
 | **What you get** | Runtimes, Mod Hub, mods and profiles, SixM multiplayer, saves, updates. **Shades Menu is included.** | Your character, vehicles, weapons, the world, the Scene Studio, Lua scripts and addons |
@@ -55,6 +55,11 @@ Both buttons always download the newest version. The files ending in `-updates.z
 <img src="assets/card-hub.svg" width="49.5%" alt="Mod Hub: browse the vice-city.fun mods inside Shades; install in seconds or from the site's button; missing dependencies come with the mod; sign in to comment, upvote and upload; mods that run programs ask first; new versions offered"> <img src="assets/card-mods.svg" width="49.5%" alt="Mods and profiles: import any mod from a folder or zip; switch mods on and off; profiles; drag to choose which mod wins a clash; conflicts shown before you play; VISE and ViceHook handled for you">
 <img src="assets/card-multiplayer.svg" width="49.5%" alt="Multiplayer: SixM server list with search and filters; join a server with one click; join buttons on the website open Shades; SixM installed and kept up to date; bring the save you pick; autosave off on servers"> <img src="assets/card-saves.svg" width="49.5%" alt="Saves: every save with mission name and completion; Find and Preserve, a safe copy per day; restore any copy; Shades Menu's auto-backups listed; pick the save the game starts with; reminders to back up">
 </p>
+
+### What's new in Shades Launcher 2.7.7
+- **Mod cards open up:** description, how-to, read-me and every setting inside each mod's card, and Fluxer Showcase cards show the full description and GitHub read-me.
+- **Keybinds panel:** every key your mods use in one list, clashes first; press a new key and it is saved into the mod.
+- Shades now also finds keys set in a mod's own code.
 
 ### What's new in Shades Launcher 2.7.6
 - **Mod settings for every mod:** Shades reads each mod's own settings files (INI, TOML, JSON, VISE Luau CONFIG tables) and shows every option with the maker's help text. Set keybinds by pressing the key or controller button. Your changes survive mod updates, and keybind clashes between mods are marked.
