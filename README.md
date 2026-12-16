@@ -32,7 +32,7 @@
 
 ## Which one do I want?
 
-| | **Shades Launcher** &nbsp;`2.7.3` | **Shades Menu** &nbsp;`2.6.5` |
+| | **Shades Launcher** &nbsp;`2.7.4` | **Shades Menu** &nbsp;`2.6.6` |
 |---|---|---|
 | **What it is** | A desktop app that starts GTA VI for you and manages everything around it | A mod menu you open inside the game |
 | **What you get** | Runtimes, Mod Hub, mods and profiles, SixM multiplayer, saves, updates. **Shades Menu is included.** | Your character, vehicles, weapons, the world, the Scene Studio, Lua scripts and addons |
@@ -56,6 +56,12 @@ Both buttons always download the newest version. The files ending in `-updates.z
 <img src="assets/card-multiplayer.svg" width="49.5%" alt="Multiplayer: SixM server list with search and filters; join a server with one click; join buttons on the website open Shades; SixM installed and kept up to date; bring the save you pick; autosave off on servers"> <img src="assets/card-saves.svg" width="49.5%" alt="Saves: every save with mission name and completion; Find and Preserve, a safe copy per day; restore any copy; Shades Menu's auto-backups listed; pick the save the game starts with; reminders to back up">
 </p>
 
+### What's new in Shades Launcher 2.7.4
+- **Settings page** with **seven themes** (Vice Night, Outrun, Terminal, Inferno, Graphite, West Coast '92, Ocean Drive), your own background picture (kept on your PC only), Liquid, Frosted or Solid glass, and layout options such as an icons-only side bar that opens when you point at it.
+- **Lighter and smoother:** almost no CPU while idle, much less while you use it, and pages open without stutter.
+- **Search your installed mods**, and more compact Home, Profiles, Logs and About pages.
+- **Shades Menu 2.6.6:** the **Smooth Renderer (DX12)** now draws the whole menu, with an on/off switch at the top of its Settings.
+
 ### What's new in Shades Launcher 2.7.3
 - **Update all:** Shades, Shades Menu and now **ShadesCore** update themselves; when more than one update is out, one click installs them all.
 - **My profile:** sign in and see your vice-city.fun profile in Shades (banner, picture, bio, stats) with your **Mods, Scenes and Photos** in tabs, newest first. **Pin up to three** posts per tab; pins show on your public vice-city.fun page too, which now lists your mods as well.
@@ -74,7 +80,7 @@ Shades Launcher 2.7 is the biggest change in how Project Shades is delivered. Co
 - **Safer launch checks:** the launcher checks the game folder, runtime, loader and menu before play and explains missing or conflicting setup in plain language.
 - **SixM multiplayer:** find servers, filter and search the list, join with one click and bring a chosen save.
 - **Save management:** view every save, preserve clean copies, restore backups and choose which save the game starts with.
-- **Shades Menu included:** this release ships with Shades Menu 2.6.5, ScriptHookVI and the supporting setup.
+- **Shades Menu included:** this release ships with Shades Menu 2.6.6, ScriptHookVI and the supporting setup.
 - **Updates stay in-app:** the launcher checks for a newer Shades Launcher or Shades Menu and can install updates without making you download and copy a ZIP manually.
 
 The standalone Shades Menu 2.6.5 remains available for people who already manage their own runtime and mod setup. It contains the full 2.6.5 menu, Scene Studio and Lua/addon features, but it does not include the launcher, Mod Hub, runtime management or save tools.
@@ -127,7 +133,7 @@ Some mods need a library to run. Shades sorts that out for you.
 - **Start the game with** any save you choose.
 
 ### Also inside
-- **Shades Menu 2.6.5** with ScriptHookVI, set up and started with the game. Its **Mods** tab shows everything that's running and how to open each mod.
+- **Shades Menu 2.6.6** with ScriptHookVI, set up and started with the game. Its **Mods** tab shows everything that's running and how to open each mod.
 - **ShadesCore:** runs **ViceHook** and **ScriptHookVI** plugins beside each other and contains plugin faults where possible, so one crashing plugin is less likely to take down the whole setup.
 - **ShadesLoader:** handles the mods you selected for the active profile and hands them to the game while it runs.
 - **Self-updating:** Shades checks for new versions of itself, Shades Menu and ShadesCore when it starts, and updates them all in one click. Your settings, mods, profiles and saves stay.
@@ -157,6 +163,9 @@ Everything Shades writes goes into the `ShadesData` folder beside it, so you can
 <img src="assets/card-weapons.svg" width="49.5%" alt="Weapons: any weapon, a whole category or all of them, attachments, ammo, food, meds and tools, laser beam, explosive minigun, railgun sniper, black hole gun, airstrike, car slingshot, one-hit kill"> <img src="assets/card-world.svg" width="49.5%" alt="The world: teleport to 1,400 places and 1,357 interiors, 168 weathers, time of day, 143 radio stations, flood the map or place water, zombies, chaos mode, tornado, zero gravity, bodyguards, crowds, animals, missions">
 <img src="assets/card-studio.svg" width="49.5%" alt="Scene Creator Studio: a full scene editor inside the game, place and move anything with the mouse, direct actors, Sequencer keyframe timeline for cutscenes, free camera, scene files, mouse and keyboard or controller"> <img src="assets/card-scripts.svg" width="49.5%" alt="Scripts and addons: run your own Lua scripts, load addons made by other people, Heavy Weight addon included, macros, only run scripts from people you trust">
 </p>
+
+### What's new in 2.6.6
+- **Smooth Renderer (DX12)** draws the whole menu: smoother, with rounded corners. On by default; switch it off at the top of the Settings tab for the classic overlay.
 
 ### What's new in 2.6.5
 - **Menu sounds:** soft clicks and chimes as you use the menu. Four sets to choose from, or use your own sounds.
