@@ -248,30 +248,9 @@ Everything in Project Shades is **free**.
 - **larp**, **VODKA** and **ShadesLoader**, included with the launcher, are GPL-3.0. Their source is on their GitHub pages, linked from the launcher's Runtimes page. **ScriptHookVI** is MIT. All licence texts are in the launcher's `licenses` folder.
 
 <details>
-<summary><b>For developers: building Shades Menu from source</b></summary>
+<summary><b>For developers: writing Lua scripts</b></summary>
 
-You need **Visual Studio 2022 Build Tools** (x64 C++) and the **ScriptHookVI SDK**.
-
-```powershell
-# Build ShadesMenu.asi (looks for the SDK in ..\ScriptHookVI_v1.0_Public_Release\sdk)
-.\build.ps1
-
-# Or point it at your own SDK and output folders
-.\build.ps1 -SdkDir "C:\path\to\ScriptHookVI\sdk" -OutDir "C:\path\to\scripts"
-
-# Debug build
-.\build.ps1 -DebugBuild
-
-# Make the release zip
-.\package_release.ps1 -Version v2.6.5
-```
-
-- A full build takes several minutes.
-- `addons\build_addons.ps1` builds the addons (Heavy Weight, VISE Trainer) into their own DLLs. `build.ps1` runs it for you. `addons\vise-trainer\test\run_test.ps1` tests the VISE Trainer off-game.
-- `tools\build_shades_data.py` builds the data packs from the `vi-data` datasets.
-- Lua 5.4 is included in `third_party\lua` and is compiled as part of the build.
-
-**Writing Lua scripts.** Each script runs on its own and has these functions: `wait(ms)`, `toast(text)`, `log(text)`, `player_ped()`, `player_pos()`, `now()`, `joaat(name)` and `native(hash, ...)`, plus `native_float`, `native_bool`, `native_entity` and `native_vec3` for natives that return those types. A script that loops without calling `wait()` is stopped so it cannot freeze the game. See `samples\lua\hello.lua`.
+Each script runs on its own and has these functions: `wait(ms)`, `toast(text)`, `log(text)`, `player_ped()`, `player_pos()`, `now()`, `joaat(name)` and `native(hash, ...)`, plus `native_float`, `native_bool`, `native_entity` and `native_vec3` for natives that return those types. A script that loops without calling `wait()` is stopped so it cannot freeze the game. See `samples\lua\hello.lua`.
 
 </details>
 
